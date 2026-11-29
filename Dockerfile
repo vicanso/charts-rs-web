@@ -1,9 +1,10 @@
 FROM node:26.13.1-alpine AS webbuilder
 
+RUN apk add --no-cache git make \
+  && npm install -g yarn@1.22.22
+
 COPY . /charts-rs-web
-RUN apk update \
-  && apk add git make \
-  && cd /charts-rs-web \
+RUN cd /charts-rs-web \
   && make build-web
 
 FROM rust:1.100.0-trixie AS builder
