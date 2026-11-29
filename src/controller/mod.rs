@@ -1441,4 +1441,96 @@ mod tests {
         assert_eq!(svg_res.status(), StatusCode::OK);
         assert_eq!(store.inserts.load(Ordering::SeqCst), 1);
     }
+
+    #[tokio::test]
+    async fn static_favicon_and_index_assets_are_served() {
+        use crate::config::ShortLinkConfig;
+        use crate::short_link::{MemoryStore, ShortLinkStore};
+        use axum::http::StatusCode;
+        use tower::ServiceExt;
+
+        let store: Arc<dyn ShortLinkStore> = Arc::new(MemoryStore::new(8));
+        let svc = Arc::new(ShortLinkService::new(store, ShortLinkConfig::default()));
+        let app = new_router_with_short_links(svc);
+
+        let index_res = app
+            .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(index_res.status(), StatusCode::OK);
+        let index_ct = index_res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(index_ct.contains("text/html"));
+        let index_bytes = index_res.into_body().collect().await.unwrap().to_bytes();
+        let index_html = String::from_utf8_lossy(&index_bytes);
+        assert!(index_html.contains("favicon.svg"));
+        assert!(index_html.contains("favicon.ico"));
+        assert!(index_html.contains("apple-touch-icon.png"));
+
+        let svg_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/favicon.svg")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(svg_res.status(), StatusCode::OK);
+        assert_eq!(
+            svg_res.headers().get(header::CONTENT_TYPE).unwrap(),
+            mime::IMAGE_SVG.as_ref()
+        );
+        let svg_bytes = svg_res.into_body().collect().await.unwrap().to_bytes();
+        assert!(svg_bytes.starts_with(b"<svg"));
+
+        let ico_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/favicon.ico")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ico_res.status(), StatusCode::OK);
+        let ico_ct = ico_res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            ico_ct.contains("icon"),
+            "unexpected favicon.ico Content-Type: {ico_ct}"
+        );
+        let ico_bytes = ico_res.into_body().collect().await.unwrap().to_bytes();
+        assert!(ico_bytes.starts_with(&[0, 0, 1, 0]));
+
+        let touch_res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/apple-touch-icon.png")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(touch_res.status(), StatusCode::OK);
+        assert_eq!(
+            touch_res.headers().get(header::CONTENT_TYPE).unwrap(),
+            mime::IMAGE_PNG.as_ref()
+        );
+        let touch_bytes = touch_res.into_body().collect().await.unwrap().to_bytes();
+        assert_png(&touch_bytes, 180, 180);
+    }
 }
