@@ -4,6 +4,9 @@
     "sankeyChart",
     "mermaidFlowchart",
     "mermaidSequence",
+    "dotArchitecture",
+    "statCard",
+    "wordCloud",
     "mapChart",
     "sunburstChart",
     "treeRadial",
@@ -46,6 +49,12 @@
       "title_zh": "Mermaid 图表",
       "title_en": "Mermaid",
       "file": "mermaid.json"
+    },
+    {
+      "key": "dot",
+      "title_zh": "Graphviz DOT",
+      "title_en": "Graphviz DOT",
+      "file": "dot.json"
     },
     {
       "key": "other",

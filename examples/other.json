@@ -1260,5 +1260,172 @@
         }
       ]
     }
+  },
+  {
+    "id": "statCard",
+    "chart_type": "stat",
+    "label_zh": "指标卡片",
+    "label_en": "Stat cards",
+    "short": "Stat",
+    "hint_zh": "KPI 卡片与迷你图",
+    "hint_en": "KPI cards & sparklines",
+    "glyph": "stat",
+    "options": {
+      "type": "stat",
+      "width": 900,
+      "title_text": "Daily Overview",
+      "title_align": "left",
+      "sparkline_type": "line",
+      "items": [
+        {
+          "label": "Revenue",
+          "value_text": "$128.4K",
+          "delta": 6.2,
+          "delta_label": "vs yesterday",
+          "sparkline": [92, 98, 105, 101, 114, 121, 128]
+        },
+        {
+          "label": "Orders",
+          "value": 3204,
+          "delta": 12.5,
+          "sparkline": [2400, 2650, 2520, 2890, 3010, 3120, 3204]
+        },
+        {
+          "label": "Conversion",
+          "value": 3.42,
+          "unit": "%",
+          "delta": -0.8,
+          "sparkline": [3.8, 3.7, 3.65, 3.55, 3.6, 3.5, 3.42]
+        },
+        {
+          "label": "Avg Latency",
+          "value": 182,
+          "unit": "ms",
+          "sparkline": [210, 198, 205, 190, 188, 185, 182]
+        }
+      ]
+    }
+  },
+  {
+    "id": "wordCloud",
+    "chart_type": "word_cloud",
+    "label_zh": "词云图",
+    "label_en": "Word cloud",
+    "short": "Cloud",
+    "hint_zh": "词频权重展示",
+    "hint_en": "Keyword frequency cloud",
+    "glyph": "wordcloud",
+    "options": {
+      "type": "word_cloud",
+      "title_text": "Rust & AI Systems Survey",
+      "sub_title_text": "Top recurring architecture topics by mention frequency",
+      "min_font_size": 13,
+      "max_font_size": 48,
+      "word_gap": 5,
+      "rotation_angles": [0, 0, 0, -90],
+      "seed": 42,
+      "words": [
+        {"name": "Rust", "value": 100},
+        {"name": "SVG", "value": 86},
+        {"name": "Mermaid", "value": 78},
+        {"name": "Schema", "value": 68},
+        {"name": "MCP", "value": 64},
+        {"name": "Zero-Browser", "value": 58},
+        {"name": "Layout", "value": 54},
+        {"name": "Themes", "value": 50},
+        {"name": "PNG", "value": 46},
+        {"name": "Markdown", "value": 42},
+        {"name": "Async", "value": 39},
+        {"name": "Observability", "value": 36},
+        {"name": "WASM", "value": 34},
+        {"name": "CLI", "value": 32},
+        {"name": "Histogram", "value": 29},
+        {"name": "Waterfall", "value": 27},
+        {"name": "Violin", "value": 25},
+        {"name": "Heatmap", "value": 23},
+        {"name": "Treemap", "value": 22},
+        {"name": "Scatter", "value": 20},
+        {"name": "Latency", "value": 19},
+        {"name": "Tokens", "value": 18},
+        {"name": "Tooltip", "value": 17},
+        {"name": "Agents", "value": 16}
+      ]
+    }
+  },
+  {
+    "id": "multiGrid",
+    "chart_type": "multi",
+    "label_zh": "网格多图看板",
+    "label_en": "Grid dashboard",
+    "short": "Grid",
+    "hint_zh": "列宽网格排布",
+    "hint_en": "Column grid layout",
+    "glyph": "multi",
+    "options": {
+      "type": "multi",
+      "columns": 2,
+      "width": 900,
+      "gap": 12,
+      "child_charts": [
+        {
+          "type": "line",
+          "col_span": 2,
+          "height": 260,
+          "title_text": "Weekly Traffic",
+          "title_align": "left",
+          "legend_align": "right",
+          "x_axis_data": ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
+          "series_list": [
+            {
+              "name": "Web",
+              "smooth": true,
+              "data": [120, 182, 191, 234, 290, 330, 310]
+            },
+            {
+              "name": "Mobile",
+              "smooth": true,
+              "data": [220, 240, 201, 254, 310, 360, 380]
+            }
+          ]
+        },
+        {
+          "type": "pie",
+          "height": 280,
+          "title_text": "Channel Share",
+          "title_align": "left",
+          "legend_align": "right",
+          "radius": 85,
+          "series_list": [
+            {"name": "Search", "data": [45]},
+            {"name": "Direct", "data": [28]},
+            {"name": "Social", "data": [17]},
+            {"name": "Email", "data": [10]}
+          ]
+        },
+        {
+          "type": "bar",
+          "height": 280,
+          "title_text": "Conversion by Region",
+          "title_align": "left",
+          "legend_show": false,
+          "x_axis_data": ["North", "South", "East", "West"],
+          "series_list": [
+            {"name": "Orders", "label_show": true, "data": [180, 240, 310, 215]}
+          ]
+        },
+        {
+          "type": "table",
+          "col_span": 2,
+          "title_text": "Top Endpoints",
+          "title_align": "left",
+          "data": [
+            ["Endpoint", "Requests", "Avg Latency"],
+            ["/api/orders", "42,180", "24ms"],
+            ["/api/users", "31,940", "18ms"],
+            ["/api/search", "19,520", "41ms"]
+          ]
+        }
+      ]
+    }
   }
 ]

@@ -28,13 +28,15 @@ use crate::maps;
 
 fn server_instructions() -> String {
     format!(
-        "Pure-Rust charting & Mermaid SVG/raster renderer (`charts-rs` {}). \
-Workflow: (1) Call `list_chart_types` (or read `charts://` resources) to inspect the 30 chart types, variant mappings, live themes, loaded fonts, registered GeoJSON maps, and Mermaid capabilities. \
-(2) Call `get_chart_schema` (default `essential`) for the chosen `chart_type` to get its JSON Schema with live `theme`/`font_family`/`geo_json` enums and real examples; pass `chart_type: \"mermaid\"` for Mermaid capabilities, limitations, and all Mermaid diagram examples. \
-(3) Call `render_chart` (or `render_mermaid` directly for Mermaid). Both pre-validate and return up to 50 structured `ValidationIssue` entries (`code`, `path`, `expected`, `suggestion`, `line`) on error so you can fix all issues in one pass. Raster formats default to `scale: 2` (range `1`–`4`) and lossless RGBA PNG (`quality: 0`). \
+        "Pure-Rust charting, Mermaid & Graphviz DOT SVG/raster renderer (`charts-rs` {}). \
+Workflow: (1) Call `list_chart_types` (or read `charts://` resources) to inspect the {} supported chart types (including `multi`, `mermaid`, and `dot`), variant mappings, live themes, loaded fonts, registered GeoJSON maps, Mermaid capabilities, and Graphviz DOT capabilities. \
+(2) Call `get_chart_schema` (default `essential`) for the chosen `chart_type` to get its JSON Schema with live `theme`/`font_family`/`geo_json` enums and real examples; pass `chart_type: \"mermaid\"` for Mermaid capabilities, limitations, and all {} Mermaid diagram examples, or `chart_type: \"dot\"` for Graphviz DOT capabilities and examples. \
+(3) Call `render_chart` (or `render_mermaid` / `render_dot` directly). All pre-validate and return up to 50 structured `ValidationIssue` entries (`code`, `path`, `expected`, `suggestion`, `line`) on error so you can fix all issues in one pass. Raster formats default to `scale: 2` (range `1`–`4`) and lossless RGBA PNG (`quality: 0`). \
 Important: If the chart contains Chinese/Japanese/Korean (CJK) text, set `font_family` to a loaded CJK font (e.g. `Noto Sans SC`); otherwise `charts-rs` silently falls back to `Roboto` for text measurement and rasterized PNGs may miss CJK glyphs. \
 For whole-service/HTTP API documentation rather than single-chart rendering, read MCP resources `charts://llms.txt` (concise guide) or `charts://llms-full.txt` (complete reference); prefer `list_chart_types` and `get_chart_schema` for normal rendering to keep context compact.",
-        charts_rs::version()
+        charts_rs::version(),
+        charts_rs::list_chart_types().len(),
+        charts_rs::mermaid_capabilities().supported_diagrams.len(),
     )
 }
 
@@ -48,6 +50,7 @@ enum ChartType {
     Calendar,
     Candlestick,
     Chord,
+    Dot,
     Funnel,
     Gantt,
     #[serde(alias = "guage")]
@@ -68,12 +71,15 @@ enum ChartType {
     Radar,
     Sankey,
     Scatter,
+    Stat,
     Sunburst,
     Table,
     ThemeRiver,
+    Timeline,
     Tree,
     Treemap,
     Waterfall,
+    WordCloud,
 }
 
 impl ChartType {
@@ -85,6 +91,7 @@ impl ChartType {
             ChartType::Calendar => "calendar",
             ChartType::Candlestick => "candlestick",
             ChartType::Chord => "chord",
+            ChartType::Dot => "dot",
             ChartType::Funnel => "funnel",
             ChartType::Gantt => "gantt",
             ChartType::Gauge => "gauge",
@@ -103,12 +110,15 @@ impl ChartType {
             ChartType::Radar => "radar",
             ChartType::Sankey => "sankey",
             ChartType::Scatter => "scatter",
+            ChartType::Stat => "stat",
             ChartType::Sunburst => "sunburst",
             ChartType::Table => "table",
             ChartType::ThemeRiver => "theme_river",
+            ChartType::Timeline => "timeline",
             ChartType::Tree => "tree",
             ChartType::Treemap => "treemap",
             ChartType::Waterfall => "waterfall",
+            ChartType::WordCloud => "word_cloud",
         }
     }
 }
@@ -155,12 +165,12 @@ impl From<ImageFormat> for FormatType {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct GetChartSchemaParams {
-    /// Chart type name (e.g. "bar", "line", "pie", "scatter", "map", "multi", "mermaid").
+    /// Chart type name (e.g. "bar", "line", "pie", "stat", "timeline", "word_cloud", "map", "multi", "mermaid", "dot").
     chart_type: ChartType,
     /// Schema detail level: "essential" (compact, default) or "full" (all styling keys).
     #[serde(default)]
     level: SchemaLevelParam,
-    /// Optional Mermaid diagram keyword (e.g. "sequenceDiagram", "erDiagram") to filter returned Mermaid examples when chart_type is "mermaid".
+    /// Optional Mermaid diagram keyword (e.g. "sequenceDiagram", "erDiagram", "gitGraph") to filter returned Mermaid examples when chart_type is "mermaid".
     #[serde(default)]
     diagram_type: Option<String>,
 }
@@ -226,6 +236,45 @@ struct RenderMermaidParams {
     scale: Option<f32>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ValidateDotParams {
+    /// Graphviz DOT diagram source text (e.g. "digraph { rankdir=LR; A -> B; }").
+    source: String,
+    /// Optional font family intended for rendering; checked against loaded server fonts.
+    #[serde(default)]
+    font_family: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct RenderDotParams {
+    /// Graphviz DOT diagram source text (`digraph` or undirected `graph`).
+    source: String,
+    /// Optional theme name (e.g. "light", "dark", "grafana", "shadcn").
+    #[serde(default)]
+    theme: Option<String>,
+    /// Optional font family from loaded server fonts (set a CJK font like "Noto Sans SC" when labels contain CJK characters).
+    #[serde(default)]
+    font_family: Option<String>,
+    /// Optional target width in pixels (omit for auto-sizing).
+    #[serde(default)]
+    width: Option<f32>,
+    /// Optional target height in pixels (omit for auto-sizing).
+    #[serde(default)]
+    height: Option<f32>,
+    /// Optional title text displayed above the diagram.
+    #[serde(default)]
+    title_text: Option<String>,
+    /// Whether `URL`/`href` attributes emit SVG `<a href>` links. Defaults to `false` for untrusted input safety.
+    #[serde(default)]
+    allow_links: Option<bool>,
+    /// Output format: "png" (default), "jpeg", "webp", or "svg".
+    #[serde(default)]
+    format: ImageFormat,
+    /// Optional raster pixel scale factor in 1.0..=4.0 (default 2.0 for crisp HiDPI PNG/JPEG/WebP; ignored for SVG).
+    #[serde(default)]
+    scale: Option<f32>,
+}
+
 #[derive(Serialize)]
 pub(crate) struct SelectionGuideEntry {
     pub(crate) intent_or_variant: &'static str,
@@ -236,26 +285,32 @@ pub(crate) struct SelectionGuideEntry {
 
 pub(crate) const CHART_SELECTION_GUIDE: &[SelectionGuideEntry] = &[
     SelectionGuideEntry {
-        intent_or_variant: "Grouped, stacked, 100% stacked, bar+line mixin, error bars",
+        intent_or_variant: "Grouped, stacked, 100% stacked, lollipop, bar+line mixin, error bars",
         chart_type: "bar",
         key_options: &[
             "x_axis_data",
             "series_list",
+            "bar_style",
             "stack",
             "stack_percent",
             "category",
             "error_bar",
         ],
-        note: "Set `category: \"line\"` on a series for bar+line; set `stack` for stacked bars.",
+        note: "Set `bar_style: \"lollipop\"` for stems + dots; `category: \"line\"` on a series for bar+line; `stack` for stacked bars.",
     },
     SelectionGuideEntry {
-        intent_or_variant: "Horizontal ranking bars",
+        intent_or_variant: "Horizontal ranking bars & dumbbell range comparison",
         chart_type: "horizontal_bar",
-        key_options: &["x_axis_data", "series_list", "series_label_position"],
-        note: "Categories sit along the left axis.",
+        key_options: &[
+            "x_axis_data",
+            "series_list",
+            "bar_style",
+            "series_label_position",
+        ],
+        note: "Categories sit along the left axis; set `bar_style: \"dumbbell\"` with 2 series for connected range dots.",
     },
     SelectionGuideEntry {
-        intent_or_variant: "Trend, area fill, step line, confidence band, bump (ranking), time axis",
+        intent_or_variant: "Trend, area fill, step line, confidence band, bump (ranking), slope, time axis",
         chart_type: "line",
         key_options: &[
             "x_axis_data",
@@ -265,8 +320,9 @@ pub(crate) const CHART_SELECTION_GUIDE: &[SelectionGuideEntry] = &[
             "step",
             "band",
             "axis_inverse",
+            "end_label",
         ],
-        note: "Use `x_axis_values` for continuous numeric/date x axes; `mark_points` with `category: \"index\"` highlights any point.",
+        note: "Use `x_axis_values` for numeric/date x axes; `end_label: \"both\"` + `end_label_formatter` creates slope charts.",
     },
     SelectionGuideEntry {
         intent_or_variant: "Pie, doughnut, half-doughnut, nested rings, Nightingale rose",
@@ -285,6 +341,12 @@ pub(crate) const CHART_SELECTION_GUIDE: &[SelectionGuideEntry] = &[
         chart_type: "scatter",
         key_options: &["series_list", "bubble", "regression", "contour", "marginal"],
         note: "`series_list[].data` is a flat list of `[x, y, ...]` pairs (or `[x, y, size, ...]` triples when `bubble: true`).",
+    },
+    SelectionGuideEntry {
+        intent_or_variant: "Box plot quartiles & kernel-density violin distribution",
+        chart_type: "box_plot",
+        key_options: &["x_axis_data", "box_series", "violin_series", "box_style"],
+        note: "Use `box_series` (`[min, q1, median, q3, max]`) or `violin_series` / `box_style: \"violin\"` for raw distribution samples.",
     },
     SelectionGuideEntry {
         intent_or_variant: "Financial candlestick & OHLC bars",
@@ -311,10 +373,28 @@ pub(crate) const CHART_SELECTION_GUIDE: &[SelectionGuideEntry] = &[
         note: "`multi_ring: true` renders concentric progress rings for multiple series.",
     },
     SelectionGuideEntry {
+        intent_or_variant: "KPI stat cards with deltas & inline sparklines",
+        chart_type: "stat",
+        key_options: &[
+            "items",
+            "columns",
+            "sparkline_type",
+            "value_formatter",
+            "delta_formatter",
+        ],
+        note: "Each entry in `items` accepts `label`, `value` or `value_text`, `unit`, `delta`, `delta_label`, and `sparkline`.",
+    },
+    SelectionGuideEntry {
         intent_or_variant: "KPI measure vs target & qualitative ranges",
         chart_type: "bullet",
         key_options: &["bullets", "label_show", "range_colors"],
         note: "Each entry in `bullets` has `name`, `value`, `target`, and `ranges`.",
+    },
+    SelectionGuideEntry {
+        intent_or_variant: "Horizontal milestone, roadmap, or incident timeline",
+        chart_type: "timeline",
+        key_options: &["periods", "period_gap", "event_gap"],
+        note: "Each period in `periods` has `label`, `events` (strings), optional `section` grouping, and `color`.",
     },
     SelectionGuideEntry {
         intent_or_variant: "Polygon or circular multi-axis radar",
@@ -323,16 +403,35 @@ pub(crate) const CHART_SELECTION_GUIDE: &[SelectionGuideEntry] = &[
         note: "Set `shape: \"circle\"` for concentric circular web.",
     },
     SelectionGuideEntry {
+        intent_or_variant: "Keyword frequency & tag cloud",
+        chart_type: "word_cloud",
+        key_options: &[
+            "words",
+            "min_font_size",
+            "max_font_size",
+            "rotation_angles",
+            "seed",
+        ],
+        note: "Deterministic Archimedes spiral layout; pass `words: [{\"name\", \"value\"}]`.",
+    },
+    SelectionGuideEntry {
         intent_or_variant: "Data table & inline cell sparklines",
         chart_type: "table",
         key_options: &["data", "sparkline_type", "text_aligns", "cell_styles"],
         note: "First row of `data` is the header; any cell set to a `number[]` array renders an inline sparkline.",
     },
     SelectionGuideEntry {
-        intent_or_variant: "Choropleth map & origin-destination flows (plane or geo)",
+        intent_or_variant: "Choropleth map, geo bubble overlay & origin-destination flows",
         chart_type: "map / lines",
-        key_options: &["geo_json", "data", "lines", "projection"],
-        note: "Pass a pre-registered map name from `charts://maps` as `geo_json` instead of raw GeoJSON polygons.",
+        key_options: &[
+            "geo_json",
+            "data",
+            "points",
+            "point_label_show",
+            "lines",
+            "projection",
+        ],
+        note: "Pass a registered map name from `charts://maps` as `geo_json`; `points` overlays proportional geo scatter/bubbles.",
     },
     SelectionGuideEntry {
         intent_or_variant: "Hierarchy (treemap, sunburst, orthogonal/radial tree) & flows (sankey, chord, graph)",
@@ -341,22 +440,35 @@ pub(crate) const CHART_SELECTION_GUIDE: &[SelectionGuideEntry] = &[
         note: "`tree` supports `layout: \"radial\"`; `sankey` supports `orient: \"vertical\"`.",
     },
     SelectionGuideEntry {
-        intent_or_variant: "Aligned multi-chart composite (e.g. candlestick + volume)",
+        intent_or_variant: "Stacked, aligned, or multi-column grid composite dashboard",
         chart_type: "multi",
-        key_options: &["child_charts", "align_plots", "gap"],
-        note: "Each item in `child_charts` has a `type` plus options of that child chart type.",
+        key_options: &["child_charts", "columns", "align_plots", "gap", "row_gap"],
+        note: "Set `columns` + per-child `col_span` for CSS-grid-like dashboards, or explicit `x`/`y` / `align_plots`.",
     },
     SelectionGuideEntry {
-        intent_or_variant: "Annotations, source line, watermark, or point index markers on any chart",
+        intent_or_variant: "Annotations, source line, point markers, or hand-drawn sketch look on any chart",
         chart_type: "(any chart)",
-        key_options: &["texts", "mark_points"],
-        note: "`texts` with `reserve: true` allocates margin space; `mark_points` with `category: \"index\"` marks any data index.",
+        key_options: &["texts", "mark_points", "sketch"],
+        note: "`sketch: true` or `{\"roughness\", \"seed\"}` adds hand-drawn styling; `texts` with `reserve: true` allocates margin space.",
     },
     SelectionGuideEntry {
-        intent_or_variant: "Flowchart, sequence, state, class, ER, mindmap, quadrant, gantt, etc.",
+        intent_or_variant: "Flowchart, sequence, state, class, ER, timeline, kanban, packet, gitGraph, block, architecture, etc.",
         chart_type: "mermaid",
-        key_options: &["source", "allow_links", "theme", "font_family"],
-        note: "Supports 13 canonical diagram types (plus 7 aliases). Prefer `render_mermaid` or `render_chart` with `chart_type: \"mermaid\"`.",
+        key_options: &[
+            "source",
+            "allow_links",
+            "theme",
+            "theme_variables",
+            "font_family",
+            "sketch",
+        ],
+        note: "Supports 19 canonical diagram types (plus 10 aliases), `themeVariables`, and `look: handDrawn`. Prefer `render_mermaid` or `render_chart` with `chart_type: \"mermaid\"`.",
+    },
+    SelectionGuideEntry {
+        intent_or_variant: "Graphviz DOT directed (`digraph`) & undirected (`graph`) architecture/network topologies",
+        chart_type: "dot",
+        key_options: &["source", "allow_links", "theme", "font_family", "sketch"],
+        note: "Pure-Rust Sugiyama layered (`digraph` with clusters, `record`/HTML `<table>` ports) & force/circular (`graph`, `layout=neato|fdp|circo`). Prefer `render_dot` or `render_chart` with `chart_type: \"dot\"`.",
     },
 ];
 
@@ -641,11 +753,17 @@ fn build_list_chart_types_payload() -> Value {
                 "allow_links_default": false,
                 "limitations": caps.limitations,
             },
+            "dot": {
+                "supported_graphs": ["digraph", "graph"],
+                "layouts": ["dot", "neato", "fdp", "circo"],
+                "allow_links_default": false,
+            },
             "limits": {
                 "max_json_bytes": limits.max_json_bytes,
                 "max_canvas_side": limits.max_canvas_side,
                 "max_data_points": limits.max_data_points,
                 "max_mermaid_source": limits.max_mermaid_source,
+                "max_dot_source": limits.max_dot_source,
             }
         }
     })
@@ -723,6 +841,23 @@ fn build_enriched_schema(
                 let canonical = examples::canonical_mermaid_diagram(diag);
                 obj.insert("requested_diagram_type".to_string(), json!(canonical));
             }
+        }
+        if name == "dot" {
+            obj.insert(
+                "dot_capabilities".to_string(),
+                json!({
+                    "supported_graphs": ["digraph", "graph"],
+                    "layouts": ["dot", "neato", "fdp", "circo"],
+                    "features": [
+                        "directed layered Sugiyama layout (digraph) with rankdir, rank=same, and nested subgraph clusters",
+                        "record / Mrecord and HTML-like <table> node shapes with :port anchors",
+                        "undirected force & circular layouts (graph, layout=neato|fdp|circo)",
+                        "orthogonal, spline, and polyline edge routing; constraint=false cross edges",
+                        "optional hand-drawn sketch styling (`sketch`)"
+                    ],
+                    "allow_links_default": false,
+                }),
+            );
         }
     }
 
@@ -884,7 +1019,7 @@ fn static_resources() -> Vec<Resource> {
         Resource::new("charts://llms-full.txt", "llms_full_txt")
             .with_title("Full Service & Chart Reference (llms-full.txt)")
             .with_description(
-                "Complete Markdown manual with full JSON option tables for all 30 chart types and all curated examples (mirrors GET /llms-full.txt).",
+                "Complete Markdown manual with full JSON option tables for all 34 chart types and all curated examples (mirrors GET /llms-full.txt).",
             )
             .with_mime_type("text/markdown"),
     ]
@@ -997,7 +1132,7 @@ pub struct ChartServer;
 #[tool_router]
 impl ChartServer {
     #[tool(
-        description = "List all 30 supported chart types (28 charts + `multi` + `mermaid`) with selection/variant guides, live themes, loaded fonts (with CJK guidance), registered GeoJSON maps, Mermaid capabilities, and RenderLimits.",
+        description = "List all 34 supported chart types (31 charts + `multi` + `mermaid` + `dot`) with selection/variant guides, live themes, loaded fonts (with CJK guidance), registered GeoJSON maps, Mermaid & Graphviz DOT capabilities, and RenderLimits.",
         annotations(
             title = "List chart types",
             read_only_hint = true,
@@ -1012,7 +1147,7 @@ impl ChartServer {
     }
 
     #[tool(
-        description = "Get the Draft 2020-12 JSON Schema (`essential` or `full`), runtime theme/font/map enums, and verified examples for a chart type. For `chart_type: \"mermaid\"`, also returns Mermaid capabilities, unsupported diagram list, syntax limitations, and all 13 canonical diagram examples.",
+        description = "Get the Draft 2020-12 JSON Schema (`essential` or `full`), runtime theme/font/map enums, and verified examples for a chart type. For `chart_type: \"mermaid\"`, returns Mermaid capabilities, unsupported diagram list, syntax limitations, and all 19 canonical diagram examples; for `chart_type: \"dot\"`, returns Graphviz DOT capabilities and examples.",
         annotations(
             title = "Get chart schema",
             read_only_hint = true,
@@ -1038,7 +1173,7 @@ impl ChartServer {
     }
 
     #[tool(
-        description = "Validate chart JSON options against schema, RenderLimits, and Mermaid syntax without rendering. Returns up to 50 structured ValidationIssue objects (`code`, `path`, `expected`, `suggestion`, `line`) plus non-blocking CJK/font warnings.",
+        description = "Validate chart JSON options against schema, RenderLimits, and Mermaid/DOT syntax without rendering. Returns up to 50 structured ValidationIssue objects (`code`, `path`, `expected`, `suggestion`, `line`) plus non-blocking CJK/font warnings.",
         annotations(
             title = "Validate chart options",
             read_only_hint = true,
@@ -1073,7 +1208,7 @@ impl ChartServer {
     }
 
     #[tool(
-        description = "Pre-validate and render a chart from JSON options to an image (png, jpeg, webp) or SVG text. Raster formats default to `scale: 2` (range `1.0..=4.0`) and lossless RGBA PNG (`quality: 0`). Defaults `allow_links` to `false` when `chart_type` is `mermaid`. Returns structured ValidationIssue errors if invalid, plus non-blocking CJK/font warnings when relevant.",
+        description = "Pre-validate and render a chart from JSON options to an image (png, jpeg, webp) or SVG text. Raster formats default to `scale: 2` (range `1.0..=4.0`) and lossless RGBA PNG (`quality: 0`). Defaults `allow_links` to `false` when `chart_type` is `mermaid` or `dot`. Returns structured ValidationIssue errors if invalid, plus non-blocking CJK/font warnings when relevant.",
         annotations(
             title = "Render chart",
             read_only_hint = true,
@@ -1089,7 +1224,7 @@ impl ChartServer {
         let format: FormatType = params.format.into();
         let limits = must_new_render_limits();
         let mut options = params.options;
-        if chart_type == "mermaid" && !options.contains_key("allow_links") {
+        if matches!(chart_type, "mermaid" | "dot") && !options.contains_key("allow_links") {
             options.insert("allow_links".to_string(), Value::Bool(false));
         }
         render_validated_options(
@@ -1139,7 +1274,7 @@ impl ChartServer {
     }
 
     #[tool(
-        description = "Render a Mermaid diagram directly from source text to an image (png, jpeg, webp) or SVG text. Supports 13 canonical diagram types (flowchart, sequenceDiagram, stateDiagram-v2, classDiagram, erDiagram, mindmap, quadrantChart, pie, gantt, sankey-beta, xychart-beta, radar-beta, treemap-beta). Raster formats default to `scale: 2` (range `1.0..=4.0`) and `allow_links` defaults to `false` for safety.",
+        description = "Render a Mermaid diagram directly from source text to an image (png, jpeg, webp) or SVG text. Supports 19 canonical diagram types (flowchart, sequenceDiagram, stateDiagram-v2, classDiagram, erDiagram, mindmap, quadrantChart, pie, gantt, sankey-beta, xychart-beta, radar-beta, treemap-beta, timeline, packet-beta, kanban, gitGraph, block-beta, architecture-beta). Raster formats default to `scale: 2` (range `1.0..=4.0`) and `allow_links` defaults to `false` for safety.",
         annotations(
             title = "Render Mermaid diagram",
             read_only_hint = true,
@@ -1182,6 +1317,81 @@ impl ChartServer {
             limits,
         )
         .await
+    }
+
+    #[tool(
+        description = "Validate Graphviz DOT diagram source text (syntax checks with 1-based line numbers) and check source length against RenderLimits.",
+        annotations(
+            title = "Validate Graphviz DOT diagram",
+            read_only_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn validate_dot(
+        &self,
+        Parameters(params): Parameters<ValidateDotParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let limits = must_new_render_limits();
+        let mut obj = Map::new();
+        obj.insert("source".to_string(), Value::String(params.source));
+        if let Some(font) = params.font_family {
+            obj.insert("font_family".to_string(), Value::String(font));
+        }
+        let value = Value::Object(obj);
+        match validate_with_warnings("dot", &value, &limits) {
+            Ok((issues, warnings)) => {
+                let payload = json!({
+                    "valid": issues.is_empty(),
+                    "chart_type": "dot",
+                    "issue_count": issues.len(),
+                    "issues": issues,
+                    "warnings": warnings,
+                });
+                let text = serde_json::to_string_pretty(&payload).unwrap_or_default();
+                Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+            }
+            Err(msg) => Ok(CallToolResult::error(vec![ContentBlock::text(msg)])),
+        }
+    }
+
+    #[tool(
+        description = "Render a Graphviz DOT diagram (`digraph` layered Sugiyama with clusters/record/HTML tables, or undirected `graph` / `layout=neato|fdp|circo`) directly from source text to an image (png, jpeg, webp) or SVG text. Raster formats default to `scale: 2` (range `1.0..=4.0`) and `allow_links` defaults to `false` for safety.",
+        annotations(
+            title = "Render Graphviz DOT diagram",
+            read_only_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn render_dot(
+        &self,
+        Parameters(params): Parameters<RenderDotParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let format: FormatType = params.format.into();
+        let limits = must_new_render_limits();
+        let mut options = Map::new();
+        options.insert("source".to_string(), Value::String(params.source));
+        options.insert(
+            "allow_links".to_string(),
+            Value::Bool(params.allow_links.unwrap_or(false)),
+        );
+        if let Some(theme) = params.theme {
+            options.insert("theme".to_string(), Value::String(theme));
+        }
+        if let Some(font) = params.font_family {
+            options.insert("font_family".to_string(), Value::String(font));
+        }
+        if let Some(width) = params.width {
+            options.insert("width".to_string(), json!(width));
+        }
+        if let Some(height) = params.height {
+            options.insert("height".to_string(), json!(height));
+        }
+        if let Some(title) = params.title_text {
+            options.insert("title_text".to_string(), Value::String(title));
+        }
+        render_validated_options("dot", Value::Object(options), format, params.scale, limits).await
     }
 }
 
@@ -1269,6 +1479,7 @@ mod tests {
             ChartType::Calendar,
             ChartType::Candlestick,
             ChartType::Chord,
+            ChartType::Dot,
             ChartType::Funnel,
             ChartType::Gantt,
             ChartType::Gauge,
@@ -1287,12 +1498,15 @@ mod tests {
             ChartType::Radar,
             ChartType::Sankey,
             ChartType::Scatter,
+            ChartType::Stat,
             ChartType::Sunburst,
             ChartType::Table,
             ChartType::ThemeRiver,
+            ChartType::Timeline,
             ChartType::Tree,
             ChartType::Treemap,
             ChartType::Waterfall,
+            ChartType::WordCloud,
         ];
         let mut actual: Vec<&'static str> = all_variants.iter().map(|t| t.as_str()).collect();
         actual.sort_unstable();
@@ -1340,6 +1554,29 @@ mod tests {
                 .iter()
                 .any(|m| m["name"] == "demo")
         );
+        assert!(
+            catalog_payload["runtime"]["limits"]["max_dot_source"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        assert_eq!(
+            catalog_payload["runtime"]["dot"]["allow_links_default"],
+            false
+        );
+
+        for new_type in [
+            ChartType::Dot,
+            ChartType::Stat,
+            ChartType::Timeline,
+            ChartType::WordCloud,
+        ] {
+            let schema = build_enriched_schema(new_type, SchemaLevel::Essential, None).unwrap();
+            assert!(!schema["examples"].as_array().unwrap().is_empty());
+        }
+        let dot_schema =
+            build_enriched_schema(ChartType::Dot, SchemaLevel::Essential, None).unwrap();
+        assert_eq!(dot_schema["dot_capabilities"]["allow_links_default"], false);
 
         let bar_essential =
             build_enriched_schema(ChartType::Bar, SchemaLevel::Essential, None).unwrap();
@@ -1396,6 +1633,18 @@ mod tests {
             mermaid_seq["examples"][0]["diagram_type"],
             "sequenceDiagram"
         );
+
+        let mermaid_git =
+            build_enriched_schema(ChartType::Mermaid, SchemaLevel::Essential, Some("gitGraph"))
+                .unwrap();
+        assert_eq!(mermaid_git["examples"].as_array().unwrap().len(), 1);
+        assert_eq!(mermaid_git["examples"][0]["diagram_type"], "gitGraph");
+
+        let mermaid_packet =
+            build_enriched_schema(ChartType::Mermaid, SchemaLevel::Essential, Some("packet"))
+                .unwrap();
+        assert_eq!(mermaid_packet["requested_diagram_type"], "packet-beta");
+        assert_eq!(mermaid_packet["examples"][0]["diagram_type"], "packet-beta");
     }
 
     #[test]
@@ -1581,10 +1830,10 @@ mod tests {
         assert_ne!(mermaid_png.is_error, Some(true));
         assert!(!mermaid_png.content[0].as_image().unwrap().data.is_empty());
 
-        // validate_mermaid reports line-numbered syntax errors
+        // validate_mermaid reports line-numbered syntax errors for unsupported diagrams
         let bad_mermaid = server
             .validate_mermaid(Parameters(ValidateMermaidParams {
-                source: "gitGraph\n  commit".to_string(),
+                source: "journey\n  title My working day".to_string(),
                 font_family: None,
             }))
             .await
@@ -1593,6 +1842,115 @@ mod tests {
             serde_json::from_str(bad_mermaid.content[0].as_text().unwrap().text.as_str()).unwrap();
         assert_eq!(bad_mermaid_json["valid"], false);
         assert_eq!(bad_mermaid_json["issues"][0]["code"], "mermaid_syntax");
+
+        // DOT validation and allow_links safety defaults
+        let dot_ok = server
+            .validate_dot(Parameters(ValidateDotParams {
+                source: "digraph { rankdir=LR; A -> B; }".to_string(),
+                font_family: None,
+            }))
+            .await
+            .unwrap();
+        let dot_ok_json: Value =
+            serde_json::from_str(dot_ok.content[0].as_text().unwrap().text.as_str()).unwrap();
+        assert_eq!(dot_ok_json["valid"], true);
+
+        let dot_bad = server
+            .validate_dot(Parameters(ValidateDotParams {
+                source: "digraph { A -> ; }".to_string(),
+                font_family: None,
+            }))
+            .await
+            .unwrap();
+        let dot_bad_json: Value =
+            serde_json::from_str(dot_bad.content[0].as_text().unwrap().text.as_str()).unwrap();
+        assert_eq!(dot_bad_json["valid"], false);
+        assert_eq!(dot_bad_json["issues"][0]["code"], "dot_syntax");
+
+        let dot_linked_src = "digraph { A [label=\"Docs\", URL=\"https://example.com\"]; A -> B; }";
+        let dot_default_res = server
+            .render_dot(Parameters(RenderDotParams {
+                source: dot_linked_src.to_string(),
+                theme: None,
+                font_family: None,
+                width: None,
+                height: None,
+                title_text: None,
+                allow_links: None,
+                format: ImageFormat::Svg,
+                scale: None,
+            }))
+            .await
+            .unwrap();
+        assert_ne!(dot_default_res.is_error, Some(true));
+        assert!(
+            !dot_default_res.content[0]
+                .as_text()
+                .unwrap()
+                .text
+                .contains("<a ")
+        );
+
+        let mut raw_dot_map = Map::new();
+        raw_dot_map.insert(
+            "source".to_string(),
+            Value::String(dot_linked_src.to_string()),
+        );
+        let dot_via_render_chart = server
+            .render_chart(Parameters(RenderChartParams {
+                chart_type: ChartType::Dot,
+                options: raw_dot_map,
+                format: ImageFormat::Svg,
+                scale: None,
+            }))
+            .await
+            .unwrap();
+        assert!(
+            !dot_via_render_chart.content[0]
+                .as_text()
+                .unwrap()
+                .text
+                .contains("<a ")
+        );
+
+        let dot_allowed_res = server
+            .render_dot(Parameters(RenderDotParams {
+                source: dot_linked_src.to_string(),
+                theme: None,
+                font_family: None,
+                width: None,
+                height: None,
+                title_text: None,
+                allow_links: Some(true),
+                format: ImageFormat::Svg,
+                scale: None,
+            }))
+            .await
+            .unwrap();
+        assert!(
+            dot_allowed_res.content[0]
+                .as_text()
+                .unwrap()
+                .text
+                .contains("<a ")
+        );
+
+        let dot_png = server
+            .render_dot(Parameters(RenderDotParams {
+                source: "graph { A -- B; B -- C; }".to_string(),
+                theme: None,
+                font_family: None,
+                width: None,
+                height: None,
+                title_text: None,
+                allow_links: None,
+                format: ImageFormat::Png,
+                scale: Some(2.0),
+            }))
+            .await
+            .unwrap();
+        assert_ne!(dot_png.is_error, Some(true));
+        assert!(!dot_png.content[0].as_image().unwrap().data.is_empty());
     }
 
     #[test]
@@ -1613,9 +1971,15 @@ mod tests {
             "charts://maps",
             "charts://mermaid/capabilities",
             "charts://examples/bar",
+            "charts://examples/dot",
+            "charts://examples/stat",
+            "charts://examples/timeline",
+            "charts://examples/word_cloud",
             "charts://examples/multi_chart",
             "charts://examples/mermaid/flowchart",
             "charts://examples/mermaid/graph",
+            "charts://examples/mermaid/gitGraph",
+            "charts://examples/mermaid/packet",
         ] {
             let (body, mime) =
                 read_resource_content(uri).unwrap_or_else(|e| panic!("{uri}: {e:?}"));
@@ -1628,7 +1992,7 @@ mod tests {
         assert!(empty_type.is_err());
         let missing = read_resource_content("charts://examples/nonexistent");
         assert!(missing.is_err());
-        let missing_diag = read_resource_content("charts://examples/mermaid/gitGraph");
+        let missing_diag = read_resource_content("charts://examples/mermaid/journey");
         assert!(missing_diag.is_err());
         let unknown = read_resource_content("charts://unknown");
         assert!(unknown.is_err());

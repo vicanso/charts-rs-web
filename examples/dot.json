@@ -1,0 +1,34 @@
+[
+  {
+    "id": "dotArchitecture",
+    "chart_type": "dot",
+    "label_zh": "DOT 架构图",
+    "label_en": "DOT architecture",
+    "short": "DOTArch",
+    "hint_zh": "有向图集群与端口表",
+    "hint_en": "Digraph clusters & table ports",
+    "glyph": "dot",
+    "options": {
+      "type": "dot",
+      "title_text": "Service Request Pipeline",
+      "sub_title_text": "Directed Graphviz DOT rendered in pure Rust",
+      "source": "digraph Architecture {\n  rankdir=LR;\n  nodesep=0.45;\n  ranksep=0.75;\n  node [shape=box, style=\"rounded,filled\", fontsize=12];\n  edge [fontsize=10];\n\n  client [label=\"Client\\nBrowser / SDK\", shape=ellipse, fillcolor=\"#eef2ff\", color=\"#4f46e5\"];\n\n  subgraph cluster_edge {\n    label=\"Edge & Auth\";\n    style=\"rounded,filled\";\n    fillcolor=\"#f8fafc\";\n    color=\"#94a3b8\";\n    gw [label=\"API Gateway\", fillcolor=\"#dbeafe\", color=\"#2563eb\"];\n    auth [label=\"JWT Verify?\", shape=diamond, fillcolor=\"#fef3c7\", color=\"#d97706\"];\n    gw -> auth [label=\"check\"];\n  }\n\n  subgraph cluster_core {\n    label=\"Core Services\";\n    style=\"rounded,filled\";\n    fillcolor=\"#f0fdf4\";\n    color=\"#86efac\";\n    api [label=<<b>Order Service</b><br/><font point-size=\"10\">gRPC :8080</font>>, fillcolor=\"#dcfce7\", color=\"#16a34a\"];\n    schema [shape=none, label=<\n      <table border=\"1\" cellborder=\"1\" cellspacing=\"0\" cellpadding=\"4\" bgcolor=\"#ffffff\" color=\"#0f766e\">\n        <tr><td bgcolor=\"#ccfbf1\" port=\"pk\"><b>orders_tbl</b></td></tr>\n        <tr><td port=\"id\" align=\"left\">+ id: uuid (PK)</td></tr>\n        <tr><td port=\"status\" align=\"left\">+ state: enum</td></tr>\n      </table>\n    >];\n    db [label=\"Primary DB\", shape=cylinder, fillcolor=\"#e0f2fe\", color=\"#0284c7\"];\n    api -> schema:pk [label=\"write\"];\n    schema:id -> db [label=\"WAL\"];\n  }\n\n  audit [label=\"Audit Log\", shape=note, fillcolor=\"#f1f5f9\", color=\"#64748b\"];\n\n  client -> gw [label=\"HTTPS\"];\n  auth -> api [label=\"ok\"];\n  auth -> audit [label=\"deny\", style=dashed, color=\"#dc2626\", constraint=false];\n  api -> audit [label=\"emit\", style=dotted];\n}"
+    }
+  },
+  {
+    "id": "dotNetwork",
+    "chart_type": "dot",
+    "label_zh": "DOT 网络拓扑",
+    "label_en": "DOT network",
+    "short": "DOTNet",
+    "hint_zh": "无向图力导向布局",
+    "hint_en": "Undirected force layout",
+    "glyph": "graph",
+    "options": {
+      "type": "dot",
+      "title_text": "Cluster Interconnect Topology",
+      "sub_title_text": "Undirected DOT graph via force layout",
+      "source": "graph Topology {\n  node [shape=box, style=\"rounded,filled\", fontsize=12];\n  edge [fontsize=10];\n\n  subgraph cluster_edge {\n    label=\"Ingress\";\n    style=\"rounded,filled\";\n    fillcolor=\"#eff6ff\";\n    color=\"#60a5fa\";\n    lb1 [label=\"Edge LB-1\", shape=doublecircle, fillcolor=\"#dbeafe\", color=\"#2563eb\"];\n    lb2 [label=\"Edge LB-2\", shape=doublecircle, fillcolor=\"#dbeafe\", color=\"#2563eb\"];\n    lb1 -- lb2 [label=\"VRRP\", style=dashed];\n  }\n\n  subgraph cluster_mesh {\n    label=\"Compute Mesh\";\n    style=\"rounded,filled\";\n    fillcolor=\"#ecfdf5\";\n    color=\"#34d399\";\n    n1 [label=\"Node A\", shape=hexagon, fillcolor=\"#d1fae5\", color=\"#059669\"];\n    n2 [label=\"Node B\", shape=hexagon, fillcolor=\"#d1fae5\", color=\"#059669\"];\n    n3 [label=\"Node C\", shape=hexagon, fillcolor=\"#d1fae5\", color=\"#059669\"];\n    n1 -- n2 [label=\"10GbE\"];\n    n2 -- n3 [label=\"10GbE\"];\n    n1 -- n3 [label=\"gossip\", style=dotted];\n  }\n\n  lb1 -- n1 [label=\"uplink\"];\n  lb1 -- n2;\n  lb2 -- n2;\n  lb2 -- n3 [label=\"uplink\"];\n}"
+    }
+  }
+]

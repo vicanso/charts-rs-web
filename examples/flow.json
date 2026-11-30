@@ -989,5 +989,61 @@
         }
       ]
     }
+  },
+  {
+    "id": "timelineChart",
+    "chart_type": "timeline",
+    "label_zh": "时间轴",
+    "label_en": "Timeline",
+    "short": "Timeline",
+    "hint_zh": "里程碑路线图",
+    "hint_en": "Milestone roadmap",
+    "glyph": "timeline",
+    "options": {
+      "type": "timeline",
+      "width": 900,
+      "title_text": "Product Roadmap 2024",
+      "title_align": "left",
+      "periods": [
+        {
+          "label": "Jan",
+          "section": "H1",
+          "events": [
+            "Kickoff",
+            "Hire 2 engineers"
+          ]
+        },
+        {
+          "label": "Mar",
+          "section": "H1",
+          "events": [
+            "Private beta"
+          ]
+        },
+        {
+          "label": "May",
+          "section": "H1",
+          "events": [
+            "Public beta",
+            "Pricing page",
+            "Docs site live"
+          ]
+        },
+        {
+          "label": "Aug",
+          "section": "H2",
+          "events": [
+            "General availability"
+          ]
+        },
+        {
+          "label": "Nov",
+          "section": "H2",
+          "events": [
+            "1,000 paying customers celebrated with a long sentence to test wrapping"
+          ]
+        }
+      ]
+    }
   }
 ]

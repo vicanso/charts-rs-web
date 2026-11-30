@@ -215,5 +215,131 @@
       "type": "mermaid",
       "source": "treemap-beta\n  title Monthly Cloud Spend Breakdown\n  \"Compute\"\n    \"API Cluster\": 420\n    \"Worker Nodes\": 290\n    \"GPU Inference\": 180:::highlight\n  \"Storage\"\n    \"Object Store\": 210\n    \"Block Volumes\": 145\n  \"Networking\"\n    \"CDN Edge\": 165\n    \"Egress\": 90\n  classDef highlight fill:#0ea5e9"
     }
+  },
+  {
+    "id": "mermaidTimeline",
+    "chart_type": "mermaid",
+    "diagram_type": "timeline",
+    "label_zh": "Mermaid 时间轴",
+    "label_en": "Mermaid timeline",
+    "short": "MTimeline",
+    "hint_zh": "历史节点演进",
+    "hint_en": "Chronological events",
+    "glyph": "timeline",
+    "options": {
+      "type": "mermaid",
+      "source": "timeline\n  title History of Social Media Platform\n  section Early Days\n    2002 : LinkedIn\n    2004 : Facebook\n         : Google\n    2005 : YouTube\n  section Modern Era\n    2006 : Twitter\n    2010 : Instagram<br>Launch"
+    }
+  },
+  {
+    "id": "mermaidPacket",
+    "chart_type": "mermaid",
+    "diagram_type": "packet-beta",
+    "label_zh": "Mermaid 协议报文",
+    "label_en": "Mermaid packet",
+    "short": "MPacket",
+    "hint_zh": "位段帧结构",
+    "hint_en": "Bit-field packet layout",
+    "glyph": "table",
+    "options": {
+      "type": "mermaid",
+      "source": "packet-beta\n  title TCP Packet\n  0-15: \"Source Port\"\n  16-31: \"Destination Port\"\n  32-63: \"Sequence Number\"\n  64-95: \"Acknowledgment Number\"\n  96-99: \"Data Offset\"\n  100-105: \"Reserved\"\n  106: \"URG\"\n  107: \"ACK\"\n  108: \"PSH\"\n  109: \"RST\"\n  110: \"SYN\"\n  111: \"FIN\"\n  112-127: \"Window\"\n  128-143: \"Checksum\"\n  144-159: \"Urgent Pointer\"\n  160-191: \"(Options and Padding)\"\n  192-255: \"Data (variable length)\""
+    }
+  },
+  {
+    "id": "mermaidKanban",
+    "chart_type": "mermaid",
+    "diagram_type": "kanban",
+    "label_zh": "Mermaid 看板",
+    "label_en": "Mermaid kanban",
+    "short": "MKanban",
+    "hint_zh": "任务列与优先级",
+    "hint_en": "Task columns & priority",
+    "glyph": "multi",
+    "options": {
+      "type": "mermaid",
+      "source": "kanban\n  Todo\n    [Create Documentation]\n    docs[Create Blog about the new diagram]\n  [In progress]\n    id6[Create renderer so that it works in all cases, plus some extra text to exercise wrapping across several lines]@{ priority: 'High' }\n  id10[Ready for test]\n    id4[Create parsing tests]@{ ticket: MC-2038, assigned: 'K.Sveidqvist', priority: 'Very High' }\n    id66[last item]@{ priority: 'Very Low', assigned: 'knsv' }\n  id11[Done]\n    id5[define getData]@{ priority: 'Low' }\n    id3[Update DB function]@{ ticket: MC-2037, assigned: knsv }"
+    }
+  },
+  {
+    "id": "mermaidGitGraph",
+    "chart_type": "mermaid",
+    "diagram_type": "gitGraph",
+    "label_zh": "Mermaid Git 分支",
+    "label_en": "Mermaid gitGraph",
+    "short": "MGit",
+    "hint_zh": "提交合并与标签",
+    "hint_en": "Branches, merges & tags",
+    "glyph": "tree",
+    "options": {
+      "type": "mermaid",
+      "source": "gitGraph\n  commit id: \"init\"\n  commit id: \"setup\" tag: \"v0.1\"\n  branch develop\n  commit id: \"dev-1\"\n  branch feature\n  commit id: \"feat-a\"\n  commit id: \"feat-b\" type: HIGHLIGHT\n  checkout develop\n  merge feature id: \"merge-ft\"\n  checkout main\n  commit id: \"hotfix\" type: REVERSE\n  merge develop id: \"release\" tag: \"v1.0\"\n  checkout feature\n  cherry-pick id: \"hotfix\""
+    }
+  },
+  {
+    "id": "mermaidBlock",
+    "chart_type": "mermaid",
+    "diagram_type": "block-beta",
+    "label_zh": "Mermaid 方块图",
+    "label_en": "Mermaid block",
+    "short": "MBlock",
+    "hint_zh": "网格块级架构",
+    "hint_en": "Grid block layout",
+    "glyph": "multi",
+    "options": {
+      "type": "mermaid",
+      "source": "block-beta\n  columns 3\n  api[\"API Gateway\"]:3\n  block:compute:2[\"Compute Cluster\"]\n    columns 2\n    auth[\"Auth\"]\n    worker[\"Worker\"]\n    cache[(\"Redis Cache\")]:2\n  end\n  db[(\"Primary DB\")]\n  space\n  sync<[\"Async CDC\"]>(right)\n  dw[\"Warehouse\"]\n  api --> compute\n  api --> db\n  db --> dw\n  classDef accent fill:#e0f2fe,stroke:#0284c7,color:#0c4a6e\n  class api accent\n  style dw fill:#dcfce7,stroke:#16a34a,color:#14532d"
+    }
+  },
+  {
+    "id": "mermaidArchitecture",
+    "chart_type": "mermaid",
+    "diagram_type": "architecture-beta",
+    "label_zh": "Mermaid 架构图",
+    "label_en": "Mermaid architecture",
+    "short": "MArch",
+    "hint_zh": "云服务分组拓扑",
+    "hint_en": "Cloud service topology",
+    "glyph": "dot",
+    "options": {
+      "type": "mermaid",
+      "source": "architecture-beta\n  service internet(internet)[Users]\n  service gw(gateway)[API Gateway]\n  group vpc(cloud)[Production VPC]\n  group compute(server)[Compute Tier] in vpc\n  service api(api)[API Service] in compute\n  service worker(queue)[Event Worker] in compute\n  junction hub in vpc\n  service cache(cache)[Redis Cache] in vpc\n  service db(database)[Primary DB] in vpc\n  service storage(disk)[Object Storage] in vpc\n  internet:R --> L:gw\n  gw:R --> L:api\n  api:B --> T:worker\n  api:R -- L:hub\n  hub:R --> L:cache\n  hub:B --> T:db\n  worker:R --> L:db\n  db:R <--> L:storage"
+    }
+  },
+  {
+    "id": "mermaidSketch",
+    "chart_type": "mermaid",
+    "diagram_type": "flowchart",
+    "label_zh": "Mermaid 手绘风",
+    "label_en": "Mermaid sketch",
+    "short": "MSketch",
+    "hint_zh": "handDrawn 手绘效果",
+    "hint_en": "Hand-drawn look mode",
+    "glyph": "mermaid",
+    "options": {
+      "type": "mermaid",
+      "title_text": "Mermaid Hand-Drawn Look",
+      "source": "---\nconfig:\n  look: handDrawn\n  handDrawnSeed: 7\n---\nflowchart LR\n  A([User Prompt]) --> B{Validate Schema}\n  subgraph Core[Pure-Rust Engine]\n    C[Layout Solver] --> D[Sketch SVG Pass]\n  end\n  B -->|OK| C\n  D --> E[(SVG / PNG)]"
+    }
+  },
+  {
+    "id": "mermaidThemeVariables",
+    "chart_type": "mermaid",
+    "diagram_type": "flowchart",
+    "label_zh": "Mermaid 自定义变量",
+    "label_en": "Mermaid themeVariables",
+    "short": "MVars",
+    "hint_zh": "themeVariables 定制配色",
+    "hint_en": "Custom themeVariables palette",
+    "glyph": "mermaid",
+    "options": {
+      "type": "mermaid",
+      "title_text": "Mermaid themeVariables (base theme)",
+      "theme_variables": {
+        "titleColor": "#312e81",
+        "clusterBorder": "#a5b4fc"
+      },
+      "source": "---\nconfig:\n  theme: base\n  themeVariables:\n    primaryColor: '#4f46e5'\n    secondaryColor: '#0ea5e9'\n    tertiaryColor: '#eef2ff'\n    lineColor: '#6366f1'\n    textColor: '#1e1b4b'\n    edgeLabelBackground: '#ffffff'\n---\nflowchart LR\n  subgraph Platform\n    A[API Gateway] -->|verify| B{Auth Service}\n    B -->|valid| C[(Primary DB)]\n  end\n  B -->|deny| D([Audit Log])"
+    }
   }
 ]

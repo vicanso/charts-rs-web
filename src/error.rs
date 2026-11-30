@@ -28,6 +28,7 @@ impl From<charts_rs::Error> for HttpError {
         let category = match &value {
             charts_rs::Error::FontNotFound { .. } | charts_rs::Error::ParseFont { .. } => "font",
             charts_rs::Error::Mermaid { .. } => "mermaid",
+            charts_rs::Error::Dot { .. } => "dot",
             charts_rs::Error::Size { .. }
             | charts_rs::Error::Raw { .. }
             | charts_rs::Error::Parse { .. }

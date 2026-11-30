@@ -2078,5 +2078,104 @@
       ],
       "geo_json": "demo"
     }
+  },
+  {
+    "id": "boxPlotViolin",
+    "chart_type": "box_plot",
+    "label_zh": "小提琴图",
+    "label_en": "Violin plot",
+    "short": "Violin",
+    "hint_zh": "核密度分布",
+    "hint_en": "Kernel density spread",
+    "glyph": "box",
+    "options": {
+      "type": "box_plot",
+      "width": 680,
+      "height": 420,
+      "title_text": "API Latency Distribution (ms)",
+      "x_axis_data": [
+        "Gateway",
+        "Auth",
+        "Search",
+        "Checkout"
+      ],
+      "violin_series": [
+        {
+          "name": "v2.4",
+          "data": [
+            [8, 10, 11, 12, 13, 14, 14, 15, 16, 16, 17, 18, 18, 19, 20, 21, 22, 24, 26, 29],
+            [12, 15, 16, 18, 19, 20, 21, 22, 22, 23, 24, 24, 25, 26, 27, 29, 31, 34, 38, 42],
+            [14, 15, 16, 16, 17, 17, 18, 18, 19, 19, 20, 20, 21, 22, 58, 60, 62, 63, 64, 65, 66, 68, 70, 72],
+            [22, 25, 27, 28, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 47, 50, 54, 58]
+          ]
+        },
+        {
+          "name": "v2.5",
+          "data": [
+            [7, 8, 9, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 16, 17, 18, 19, 20, 22],
+            [10, 12, 13, 14, 15, 16, 16, 17, 18, 18, 19, 19, 20, 21, 22, 23, 24, 26, 28, 30],
+            [12, 14, 15, 16, 16, 17, 18, 18, 19, 20, 21, 22, 23, 24, 25, 27, 29, 32, 35, 38],
+            [18, 20, 22, 23, 24, 25, 26, 27, 27, 28, 29, 30, 31, 32, 33, 35, 37, 39, 41, 44]
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "id": "mapBubble",
+    "chart_type": "map",
+    "label_zh": "地图气泡图",
+    "label_en": "Map bubble",
+    "short": "MapBub",
+    "hint_zh": "地图散点气泡",
+    "hint_en": "Geo bubble overlay",
+    "glyph": "map",
+    "options": {
+      "type": "map",
+      "title_text": "Regional Cloud Traffic & PoP Load",
+      "title_align": "left",
+      "sub_title_text": "PoP throughput (req/s) by tier over regional bandwidth utilization",
+      "sub_title_align": "left",
+      "colors": [
+        "#f1f5f9",
+        "#dbeafe",
+        "#93c5fd"
+      ],
+      "thresholds": [
+        45,
+        70
+      ],
+      "border_color": "#ffffff",
+      "border_width": 1.2,
+      "tooltip_show": true,
+      "point_label_show": true,
+      "point_label_formatter": "{b} {c}",
+      "point_min_size": 5,
+      "point_max_size": 18,
+      "data": [
+        ["Alder", 72],
+        ["Birch", 58],
+        ["Cedar", 86],
+        ["Dune", 34],
+        ["Elm", 42],
+        ["Fir", 68],
+        ["Glen", 94],
+        ["Heath", 29],
+        ["Ivy", 38],
+        ["Juniper", 64],
+        ["Kelp", 52]
+      ],
+      "points": [
+        {"name": "Glen Core", "coord": [114.29, 26.1], "value": 980, "category": "Core Hub"},
+        {"name": "Cedar West", "coord": [110.17, 29.73], "value": 760, "category": "Core Hub"},
+        {"name": "Alder North", "coord": [102.36, 29.55], "value": 540, "category": "Core Hub"},
+        {"name": "Birch Hub", "coord": [106.35, 29.29], "value": 410, "category": "Edge PoP"},
+        {"name": "Fir South", "coord": [110.5, 25.0], "value": 320, "category": "Edge PoP"},
+        {"name": "Juniper Bay", "coord": [110.2, 21.8], "value": 290, "category": "Edge PoP"},
+        {"name": "Dune Edge", "coord": [102.2, 25.5], "value": 210, "category": "Edge PoP"},
+        {"name": "Heath PoP", "coord": [101.8, 22.0], "value": 140, "category": "Edge PoP"}
+      ],
+      "geo_json": "demo"
+    }
   }
 ]

@@ -200,6 +200,7 @@ pub fn must_new_render_limits() -> charts_rs::RenderLimits {
         config.get_usize_value_default("maxDataPoints", limits.max_data_points);
     limits.max_mermaid_source =
         config.get_usize_value_default("maxMermaidSource", limits.max_mermaid_source);
+    limits.max_dot_source = config.get_usize_value_default("maxDotSource", limits.max_dot_source);
     limits
 }
 

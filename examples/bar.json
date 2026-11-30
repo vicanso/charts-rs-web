@@ -645,5 +645,170 @@
         ]
       ]
     }
+  },
+  {
+    "id": "barLollipop",
+    "chart_type": "bar",
+    "label_zh": "棒棒糖图",
+    "label_en": "Lollipop",
+    "short": "Lolli",
+    "hint_zh": "细杆圆点柱状",
+    "hint_en": "Stems with dots",
+    "glyph": "bar",
+    "options": {
+      "type": "bar",
+      "title_text": "Weekly Visits",
+      "title_align": "left",
+      "legend_show": false,
+      "bar_style": "lollipop",
+      "x_axis_data": [
+        "Mon",
+        "Tue",
+        "Wed",
+        "Thu",
+        "Fri",
+        "Sat",
+        "Sun"
+      ],
+      "series_list": [
+        {
+          "name": "Visits",
+          "label_show": true,
+          "data": [
+            120,
+            200,
+            150,
+            80,
+            70,
+            110,
+            130
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "id": "barSketch",
+    "chart_type": "bar",
+    "label_zh": "手绘柱线图",
+    "label_en": "Sketch bar",
+    "short": "Sketch",
+    "hint_zh": "手绘草图风格",
+    "hint_en": "Hand-drawn sketch style",
+    "glyph": "mix",
+    "options": {
+      "type": "bar",
+      "width": 640,
+      "height": 410,
+      "title_text": "Weekly Traffic (Sketch)",
+      "sub_title_text": "Hand-drawn bar + line mix",
+      "sketch": {
+        "roughness": 1.1,
+        "seed": 7
+      },
+      "x_axis_data": [
+        "Mon",
+        "Tue",
+        "Wed",
+        "Thu",
+        "Fri",
+        "Sat",
+        "Sun"
+      ],
+      "series_list": [
+        {
+          "name": "Organic",
+          "data": [
+            140,
+            185,
+            162,
+            210,
+            245,
+            190,
+            228
+          ],
+          "label_show": true
+        },
+        {
+          "name": "Direct",
+          "data": [
+            95,
+            118,
+            108,
+            134,
+            152,
+            128,
+            146
+          ]
+        },
+        {
+          "name": "Trend",
+          "category": "line",
+          "data": [
+            235,
+            303,
+            270,
+            344,
+            397,
+            318,
+            374
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "id": "horizontalBarDumbbell",
+    "chart_type": "horizontal_bar",
+    "label_zh": "哑铃图",
+    "label_en": "Dumbbell",
+    "short": "Dumbbell",
+    "hint_zh": "前后对比区间",
+    "hint_en": "Before vs after range",
+    "glyph": "hbar",
+    "options": {
+      "type": "horizontal_bar",
+      "title_text": "Latency Comparison (ms)",
+      "title_align": "left",
+      "legend_align": "right",
+      "margin": {
+        "left": 10,
+        "top": 10,
+        "right": 35,
+        "bottom": 10
+      },
+      "bar_style": "dumbbell",
+      "x_axis_data": [
+        "API",
+        "DB",
+        "Cache",
+        "Queue",
+        "Search"
+      ],
+      "series_list": [
+        {
+          "name": "Before",
+          "label_show": true,
+          "data": [
+            320,
+            180,
+            45,
+            90,
+            260
+          ]
+        },
+        {
+          "name": "After",
+          "label_show": true,
+          "data": [
+            140,
+            120,
+            20,
+            60,
+            150
+          ]
+        }
+      ]
+    }
   }
 ]

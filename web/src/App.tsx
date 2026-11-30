@@ -232,8 +232,18 @@ type GlyphKind =
   | "bullet"
   | "flows"
   | "mermaid"
+  | "dot"
+  | "stat"
+  | "timeline"
+  | "wordcloud"
   | "table"
   | "multi";
+
+type SourceChartType = "mermaid" | "dot";
+
+function asSourceChartType(chartType: unknown): SourceChartType | null {
+  return chartType === "mermaid" || chartType === "dot" ? chartType : null;
+}
 
 type ExampleItem = {
   id: string;
@@ -532,6 +542,38 @@ function ChartGlyph({ kind, size = 16 }: { kind: GlyphKind; size?: number }) {
           <path d="M7.5 5h3a2 2 0 0 1 2 2v4M5 7v4a2 2 0 0 0 2 2h3.5" />
         </svg>
       );
+    case "dot":
+      return (
+        <svg {...common}>
+          <rect x="3" y="3" width="4.5" height="3.5" rx="1" />
+          <circle cx="13.5" cy="5" r="2" />
+          <rect x="6.5" y="11.5" width="5.5" height="3.5" rx="1" />
+          <path d="M7.5 4.8h4M5.3 6.5L8 11.5M13 7l-2.5 4.5" />
+        </svg>
+      );
+    case "stat":
+      return (
+        <svg {...common}>
+          <rect x="2.5" y="3.5" width="13" height="11" rx="1.8" />
+          <path d="M5 7h4M5 11.5l2.5-2 2.2 1.4 3.3-2.9" />
+        </svg>
+      );
+    case "timeline":
+      return (
+        <svg {...common}>
+          <path d="M2.5 9h13" />
+          <circle cx="5" cy="9" r="1.4" fill="currentColor" stroke="none" />
+          <circle cx="9.5" cy="9" r="1.4" fill="currentColor" stroke="none" />
+          <circle cx="13.5" cy="9" r="1.4" fill="currentColor" stroke="none" />
+          <path d="M5 7.5V4.5M9.5 10.5v3M13.5 7.5V5" strokeOpacity="0.65" />
+        </svg>
+      );
+    case "wordcloud":
+      return (
+        <svg {...common}>
+          <path d="M3.5 8h11M5 5h6M4.5 11h8M7 14h4" />
+        </svg>
+      );
     case "table":
       return (
         <svg {...common}>
@@ -639,7 +681,7 @@ function parseSvgSize(svg: string): { width: number; height: number } {
   return { width: 0, height: 0 };
 }
 
-// Full-mode base option defaults for standard charts (table, multi and mermaid omit base axis/legend defaults).
+// Full-mode base option defaults for standard charts (table, multi, mermaid and dot omit base axis/legend defaults).
 const defaultOption: Record<string, unknown> = {
   width: 600,
   height: 400,
@@ -673,7 +715,8 @@ function isCommonBaseChart(chartType: string): boolean {
     chartType !== "table" &&
     chartType !== "multi" &&
     chartType !== "multi_chart" &&
-    chartType !== "mermaid"
+    chartType !== "mermaid" &&
+    chartType !== "dot"
   );
 }
 
@@ -706,8 +749,9 @@ interface AppState {
   categories: ExampleCategory[];
   examplesById: Record<string, ExampleItem>;
   currentChartType: string;
-  editorMode: "json" | "mermaid";
-  mermaidOptions: Record<string, unknown> | null;
+  editorMode: "json" | "source";
+  sourceChartType: SourceChartType | null;
+  sourceOptions: Record<string, unknown> | null;
   galleryQuery: string;
   galleryExpanded: boolean;
   galleryCategory: string;
@@ -961,7 +1005,8 @@ class App extends Component<any, AppState> {
       examplesById: {},
       currentChartType: "",
       editorMode: "json",
-      mermaidOptions: null,
+      sourceChartType: null,
+      sourceOptions: null,
       galleryQuery: "",
       galleryExpanded: false,
       galleryCategory: prefs.galleryCategory || "all",
@@ -1100,19 +1145,22 @@ class App extends Component<any, AppState> {
       nextState.currentChartType = "";
       nextState.galleryExpanded = false;
       nextState.jsonError = "";
-      if (opts.type === "mermaid") {
-        nextState.editorMode = "mermaid";
-        nextState.mermaidOptions = opts;
+      const loadedSourceType = asSourceChartType(opts.type);
+      if (loadedSourceType) {
+        nextState.editorMode = "source";
+        nextState.sourceChartType = loadedSourceType;
+        nextState.sourceOptions = opts;
       } else {
         nextState.editorMode = "json";
-        nextState.mermaidOptions = null;
+        nextState.sourceChartType = null;
+        nextState.sourceOptions = null;
       }
     }
 
     this.setState(nextState as AppState, () => {
       if (loadedShortLink) {
         const opts = loadedShortLink.options || {};
-        if (opts.type === "mermaid") {
+        if (asSourceChartType(opts.type)) {
           const source = typeof opts.source === "string" ? opts.source : "";
           this.setEditorValue(source, "plaintext");
         } else {
@@ -1372,12 +1420,12 @@ class App extends Component<any, AppState> {
     if (!ed) {
       return null;
     }
-    if (this.state.editorMode === "mermaid") {
+    if (this.state.editorMode === "source" && this.state.sourceChartType) {
       if (this.state.jsonError) {
         this.setState({ jsonError: "" });
       }
-      const base = Object.assign({}, this.state.mermaidOptions || {});
-      base.type = "mermaid";
+      const base = Object.assign({}, this.state.sourceOptions || {});
+      base.type = this.state.sourceChartType;
       base.source = ed.getValue();
       base.theme = this.state.theme;
       base.compact = this.state.compact;
@@ -1443,12 +1491,14 @@ class App extends Component<any, AppState> {
     this.persistPrefs({ currentChartType: exampleId });
     const raw = this.applyThemeFontCompact(this.buildOptionsForExample(item));
 
-    if (item.chart_type === "mermaid") {
+    const sourceType = asSourceChartType(item.chart_type);
+    if (sourceType) {
       const source = typeof raw.source === "string" ? raw.source : "";
       this.setState(
         {
-          editorMode: "mermaid",
-          mermaidOptions: raw,
+          editorMode: "source",
+          sourceChartType: sourceType,
+          sourceOptions: raw,
           jsonError: "",
         },
         () => {
@@ -1464,7 +1514,8 @@ class App extends Component<any, AppState> {
     this.setState(
       {
         editorMode: "json",
-        mermaidOptions: null,
+        sourceChartType: null,
+        sourceOptions: null,
         jsonError: "",
       },
       () => {
@@ -1476,7 +1527,7 @@ class App extends Component<any, AppState> {
     );
   }
 
-  switchEditorMode(target: "mermaid" | "json") {
+  switchEditorMode(target: "source" | "json") {
     if (target === this.state.editorMode) {
       return;
     }
@@ -1486,9 +1537,18 @@ class App extends Component<any, AppState> {
     if (target === "json") {
       const full = this.getChartOption(false);
       if (!full) return;
-      this.setState({ editorMode: "json", mermaidOptions: full }, () => {
-        this.setEditorValue(formatJson(full), "json");
-      });
+      const nextSourceType =
+        asSourceChartType(full.type) || this.state.sourceChartType;
+      this.setState(
+        {
+          editorMode: "json",
+          sourceChartType: nextSourceType,
+          sourceOptions: full,
+        },
+        () => {
+          this.setEditorValue(formatJson(full), "json");
+        },
+      );
       return;
     }
 
@@ -1496,9 +1556,19 @@ class App extends Component<any, AppState> {
     if (!parsed) {
       return;
     }
+    const nextSourceType =
+      asSourceChartType(parsed.type) || this.state.sourceChartType;
+    if (!nextSourceType) {
+      return;
+    }
     const source = typeof parsed.source === "string" ? parsed.source : "";
     this.setState(
-      { editorMode: "mermaid", mermaidOptions: parsed, jsonError: "" },
+      {
+        editorMode: "source",
+        sourceChartType: nextSourceType,
+        sourceOptions: parsed,
+        jsonError: "",
+      },
       () => {
         this.setEditorValue(source, "plaintext");
       },
@@ -1541,8 +1611,8 @@ class App extends Component<any, AppState> {
       return;
     }
     const updated = this.applyThemeFontCompact(options);
-    if (this.state.editorMode === "mermaid") {
-      this.setState({ mermaidOptions: updated });
+    if (this.state.editorMode === "source") {
+      this.setState({ sourceOptions: updated });
       return;
     }
     this.setEditorValue(formatJson(updated), "json");
@@ -1659,6 +1729,14 @@ class App extends Component<any, AppState> {
             <li>
               <code>render_mermaid</code>
               {this.t("mcpToolRenderMermaid")}
+            </li>
+            <li>
+              <code>validate_dot</code>
+              {this.t("mcpToolValidateDot")}
+            </li>
+            <li>
+              <code>render_dot</code>
+              {this.t("mcpToolRenderDot")}
             </li>
           </ul>
         </section>
@@ -1926,6 +2004,7 @@ class App extends Component<any, AppState> {
       examplesById,
       currentChartType,
       editorMode,
+      sourceChartType,
       themes,
       galleryQuery,
       galleryExpanded,
@@ -1947,8 +2026,19 @@ class App extends Component<any, AppState> {
       (format !== "svg" && Boolean(imageData));
     const current = examplesById[currentChartType];
     const currentText = current ? itemText(current, lang) : null;
-    const isMermaid =
-      current?.chart_type === "mermaid" || editorMode === "mermaid";
+    const activeSourceType =
+      asSourceChartType(current?.chart_type) || sourceChartType;
+    const isSourceChart = activeSourceType !== null;
+    const sourceLabel =
+      activeSourceType === "dot"
+        ? t("editorModeDot")
+        : t("editorModeMermaid");
+    const sourceTitle =
+      activeSourceType === "dot" ? t("dotSource") : t("mermaidSource");
+    const sourceTooltip =
+      activeSourceType === "dot"
+        ? t("dotModeTooltip")
+        : t("mermaidModeTooltip");
     const sidebarCategories = this.displayCategories(true);
     const totalCount = this.totalExampleCount();
     const runShortcut = isMac() ? "⌘↵" : "Ctrl+↵";
@@ -2400,8 +2490,8 @@ class App extends Component<any, AppState> {
                   <div className="pane-toolbar editor-toolbar">
                     <div className="pane-title-row">
                       <span className="pane-title">
-                        {editorMode === "mermaid"
-                          ? t("mermaidSource")
+                        {editorMode === "source"
+                          ? sourceTitle
                           : t("jsonOptions")}
                       </span>
                       {jsonError ? (
@@ -2414,19 +2504,19 @@ class App extends Component<any, AppState> {
                     </div>
 
                     <div className="editor-tools">
-                      {isMermaid && (
-                        <Tooltip title={t("mermaidModeTooltip")}>
+                      {isSourceChart && (
+                        <Tooltip title={sourceTooltip}>
                           <div
                             className="editor-mode-toggle"
                             role="group"
-                            aria-label={t("mermaidModeTooltip")}
+                            aria-label={sourceTooltip}
                           >
                             <button
                               type="button"
-                              className={`editor-mode-btn${editorMode === "mermaid" ? " active" : ""}`}
-                              onClick={() => this.switchEditorMode("mermaid")}
+                              className={`editor-mode-btn${editorMode === "source" ? " active" : ""}`}
+                              onClick={() => this.switchEditorMode("source")}
                             >
-                              {t("editorModeMermaid")}
+                              {sourceLabel}
                             </button>
                             <button
                               type="button"
@@ -2450,7 +2540,7 @@ class App extends Component<any, AppState> {
                         </span>
                       </Tooltip>
 
-                      {!(isMermaid && editorMode === "mermaid") && (
+                      {!(isSourceChart && editorMode === "source") && (
                         <Tooltip title={t("simpleTooltip")}>
                           <span className="switch-pair">
                             <Switch

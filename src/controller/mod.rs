@@ -1077,6 +1077,28 @@ mod tests {
     }
 
     #[test]
+    fn render_chart_supports_charts_rs_2_5_types_and_dot_errors() {
+        let samples: &[&[u8]] = &[
+            br#"{"type":"stat","items":[{"label":"Orders","value":3204,"delta":12.5,"sparkline":[3,4,5]}]}"#,
+            br#"{"type":"timeline","periods":[{"label":"Q1","events":["Beta"]},{"label":"Q2","events":["GA"]}]}"#,
+            br#"{"type":"word_cloud","words":[{"name":"Rust","value":95},{"name":"DOT","value":70}]}"#,
+            br#"{"type":"dot","source":"digraph { rankdir=LR; Client -> Gateway -> Database; }"}"#,
+            br#"{"type":"dot","source":"graph { A -- B; B -- C; }"}"#,
+            br#"{"type":"mermaid","source":"gitGraph\n  commit id: \"init\"\n  branch dev\n  commit id: \"feat\""}"#,
+            br#"{"type":"mermaid","source":"architecture-beta\n  service gw(gateway)[Gateway]\n  service db(database)[DB]\n  gw:R --> L:db"}"#,
+        ];
+        for json in samples {
+            let svg = render_chart(json, FormatType::Svg).expect("svg");
+            assert!(svg.starts_with(b"<svg"));
+        }
+
+        let bad_dot = br#"{"type":"dot","source":"digraph { A -> ; }"}"#;
+        let err = render_chart(bad_dot, FormatType::Svg).unwrap_err();
+        assert_eq!(err.category, "dot");
+        assert_eq!(err.code, "dot");
+    }
+
+    #[test]
     fn render_chart_enforces_render_limits() {
         let oversized = serde_json::json!({
             "type": "bar",

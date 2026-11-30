@@ -82,6 +82,7 @@ CREATE TABLE IF NOT EXISTS `chart_short_links` (
 | `LIMITS_MAXCANVASSIDE` | Maximum scaled canvas `width` / `height` in pixels | `8192` |
 | `LIMITS_MAXDATAPOINTS` | Maximum total array elements across chart JSON | `100000` |
 | `LIMITS_MAXMERMAIDSOURCE` | Maximum Mermaid `source` size in bytes | `65536` (64 KiB) |
+| `LIMITS_MAXDOTSOURCE` | Maximum Graphviz DOT `source` size in bytes | `65536` (64 KiB) |
 | `SHORTLINK_STORE` | `memory`, `redis`, `database`, `postgres`, or `mysql` | Empty (auto-detect) |
 | `SHORTLINK_DEFAULTTTL` | Default short-link TTL in seconds (`memory` / `redis`) | `86400` (24h) |
 | `SHORTLINK_MAXTTL` | Maximum short-link TTL in seconds (`memory` / `redis`) | `604800` (7d) |
