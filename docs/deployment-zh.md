@@ -83,6 +83,7 @@ CREATE TABLE IF NOT EXISTS `chart_short_links` (
 | `LIMITS_MAXDATAPOINTS` | 全部 JSON 数组元素总数上限 | `100000` |
 | `LIMITS_MAXMERMAIDSOURCE` | Mermaid `source` 最大字节数 | `65536`（64 KiB） |
 | `LIMITS_MAXDOTSOURCE` | Graphviz DOT `source` 最大字节数 | `65536`（64 KiB） |
+| `LIMITS_MAXDIAGRAMSOURCE` | 全部 8 种图语言统一的默认 `source` 字节上限（也可按需单独设 `LIMITS_MAXD2SOURCE` 等） | `65536`（64 KiB） |
 | `SHORTLINK_STORE` | 短链存储后端：`memory`、`redis`、`database`、`postgres` 或 `mysql` | 空（自动识别） |
 | `SHORTLINK_DEFAULTTTL` | 短链默认过期时间（秒，仅 `memory` / `redis` 生效） | `86400`（24 小时） |
 | `SHORTLINK_MAXTTL` | 短链允许的最大过期时间（秒，仅 `memory` / `redis` 生效） | `604800`（7 天） |

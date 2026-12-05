@@ -2,7 +2,7 @@
 
 [中文](./README-zh.md) · [Online Playground](https://charts.vicanso.dev/) · [charts-rs](https://github.com/vicanso/charts-rs)
 
-**Pure-Rust chart, Mermaid & Graphviz DOT rendering server, Web Workbench, and MCP Server** powered by [`charts-rs`](https://github.com/vicanso/charts-rs). Renders **34 chart types** (31 core charts + `multi` composite canvas + `mermaid` + `dot`), **19 Mermaid diagram types**, and **Graphviz DOT** directly to **SVG, PNG, JPEG, WebP, or AVIF** — with zero headless browser or Node.js runtime dependencies.
+**Pure-Rust chart & diagram rendering server, Web Workbench, and MCP Server** powered by [`charts-rs`](https://github.com/vicanso/charts-rs). Renders **40 chart types** (31 core charts + `multi` composite canvas + 8 pure-Rust diagram DSLs: `mermaid`, `dot`, `c4`, `d2`, `plantuml`, `dbml`, `wavedrom`, `svgbob`), **24 Mermaid diagram types**, and transpiles **10 deterministic engineering source formats** (`sources`) directly to **SVG, PNG, JPEG, WebP, or AVIF** — with zero headless browser or Node.js runtime dependencies.
 
 [![Apache licensed](https://img.shields.io/badge/license-apache2-blue.svg)](./LICENSE)
 [![Docker Image](https://img.shields.io/docker/pulls/vicanso/charts-rs-web.svg)](https://hub.docker.com/r/vicanso/charts-rs-web)
@@ -19,9 +19,9 @@
 ## Highlights
 
 - **Zero browser runtime**: Pure-Rust SVG generation and raster encoding (`SVG`, `PNG`, `JPEG`, `WebP`, `AVIF`) with HiDPI `scale` (`1`–`4`) and quality controls.
-- **34 chart types + 19 Mermaid diagrams + Graphviz DOT**: Covers bar/lollipop/dumbbell, line/slope, pie, scatter, candlestick, violin/box plot, heatmap, radar, stat, timeline, bullet, word cloud, sankey, chord, treemap, sunburst, gantt, GeoJSON map/bubble/flows, inline-sparkline tables, `MultiChart` grid/composites, sketch mode, 19 Mermaid engines, and Graphviz DOT (`digraph` / `graph`).
-- **Interactive Web Workbench & Gallery**: Embedded React + Monaco workspace with 94 curated examples (70 chart variants + 22 Mermaid + 2 DOT), `Mermaid` / `DOT` source & `JSON` editor modes, light/dark sync, and short-link sharing (`/s/{id}` and `/?s={id}`).
-- **Stateless MCP Server (`/mcp`) & LLM Docs (`/llms.txt`, `/llms-full.txt`)**: Streamable HTTP MCP with 8 tools, 8 `charts://` resources/templates, Draft 2020-12 JSON Schemas, and multi-issue pre-validation.
+- **40 chart types + 8 diagram DSLs + 10 source transpilers**: Covers bar/lollipop/dumbbell, line/slope, pie, scatter, candlestick, violin/box plot, heatmap, radar, stat, timeline, bullet, word cloud, sankey, chord, treemap, sunburst, gantt, GeoJSON map/bubble/flows, inline-sparkline tables, `MultiChart` grid/composites, sketch mode, 24 canonical Mermaid engines (including Mermaid C4), Graphviz DOT (`digraph`/`graph`), C4 (Structurizr/Mermaid/PlantUML), D2, DBML, PlantUML, WaveDrom, svgbob, plus deterministic transpilers for SQL DDL, OpenAPI, JSON Schema, GraphQL SDL, Protobuf, Markdown, JSON, Cargo, Go, and npm lockfiles.
+- **Interactive Web Workbench & Gallery**: Embedded React + Monaco workspace with 114 curated examples (70 chart variants + 27 Mermaid + 17 diagram DSLs), dual source & `JSON` editor modes across all 8 diagram DSLs, a one-click source-format importer/transpiler, light/dark sync, and short-link sharing (`/s/{id}` and `/?s={id}`).
+- **Stateless MCP Server (`/mcp`) & LLM Docs (`/llms.txt`, `/llms-full.txt`)**: Streamable HTTP MCP converged to 7 unified tools (`list_chart_types`, `get_chart_schema`, `validate_chart`, `render_chart`, `validate_diagram`, `render_diagram`, `convert_source`) and 10 `charts://` resources/templates, with Draft 2020-12 JSON Schemas and multi-issue pre-validation.
 - **Pluggable Short-Link Storage**: Bounded in-memory TTL store by default, or switch to **Redis** (standalone, TLS, Cluster) with TTL, or **PostgreSQL / MySQL** via pure-Rust **SQLx** for permanent storage.
 
 ## Quick Start
@@ -50,11 +50,16 @@ curl -sX POST http://127.0.0.1:5000/api/charts/svg \
   -d '{"type":"mermaid","source":"flowchart LR\n  A[Client] --> B{Gateway}\n  B -->|OK| C[(Database)]"}' \
   -o flow.svg
 
-# Render a Graphviz DOT diagram to SVG
+# Render a D2 architecture diagram to SVG
 curl -sX POST http://127.0.0.1:5000/api/charts/svg \
   -H 'Content-Type: application/json' \
-  -d '{"type":"dot","source":"digraph { rankdir=LR; Client -> Gateway -> Database; }"}' \
-  -o dot.svg
+  -d '{"type":"d2","source":"direction: right\nweb -> api: HTTPS\napi -> db: SQL"}' \
+  -o arch.svg
+
+# Transpile SQL DDL directly into a Mermaid ER diagram SVG
+curl -sX POST 'http://127.0.0.1:5000/api/sources/convert?format=sql_ddl&render=svg' \
+  --data-binary 'CREATE TABLE users (id INT PRIMARY KEY); CREATE TABLE orders (id INT PRIMARY KEY, user_id INT REFERENCES users(id));' \
+  -o er.svg
 
 # Connect Claude Code over MCP
 claude mcp add --transport http charts http://127.0.0.1:5000/mcp
@@ -66,7 +71,7 @@ claude mcp add --transport http charts http://127.0.0.1:5000/mcp
 |---|---|
 | [HTTP & MCP API](./docs/api.md) | Endpoints, rendering parameters, Mermaid capabilities, validation errors, and `/mcp` setup |
 | [Deployment & Storage](./docs/deployment.md) | Memory / Redis / SQLx (PostgreSQL & MySQL) short-link backends, manual DDL, fonts, maps, and env vars |
-| [Chart, Mermaid & DOT Gallery](https://github.com/vicanso/charts-rs/blob/main/docs/gallery.md) | Visual catalog of all chart types, variants, Mermaid diagrams, and Graphviz DOT |
+| [Chart & Diagram DSL Gallery](https://github.com/vicanso/charts-rs/blob/main/docs/gallery.md) | Visual catalog of all chart types, variants, and diagram DSLs |
 | [JSON Options Reference](https://github.com/vicanso/charts-rs/blob/main/docs/json.md) | Complete per-field JSON options reference (or fetch `GET /llms-full.txt` from a running server) |
 
 ## License

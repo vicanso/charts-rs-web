@@ -233,16 +233,87 @@ type GlyphKind =
   | "flows"
   | "mermaid"
   | "dot"
+  | "c4"
+  | "d2"
+  | "dbml"
+  | "plantuml"
+  | "wavedrom"
+  | "svgbob"
   | "stat"
   | "timeline"
   | "wordcloud"
   | "table"
   | "multi";
 
-type SourceChartType = "mermaid" | "dot";
+type SourceChartType =
+  | "mermaid"
+  | "dot"
+  | "dbml"
+  | "wavedrom"
+  | "svgbob"
+  | "plantuml"
+  | "c4"
+  | "d2";
+
+const SOURCE_CHART_META: Record<
+  SourceChartType,
+  { badge: string; titleZh: string; titleEn: string }
+> = {
+  mermaid: { badge: "Mermaid", titleZh: "Mermaid 源码", titleEn: "Mermaid source" },
+  dot: { badge: "DOT", titleZh: "DOT 源码", titleEn: "DOT source" },
+  c4: { badge: "C4", titleZh: "C4 / Structurizr 源码", titleEn: "C4 source" },
+  d2: { badge: "D2", titleZh: "D2 源码", titleEn: "D2 source" },
+  dbml: { badge: "DBML", titleZh: "DBML 源码", titleEn: "DBML source" },
+  plantuml: { badge: "PlantUML", titleZh: "PlantUML 源码", titleEn: "PlantUML source" },
+  wavedrom: { badge: "WaveDrom", titleZh: "WaveJSON 源码", titleEn: "WaveJSON source" },
+  svgbob: { badge: "svgbob", titleZh: "svgbob ASCII 源码", titleEn: "svgbob source" },
+};
 
 function asSourceChartType(chartType: unknown): SourceChartType | null {
-  return chartType === "mermaid" || chartType === "dot" ? chartType : null;
+  return typeof chartType === "string" && chartType in SOURCE_CHART_META
+    ? (chartType as SourceChartType)
+    : null;
+}
+
+type SourceFormatInfo = {
+  format: string;
+  slug: string;
+  target_language: SourceChartType;
+  description: string;
+  minimal_example: string;
+};
+
+const DIAGRAM_CATEGORY_ALIASES = new Set([
+  "dot",
+  "c4",
+  "d2",
+  "dbml",
+  "plantuml",
+  "wavedrom",
+  "svgbob",
+]);
+
+function normalizeGalleryCategoryKey(
+  raw: string,
+  loadedCategoryKeys: string[],
+  examplesLoaded: boolean,
+): string {
+  if (raw === "all" || raw === "featured") {
+    return raw;
+  }
+  if (!examplesLoaded) {
+    return DIAGRAM_CATEGORY_ALIASES.has(raw) ? "diagrams" : raw;
+  }
+  if (loadedCategoryKeys.includes(raw)) {
+    return raw;
+  }
+  if (
+    DIAGRAM_CATEGORY_ALIASES.has(raw) &&
+    loadedCategoryKeys.includes("diagrams")
+  ) {
+    return "diagrams";
+  }
+  return "all";
 }
 
 type ExampleItem = {
@@ -551,6 +622,62 @@ function ChartGlyph({ kind, size = 16 }: { kind: GlyphKind; size?: number }) {
           <path d="M7.5 4.8h4M5.3 6.5L8 11.5M13 7l-2.5 4.5" />
         </svg>
       );
+    case "c4":
+      return (
+        <svg {...common}>
+          <rect x="2.5" y="3" width="5" height="4.5" rx="1" />
+          <rect x="10.5" y="3" width="5" height="4.5" rx="1" />
+          <rect x="6.5" y="10.5" width="5" height="4.5" rx="1" />
+          <path d="M5 7.5v1.5h8V7.5M9 9v1.5" />
+        </svg>
+      );
+    case "d2":
+      return (
+        <svg {...common}>
+          <rect
+            x="2.5"
+            y="3"
+            width="13"
+            height="12"
+            rx="1.8"
+            strokeDasharray="2 1.5"
+            strokeOpacity="0.6"
+          />
+          <rect x="4.5" y="5.5" width="4" height="3" rx="0.6" />
+          <rect x="9.5" y="10" width="4" height="3" rx="0.6" />
+          <path d="M6.5 8.5v2.8h3" />
+        </svg>
+      );
+    case "dbml":
+      return (
+        <svg {...common}>
+          <rect x="2.5" y="3.5" width="5.5" height="7" rx="0.8" />
+          <path d="M2.5 6h5.5" />
+          <rect x="10" y="7.5" width="5.5" height="7" rx="0.8" />
+          <path d="M10 10h5.5M8 7h2v4" />
+        </svg>
+      );
+    case "plantuml":
+      return (
+        <svg {...common}>
+          <rect x="3" y="3" width="4" height="2.8" rx="0.6" />
+          <rect x="11" y="3" width="4" height="2.8" rx="0.6" />
+          <path d="M5 5.8v9.2M13 5.8v9.2" strokeOpacity="0.55" />
+          <path d="M5.5 8.5h7M11 7l1.5 1.5L11 10M12.5 12.5h-7M7 11l-1.5 1.5L7 14" />
+        </svg>
+      );
+    case "wavedrom":
+      return (
+        <svg {...common}>
+          <path d="M2.5 12.5h2v-7h3v7h3v-7h3v7h2" />
+        </svg>
+      );
+    case "svgbob":
+      return (
+        <svg {...common}>
+          <path d="M3 4.5h5.5v4.5H3zM8.5 6.8h3v4.5M10 10l1.5 1.5L13 10M9 12.5h6" />
+        </svg>
+      );
     case "stat":
       return (
         <svg {...common}>
@@ -764,6 +891,11 @@ interface AppState {
   compact: boolean;
   lastOkAt: number | null;
   mcpOpen: boolean;
+  sourceFormats: SourceFormatInfo[];
+  sourceModalOpen: boolean;
+  sourceFormatSlug: string;
+  sourceInputText: string;
+  sourceConverting: boolean;
 }
 
 function loadChartFont() {
@@ -934,6 +1066,61 @@ const DEFAULT_EDITOR_WIDTH_PCT = 44;
 const MIN_EDITOR_WIDTH_PCT = 25;
 const MAX_EDITOR_WIDTH_PCT = 66;
 
+type HashRoute =
+  | { kind: "gallery"; category: string }
+  | { kind: "chart"; id: string }
+  | { kind: "mcp" }
+  | { kind: "none" };
+
+function decodeHashSegment(segment: string): string {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return segment;
+  }
+}
+
+function parseHashRoute(rawHash: string): HashRoute {
+  const trimmed = rawHash.trim().replace(/^#\/?/, "").replace(/\/+$/, "");
+  if (!trimmed) {
+    return { kind: "none" };
+  }
+  if (trimmed === "gallery") {
+    return { kind: "gallery", category: "all" };
+  }
+  if (trimmed.startsWith("gallery/")) {
+    const category = decodeHashSegment(trimmed.slice("gallery/".length));
+    return { kind: "gallery", category: category || "all" };
+  }
+  if (trimmed === "mcp") {
+    return { kind: "mcp" };
+  }
+  if (trimmed.startsWith("chart/")) {
+    const id = decodeHashSegment(trimmed.slice("chart/".length));
+    return id ? { kind: "chart", id } : { kind: "none" };
+  }
+  if (!trimmed.includes("/")) {
+    const id = decodeHashSegment(trimmed);
+    return id ? { kind: "chart", id } : { kind: "none" };
+  }
+  return { kind: "none" };
+}
+
+function formatHashRoute(route: HashRoute): string {
+  switch (route.kind) {
+    case "gallery":
+      return route.category && route.category !== "all"
+        ? `#gallery/${encodeURIComponent(route.category)}`
+        : "#gallery";
+    case "chart":
+      return route.id ? `#chart/${encodeURIComponent(route.id)}` : "";
+    case "mcp":
+      return "#mcp";
+    case "none":
+      return "";
+  }
+}
+
 class App extends Component<any, AppState> {
   editorInited: boolean;
   editorDom: RefObject<HTMLDivElement | null>;
@@ -975,6 +1162,22 @@ class App extends Component<any, AppState> {
 
     this.savedChartType = prefs.currentChartType || "";
 
+    const hasShortParam = Boolean(
+      new URLSearchParams(window.location.search).get("s")?.trim(),
+    );
+    const initialRoute = parseHashRoute(window.location.hash);
+    const initialGalleryExpanded =
+      !hasShortParam && initialRoute.kind === "gallery";
+    const initialGalleryCategory =
+      initialGalleryExpanded && initialRoute.kind === "gallery"
+        ? normalizeGalleryCategoryKey(initialRoute.category, [], false)
+        : normalizeGalleryCategoryKey(
+            prefs.galleryCategory || "all",
+            [],
+            false,
+          );
+    const initialMcpOpen = !hasShortParam && initialRoute.kind === "mcp";
+
     this.state = {
       uiTheme,
       chartThemeManual,
@@ -1008,8 +1211,8 @@ class App extends Component<any, AppState> {
       sourceChartType: null,
       sourceOptions: null,
       galleryQuery: "",
-      galleryExpanded: false,
-      galleryCategory: prefs.galleryCategory || "all",
+      galleryExpanded: initialGalleryExpanded,
+      galleryCategory: initialGalleryCategory,
       editorHeight: prefs.editorHeight || DEFAULT_EDITOR_HEIGHT,
       editorCollapsed: prefs.editorCollapsed ?? false,
       jsonError: "",
@@ -1018,7 +1221,12 @@ class App extends Component<any, AppState> {
       previewFit: prefs.previewFit ?? true,
       compact: prefs.compact ?? true,
       lastOkAt: null,
-      mcpOpen: false,
+      mcpOpen: initialMcpOpen,
+      sourceFormats: [],
+      sourceModalOpen: false,
+      sourceFormatSlug: "sql_ddl",
+      sourceInputText: "",
+      sourceConverting: false,
     };
   }
 
@@ -1026,6 +1234,8 @@ class App extends Component<any, AppState> {
     window.addEventListener("keydown", this.handleGlobalKeydown);
     window.addEventListener("mousemove", this.handleResizeMove);
     window.addEventListener("mouseup", this.handleResizeEnd);
+    window.addEventListener("hashchange", this.handleLocationChange);
+    window.addEventListener("popstate", this.handleLocationChange);
     this.syncDocumentLang();
 
     if (!this.editorInited && this.editorDom.current) {
@@ -1051,6 +1261,7 @@ class App extends Component<any, AppState> {
           families: string[];
           version: string;
           themes: string[];
+          source_formats?: SourceFormatInfo[];
         }>("./api/basic-info"),
         axios.get<ExamplesCatalogResponse>("./api/examples"),
         shortId
@@ -1077,25 +1288,38 @@ class App extends Component<any, AppState> {
           : data.themes[0];
         nextState.theme = fallbackTheme;
       }
+      if (Array.isArray(data.source_formats) && data.source_formats.length > 0) {
+        nextState.sourceFormats = data.source_formats;
+        nextState.sourceFormatSlug = data.source_formats[0].slug;
+      }
     }
 
+    const currentRoute = parseHashRoute(window.location.hash);
+
     let initialId = "";
+    let loadedCategoryKeys: string[] = [];
     if (examplesResult.status === "fulfilled") {
       const data = examplesResult.value.data;
+      loadedCategoryKeys = data.categories.map((cat) => cat.key);
       const byId: Record<string, ExampleItem> = {};
       for (const cat of data.categories) {
         for (const item of cat.items) {
           byId[item.id] = item;
         }
       }
+      const hashChartId =
+        !shortId && currentRoute.kind === "chart" && byId[currentRoute.id]
+          ? currentRoute.id
+          : "";
       const fallbackId =
         data.featured.find((id) => Boolean(byId[id])) ||
         data.categories[0]?.items[0]?.id ||
         "";
       initialId =
-        this.savedChartType && byId[this.savedChartType]
+        hashChartId ||
+        (this.savedChartType && byId[this.savedChartType]
           ? this.savedChartType
-          : fallbackId;
+          : fallbackId);
       nextState.examplesLoaded = true;
       nextState.featuredIds = data.featured;
       nextState.categories = data.categories;
@@ -1144,6 +1368,7 @@ class App extends Component<any, AppState> {
       }
       nextState.currentChartType = "";
       nextState.galleryExpanded = false;
+      nextState.mcpOpen = false;
       nextState.jsonError = "";
       const loadedSourceType = asSourceChartType(opts.type);
       if (loadedSourceType) {
@@ -1155,6 +1380,21 @@ class App extends Component<any, AppState> {
         nextState.sourceChartType = null;
         nextState.sourceOptions = null;
       }
+    } else if (currentRoute.kind === "gallery") {
+      const validCat = normalizeGalleryCategoryKey(
+        currentRoute.category,
+        loadedCategoryKeys,
+        true,
+      );
+      nextState.galleryExpanded = true;
+      nextState.galleryCategory = validCat;
+      nextState.mcpOpen = false;
+    } else if (currentRoute.kind === "mcp") {
+      nextState.mcpOpen = true;
+      nextState.galleryExpanded = false;
+    } else {
+      nextState.galleryExpanded = false;
+      nextState.mcpOpen = false;
     }
 
     this.setState(nextState as AppState, () => {
@@ -1171,9 +1411,32 @@ class App extends Component<any, AppState> {
       }
       if (initialId) {
         this.changeChartOption(initialId);
+        const initialHash = this.state.mcpOpen
+          ? "#mcp"
+          : this.state.galleryExpanded
+            ? formatHashRoute({
+                kind: "gallery",
+                category: this.state.galleryCategory,
+              })
+            : formatHashRoute({ kind: "chart", id: initialId });
+        this.syncUrlHash(initialHash, {
+          replace: true,
+          clearShortParam: Boolean(shortId),
+        });
         if (!this.state.galleryExpanded) {
           requestAnimationFrame(() => this.scrollActiveIntoView());
         }
+      } else if (this.state.mcpOpen || this.state.galleryExpanded) {
+        const initialHash = this.state.mcpOpen
+          ? "#mcp"
+          : formatHashRoute({
+              kind: "gallery",
+              category: this.state.galleryCategory,
+            });
+        this.syncUrlHash(initialHash, {
+          replace: true,
+          clearShortParam: Boolean(shortId),
+        });
       }
     });
   }
@@ -1204,6 +1467,8 @@ class App extends Component<any, AppState> {
     window.removeEventListener("keydown", this.handleGlobalKeydown);
     window.removeEventListener("mousemove", this.handleResizeMove);
     window.removeEventListener("mouseup", this.handleResizeEnd);
+    window.removeEventListener("hashchange", this.handleLocationChange);
+    window.removeEventListener("popstate", this.handleLocationChange);
     this.state.editor?.dispose();
   }
 
@@ -1314,12 +1579,15 @@ class App extends Component<any, AppState> {
 
   handleGlobalKeydown = (event: KeyboardEvent) => {
     if (event.key === "Escape") {
+      if (this.state.mcpOpen || this.state.sourceModalOpen) {
+        return;
+      }
       if (this.state.mobileNavOpen) {
         this.setState({ mobileNavOpen: false });
         return;
       }
       if (this.state.galleryExpanded) {
-        this.setState({ galleryExpanded: false });
+        this.openWorkbench();
         return;
       }
     }
@@ -1696,7 +1964,7 @@ class App extends Component<any, AppState> {
         open={this.state.mcpOpen}
         footer={null}
         width={640}
-        onCancel={() => this.setState({ mcpOpen: false })}
+        onCancel={this.closeMcpModal}
       >
         <p className="mcp-lead">{this.t("mcpLead")}</p>
         <section className="mcp-section">
@@ -1723,20 +1991,16 @@ class App extends Component<any, AppState> {
               {this.t("mcpToolRender")}
             </li>
             <li>
-              <code>validate_mermaid</code>
-              {this.t("mcpToolValidateMermaid")}
+              <code>validate_diagram</code>
+              {this.t("mcpToolValidateDiagram")}
             </li>
             <li>
-              <code>render_mermaid</code>
-              {this.t("mcpToolRenderMermaid")}
+              <code>render_diagram</code>
+              {this.t("mcpToolRenderDiagram")}
             </li>
             <li>
-              <code>validate_dot</code>
-              {this.t("mcpToolValidateDot")}
-            </li>
-            <li>
-              <code>render_dot</code>
-              {this.t("mcpToolRenderDot")}
+              <code>convert_source</code>
+              {this.t("mcpToolConvertSource")}
             </li>
           </ul>
         </section>
@@ -1753,6 +2017,150 @@ class App extends Component<any, AppState> {
           {this.renderMcpCode(config, this.t("mcpConfigCopied"))}
         </section>
         <p className="mcp-note">{this.t("mcpNote")}</p>
+      </Modal>
+    );
+  }
+
+  openSourceModal = () => {
+    const { sourceFormats, sourceFormatSlug } = this.state;
+    const validSlug =
+      sourceFormats.find((f) => f.slug === sourceFormatSlug)?.slug ||
+      sourceFormats[0]?.slug ||
+      "sql_ddl";
+    this.setState({
+      sourceModalOpen: true,
+      sourceFormatSlug: validSlug,
+    });
+  };
+
+  closeSourceModal = () => {
+    this.setState({ sourceModalOpen: false });
+  };
+
+  loadSourceSample = () => {
+    const info = this.state.sourceFormats.find(
+      (f) => f.slug === this.state.sourceFormatSlug,
+    );
+    if (info?.minimal_example) {
+      this.setState({ sourceInputText: info.minimal_example });
+    }
+  };
+
+  convertSourceToDiagram = async () => {
+    const { sourceFormatSlug, sourceInputText } = this.state;
+    if (!sourceInputText.trim()) {
+      message.warning(this.t("sourceEmptyWarning"));
+      return;
+    }
+    this.setState({ sourceConverting: true });
+    try {
+      const { data } = await axios.post<{
+        format: string;
+        language: SourceChartType;
+        source: string;
+      }>("./api/sources/convert", {
+        format: sourceFormatSlug,
+        input: sourceInputText,
+      });
+      const targetLang = asSourceChartType(data.language) || "mermaid";
+      const opts = this.applyThemeFontCompact({
+        type: targetLang,
+        source: data.source,
+      });
+      this.setState(
+        {
+          currentChartType: "",
+          editorMode: "source",
+          sourceChartType: targetLang,
+          sourceOptions: opts,
+          sourceModalOpen: false,
+          galleryExpanded: false,
+          jsonError: "",
+          sourceConverting: false,
+        },
+        () => {
+          this.setEditorValue(data.source, "plaintext");
+          this.syncUrlHash("", { clearShortParam: true });
+          const badge = SOURCE_CHART_META[targetLang]?.badge || targetLang;
+          message.success(`${this.t("convertSuccess")} ${badge}`);
+          void this.generateChart({ silentJsonError: false });
+        },
+      );
+    } catch (err: any) {
+      this.setState({ sourceConverting: false });
+      const raw = err?.response?.data;
+      const msg =
+        (typeof raw === "object" && raw?.message) ||
+        err?.message ||
+        this.t("convertFailed");
+      message.error(msg, 8);
+    }
+  };
+
+  renderSourceConvertModal() {
+    const {
+      sourceModalOpen,
+      sourceFormats,
+      sourceFormatSlug,
+      sourceInputText,
+      sourceConverting,
+    } = this.state;
+    const selected = sourceFormats.find((f) => f.slug === sourceFormatSlug);
+    const selectOptions = sourceFormats.map((f) => ({
+      value: f.slug,
+      label: `${f.slug} → ${f.target_language}`,
+    }));
+    return (
+      <Modal
+        title={this.t("importSourceTitle")}
+        open={sourceModalOpen}
+        onCancel={this.closeSourceModal}
+        width={680}
+        footer={[
+          <Button key="sample" onClick={this.loadSourceSample} disabled={!selected}>
+            {this.t("loadSample")}
+          </Button>,
+          <Button key="cancel" onClick={this.closeSourceModal}>
+            {this.t("editorCollapse")}
+          </Button>,
+          <Button
+            key="convert"
+            type="primary"
+            loading={sourceConverting}
+            onClick={() => void this.convertSourceToDiagram()}
+          >
+            {this.t("convertAndPreview")}
+          </Button>,
+        ]}
+      >
+        <p className="mcp-lead">{this.t("importSourceLead")}</p>
+        <section className="mcp-section">
+          <div className="mcp-label">{this.t("sourceFormatLabel")}</div>
+          <Select
+            style={{ width: "100%" }}
+            value={sourceFormatSlug}
+            options={selectOptions}
+            onChange={(nextSlug) => this.setState({ sourceFormatSlug: nextSlug })}
+          />
+          {selected?.description && (
+            <p className="mcp-note" style={{ marginTop: 6, marginBottom: 0 }}>
+              {selected.description}
+            </p>
+          )}
+        </section>
+        <section className="mcp-section" style={{ marginBottom: 0 }}>
+          <Input.TextArea
+            rows={11}
+            value={sourceInputText}
+            placeholder={this.t("sourceInputPlaceholder")}
+            onChange={(e) => this.setState({ sourceInputText: e.target.value })}
+            style={{
+              fontFamily:
+                '"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
+              fontSize: 12.5,
+            }}
+          />
+        </section>
       </Modal>
     );
   }
@@ -1968,15 +2376,190 @@ class App extends Component<any, AppState> {
     return Object.keys(this.state.examplesById).length;
   }
 
+  resolveGalleryCategory(raw: string): string {
+    return normalizeGalleryCategoryKey(
+      raw,
+      this.state.categories.map((cat) => cat.key),
+      this.state.examplesLoaded,
+    );
+  }
+
+  syncUrlHash(
+    nextHash: string,
+    options?: { replace?: boolean; clearShortParam?: boolean },
+  ) {
+    const url = new URL(window.location.href);
+    if (options?.clearShortParam) {
+      url.searchParams.delete("s");
+    }
+    url.hash = nextHash;
+    const target = `${url.pathname}${url.search}${url.hash}`;
+    const current = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+    if (target === current) {
+      return;
+    }
+    if (options?.replace) {
+      window.history.replaceState(null, "", target);
+    } else {
+      window.history.pushState(null, "", target);
+    }
+  }
+
+  underlyingViewHash(
+    galleryExpanded = this.state.galleryExpanded,
+    galleryCategory = this.state.galleryCategory,
+    chartId = this.state.currentChartType,
+  ): string {
+    if (galleryExpanded) {
+      return formatHashRoute({ kind: "gallery", category: galleryCategory });
+    }
+    if (chartId) {
+      return formatHashRoute({ kind: "chart", id: chartId });
+    }
+    return "";
+  }
+
+  openWorkbench = () => {
+    this.setState({
+      galleryExpanded: false,
+      mobileNavOpen: false,
+      mcpOpen: false,
+    });
+    this.syncUrlHash(
+      this.underlyingViewHash(
+        false,
+        this.state.galleryCategory,
+        this.state.currentChartType,
+      ),
+    );
+  };
+
+  openGallery = (category?: string) => {
+    const nextCat = this.resolveGalleryCategory(
+      category ?? this.state.galleryCategory,
+    );
+    this.setState({
+      galleryExpanded: true,
+      mobileNavOpen: false,
+      mcpOpen: false,
+      galleryCategory: nextCat,
+    });
+    this.syncUrlHash(
+      formatHashRoute({ kind: "gallery", category: nextCat }),
+      { clearShortParam: true },
+    );
+  };
+
+  selectGalleryCategory = (category: string) => {
+    const nextCat = this.resolveGalleryCategory(category);
+    this.setState({ galleryCategory: nextCat });
+    this.persistPrefs({ galleryCategory: nextCat });
+    this.syncUrlHash(
+      formatHashRoute({ kind: "gallery", category: nextCat }),
+      { clearShortParam: true },
+    );
+  };
+
+  openMcpModal = () => {
+    this.setState({ mcpOpen: true });
+    this.syncUrlHash("#mcp");
+  };
+
+  closeMcpModal = () => {
+    this.setState({ mcpOpen: false });
+    this.syncUrlHash(this.underlyingViewHash());
+  };
+
+  handleLocationChange = () => {
+    const route = parseHashRoute(window.location.hash);
+    const {
+      galleryExpanded,
+      galleryCategory,
+      mcpOpen,
+      currentChartType,
+      examplesById,
+    } = this.state;
+
+    if (route.kind === "gallery") {
+      const validCat = this.resolveGalleryCategory(route.category);
+      if (galleryExpanded && galleryCategory === validCat && !mcpOpen) {
+        return;
+      }
+      this.setState({
+        galleryExpanded: true,
+        galleryCategory: validCat,
+        mcpOpen: false,
+        mobileNavOpen: false,
+      });
+      return;
+    }
+
+    if (route.kind === "mcp") {
+      if (mcpOpen) {
+        return;
+      }
+      this.setState({ mcpOpen: true });
+      return;
+    }
+
+    if (route.kind === "chart") {
+      if (examplesById[route.id]) {
+        if (!galleryExpanded && !mcpOpen && currentChartType === route.id) {
+          return;
+        }
+        if (currentChartType === route.id) {
+          this.setState({
+            galleryExpanded: false,
+            mcpOpen: false,
+            mobileNavOpen: false,
+          });
+          return;
+        }
+        this.setState(
+          {
+            galleryExpanded: false,
+            mcpOpen: false,
+            mobileNavOpen: false,
+            currentChartType: route.id,
+          },
+          () => {
+            this.changeChartOption(route.id);
+          },
+        );
+        return;
+      }
+      if (galleryExpanded || mcpOpen) {
+        this.setState({
+          galleryExpanded: false,
+          mcpOpen: false,
+          mobileNavOpen: false,
+        });
+      }
+      return;
+    }
+
+    if (galleryExpanded || mcpOpen) {
+      this.setState({
+        galleryExpanded: false,
+        mcpOpen: false,
+        mobileNavOpen: false,
+      });
+    }
+  };
+
   selectExample(exampleId: string, closeGallery = false) {
     this.setState(
       (s) => ({
         currentChartType: exampleId,
         mobileNavOpen: false,
+        mcpOpen: false,
         galleryExpanded: closeGallery ? false : s.galleryExpanded,
       }),
       () => {
         this.changeChartOption(exampleId);
+        this.syncUrlHash(formatHashRoute({ kind: "chart", id: exampleId }), {
+          clearShortParam: true,
+        });
       },
     );
   }
@@ -2029,16 +2612,21 @@ class App extends Component<any, AppState> {
     const activeSourceType =
       asSourceChartType(current?.chart_type) || sourceChartType;
     const isSourceChart = activeSourceType !== null;
-    const sourceLabel =
-      activeSourceType === "dot"
-        ? t("editorModeDot")
-        : t("editorModeMermaid");
-    const sourceTitle =
-      activeSourceType === "dot" ? t("dotSource") : t("mermaidSource");
+    const sourceMeta = activeSourceType
+      ? SOURCE_CHART_META[activeSourceType]
+      : null;
+    const sourceLabel = sourceMeta ? sourceMeta.badge : "";
+    const sourceTitle = sourceMeta
+      ? lang === "en"
+        ? sourceMeta.titleEn
+        : sourceMeta.titleZh
+      : t("jsonOptions");
     const sourceTooltip =
-      activeSourceType === "dot"
-        ? t("dotModeTooltip")
-        : t("mermaidModeTooltip");
+      activeSourceType === "mermaid"
+        ? t("mermaidModeTooltip")
+        : activeSourceType === "dot"
+          ? t("dotModeTooltip")
+          : t("sourceModeTooltip");
     const sidebarCategories = this.displayCategories(true);
     const totalCount = this.totalExampleCount();
     const runShortcut = isMac() ? "⌘↵" : "Ctrl+↵";
@@ -2210,18 +2798,14 @@ class App extends Component<any, AppState> {
                 <button
                   type="button"
                   className={`topbar-tab${!galleryExpanded ? " active" : ""}`}
-                  onClick={() =>
-                    this.setState({ galleryExpanded: false, mobileNavOpen: false })
-                  }
+                  onClick={this.openWorkbench}
                 >
                   {t("tabWorkbench")}
                 </button>
                 <button
                   type="button"
                   className={`topbar-tab${galleryExpanded ? " active" : ""}`}
-                  onClick={() =>
-                    this.setState({ galleryExpanded: true, mobileNavOpen: false })
-                  }
+                  onClick={() => this.openGallery()}
                 >
                   <span>{t("tabGallery")}</span>
                   {totalCount > 0 && (
@@ -2236,7 +2820,7 @@ class App extends Component<any, AppState> {
                 <Button
                   type="text"
                   className="topbar-btn"
-                  onClick={() => this.setState({ mcpOpen: true })}
+                  onClick={this.openMcpModal}
                 >
                   MCP
                 </Button>
@@ -2274,18 +2858,14 @@ class App extends Component<any, AppState> {
             <button
               type="button"
               className={`topbar-tab${!galleryExpanded ? " active" : ""}`}
-              onClick={() =>
-                this.setState({ galleryExpanded: false, mobileNavOpen: false })
-              }
+              onClick={this.openWorkbench}
             >
               {t("tabWorkbench")}
             </button>
             <button
               type="button"
               className={`topbar-tab${galleryExpanded ? " active" : ""}`}
-              onClick={() =>
-                this.setState({ galleryExpanded: true, mobileNavOpen: false })
-              }
+              onClick={() => this.openGallery()}
             >
               <span>{t("tabGallery")}</span>
               {totalCount > 0 && (
@@ -2504,6 +3084,17 @@ class App extends Component<any, AppState> {
                     </div>
 
                     <div className="editor-tools">
+                      <Tooltip title={t("importSourceTooltip")}>
+                        <Button
+                          size="small"
+                          type="text"
+                          className="pane-text-btn"
+                          onClick={this.openSourceModal}
+                        >
+                          {t("importSource")}
+                        </Button>
+                      </Tooltip>
+
                       {isSourceChart && (
                         <Tooltip title={sourceTooltip}>
                           <div
@@ -2795,9 +3386,7 @@ class App extends Component<any, AppState> {
                       onChange={(nextTheme) => this.setChartTheme(nextTheme)}
                     />
 
-                    <Button
-                      onClick={() => this.setState({ galleryExpanded: false })}
-                    >
+                    <Button onClick={this.openWorkbench}>
                       {t("backToWorkbench")}
                     </Button>
                   </div>
@@ -2814,10 +3403,7 @@ class App extends Component<any, AppState> {
                           aria-selected={active}
                           key={tab.key}
                           className={`gallery-cat-tab${active ? " active" : ""}`}
-                          onClick={() => {
-                            this.setState({ galleryCategory: tab.key });
-                            this.persistPrefs({ galleryCategory: tab.key });
-                          }}
+                          onClick={() => this.selectGalleryCategory(tab.key)}
                         >
                           <span>{tab.title}</span>
                           <span className="tab-count num">{tab.count}</span>
@@ -2883,6 +3469,7 @@ class App extends Component<any, AppState> {
           )}
 
           {this.renderMcpGuide()}
+          {this.renderSourceConvertModal()}
         </div>
       </ConfigProvider>
     );

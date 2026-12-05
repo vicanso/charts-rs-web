@@ -15,7 +15,7 @@ mysql-store = ["dep:sqlx", "sqlx/mysql", "sqlx/mysql-rsa"]
 axum = "0.8.9"
 axum-client-ip = "1.3.1"
 base64 = "0.23.1"
-charts-rs = { version = "2.5.0", features = ["image-encoder", "mermaid", "dot"] }
+charts-rs = { version = "2.6.0", features = ["image-encoder", "mermaid", "dot", "dbml", "wavedrom", "svgbob", "plantuml", "c4", "d2", "sources"] }
 chrono = "0.4.45"
 color_quant = "2.0.0"
 config = { version = "0.15.27", features = ["yaml"] }

@@ -132,21 +132,30 @@ pub fn render_llms_txt() -> String {
     let registered_maps = maps::list_maps();
     let limits = must_new_render_limits();
     let caps = charts_rs::mermaid_capabilities();
+    let diagram_langs = charts_rs::list_diagram_languages();
+    let source_formats = charts_rs::list_source_formats();
     let catalog = charts_rs::chart_catalog();
     let total_examples = examples::all_examples().count();
-    let core_chart_count = catalog.len().saturating_sub(3);
+    let core_chart_count = catalog.len().saturating_sub(1 + diagram_langs.len());
 
-    let mut out = String::with_capacity(16 * 1024);
+    let mut out = String::with_capacity(20 * 1024);
 
     let _ = writeln!(
         out,
         "# charts-rs-web\n\n\
         > Pure-Rust HTTP and stateless MCP server powered by `charts-rs` v{version}: \
-        render {} chart types ({core_chart_count} core charts + `multi` composition + `mermaid` + `dot`), \
-        {} Mermaid diagram types, and Graphviz DOT (`digraph` / `graph`) \
+        render {} chart types ({core_chart_count} core charts + `multi` composition + {} pure-Rust diagram DSLs: {}), \
+        {} Mermaid diagram types, and transpile {} structured engineering source formats (`sources`) \
         to SVG, PNG, JPEG, WebP, or AVIF with zero headless browser or Node.js dependencies.\n",
         catalog.len(),
-        caps.supported_diagrams.len()
+        diagram_langs.len(),
+        diagram_langs
+            .iter()
+            .map(|l| format!("`{}`", l.slug))
+            .collect::<Vec<_>>()
+            .join(", "),
+        caps.supported_diagrams.len(),
+        source_formats.len(),
     );
 
     out.push_str(
@@ -160,14 +169,16 @@ pub fn render_llms_txt() -> String {
         - `POST /api/charts/jpeg`, `POST /api/charts/webp`, `POST /api/charts/avif`: Render chart JSON options to raster images (accepts `?scale=<1..4>` or JSON `\"scale\"`, HTTP default `1`; `quality` applies to JPEG/AVIF).\n\
         - `GET /api/charts?format=<svg|png|jpeg|webp|avif>&scale=<1..4>&opts=<url-encoded-json>`: GET preview endpoint (default `format=svg`, `scale=1`).\n\
         - `POST /api/charts/short-links?format=<svg|png|jpeg|webp|avif>&scale=<1..4>&ttl=<secs>`: Validate, pre-render SVG (and check scaled raster bounds when non-SVG), and save a short link (10-char NanoID). Memory/Redis stores enforce TTL (default `86400`s / max `604800`s); SQL database stores (PostgreSQL/MySQL) persist links permanently (`ttl` and `expires_at` are `null`). Returns `{{\"id\", \"path\", \"url\", \"format\", \"scale\", \"ttl\", \"expires_at\"}}`.\n\
-        - `GET /s/{{id}}`: Render a stored short link to SVG or raster image (accepts optional `?format=...&scale=...` overrides; returns HTTP 404 if missing or expired).\n\
+        - `GET /s/{{id}}` / `GET /s/{{id}}.<ext>`: Render a stored short link to SVG or raster image (`.svg`, `.png`, `.jpeg`, `.jpg`, `.webp`, `.avif` override the output format; unrecognized suffixes fall back to the stored format; also accepts optional `?format=...&scale=...` query overrides where query takes precedence; returns HTTP 404 if missing or expired).\n\
         - `GET /api/charts/short-links/{{id}}`: Retrieve stored metadata and raw `options` JSON (returns HTTP 404 if missing or expired; `expires_at` is `null` for permanent SQL stores).\n\
-        - `GET /api/basic-info`: Returns `{{\"families\", \"themes\", \"maps\", \"chart_types\", \"version\"}}`.\n\
-        - `GET /api/examples`: Returns the unified gallery catalog ({total_examples} verified chart, Mermaid & DOT examples).\n\
+        - `GET /api/basic-info`: Returns `{{\"families\", \"themes\", \"maps\", \"chart_types\", \"version\", \"diagram_languages\", \"source_formats\"}}`.\n\
+        - `GET /api/examples`: Returns the unified gallery catalog ({total_examples} verified chart & diagram DSL examples).\n\
+        - `GET /api/sources/formats`: Returns all {} deterministic source-format transpilers with descriptions and minimal examples.\n\
+        - `POST /api/sources/convert`: Transpile structured input (`sql_ddl`, `open_api`, `json_schema`, `graphql_sdl`, `protobuf`, `markdown_outline`, `json`, `cargo_metadata`, `go_mod_graph`, `package_lock`) to Mermaid/DOT. Accepts JSON `{{\"format\", \"input\", \"render\"?, ...}}` or raw input with `?format=<slug>` (useful for JSON inputs like `open_api`/`cargo_metadata`); omit `render` to receive `{{\"format\", \"language\", \"source\"}}`, or pass `render=<svg|png|jpeg|webp|avif>&scale=<1..4>` to render directly.\n\
         - `GET /llms.txt`: This concise AI/LLM service guide (`text/markdown`).\n\
         - `GET /llms-full.txt`: Complete single-file reference with full JSON option tables and all {total_examples} examples.\n\n\
         Notes:\n\
-        - Set `\"type\"` in the JSON payload (empty/omitted defaults to `\"bar\"`; aliases `\"multi_chart\"` -> `\"multi\"` and `\"guage\"` -> `\"gauge\"` are accepted; unknown `\"type\"` returns HTTP 400 JSON `{{\"message\", \"category\", \"code\", \"status\"}}`).\n\
+        - Set `\"type\"` in the JSON payload (empty/omitted defaults to `\"bar\"`; aliases `\"multi_chart\"` -> `\"multi\"`, `\"guage\"` -> `\"gauge\"`, `\"graphviz\"` -> `\"dot\"`, `\"puml\"`/`\"plant_uml\"` -> `\"plantuml\"`, `\"structurizr\"` -> `\"c4\"`, `\"bob\"` -> `\"svgbob\"`, `\"wave_drom\"` -> `\"wavedrom\"` are accepted; unknown `\"type\"` returns HTTP 400 JSON `{{\"message\", \"category\", \"code\", \"status\"}}`).\n\
         - Raster `scale` supports `1.0`–`4.0` (e.g. `1.5`, `2`, `3`); scaled pixel dimensions are bounded by `max_canvas_side`.\n\
         - Set `\"compact\": true` to emit 20–30% smaller SVGs, and `\"sketch\": true` (or `{{\"roughness\", \"seed\", \"font_family\"}}`) for hand-drawn sketch styling.\n\n\
         ```bash\n\
@@ -176,31 +187,30 @@ pub fn render_llms_txt() -> String {
           -d '{{\"type\":\"bar\",\"theme\":\"grafana\",\"x_axis_data\":[\"Mon\",\"Tue\"],\"series_list\":[{{\"name\":\"Visits\",\"data\":[120,185]}}]}}' -o chart.png\n\n\
         curl -sX POST http://127.0.0.1:5000/api/charts/svg \\\n\
           -H 'Content-Type: application/json' \\\n\
-          -d '{{\"type\":\"mermaid\",\"source\":\"flowchart LR\\n  A[Client] --> B{{Gateway}}\\n  B -->|OK| C[(DB)]\"}}' -o flow.svg\n\n\
-        curl -sX POST http://127.0.0.1:5000/api/charts/svg \\\n\
-          -H 'Content-Type: application/json' \\\n\
-          -d '{{\"type\":\"dot\",\"source\":\"digraph {{ rankdir=LR; Client -> Gateway -> Database; }}\"}}' -o dot.svg\n\
-        ```\n\n"
+          -d '{{\"type\":\"d2\",\"source\":\"direction: right\\nweb -> api: HTTPS\\napi -> db: SQL\"}}' -o arch.svg\n\n\
+        curl -sX POST 'http://127.0.0.1:5000/api/sources/convert?format=sql_ddl&render=svg' \\\n\
+          --data-binary 'CREATE TABLE users (id INT PRIMARY KEY);' -o er.svg\n\
+        ```\n\n",
+        source_formats.len()
     );
 
     let _ = write!(
         out,
         "## MCP Server (`/mcp`)\n\n\
-        Stateless Streamable HTTP MCP endpoint (`/mcp`) exposing 8 tools and 8 resources/templates:\n\n\
-        ### Tools\n\
-        - `list_chart_types`: Returns `chart_catalog()` + selection/variant guide + live themes, loaded fonts (with CJK hint), registered maps, Mermaid & Graphviz DOT capabilities, and `RenderLimits`.\n\
-        - `get_chart_schema(chart_type, level?, diagram_type?)`: Returns Draft 2020-12 JSON Schema (`essential` default, or `full`) with live `theme`/`font_family`/`geo_json` enums and curated examples; when `chart_type=\"mermaid\"`, includes Mermaid capabilities, limitations, and all {} canonical diagram examples; when `chart_type=\"dot\"`, includes Graphviz DOT capabilities and examples.\n\
-        - `validate_chart(chart_type, options)`: Validates against schema, `RenderLimits`, Mermaid syntax, and Graphviz DOT syntax without rendering; returns up to 50 structured `ValidationIssue` entries + font/CJK warnings.\n\
-        - `render_chart(chart_type, options, format?, scale?)`: Pre-validates and renders (`png` default, `jpeg`, `webp`, `svg`; raster `scale` defaults to `2`, range `1`–`4`). Defaults `allow_links: false` for `mermaid` and `dot`.\n\
-        - `validate_mermaid(source, font_family?)`: Validates Mermaid DSL directly with 1-based line numbers and typo suggestions.\n\
-        - `render_mermaid(source, theme?, font_family?, width?, height?, title_text?, allow_links?, format?, scale?)`: Renders Mermaid source directly (`allow_links` defaults to `false`; raster `scale` defaults to `2`, range `1`–`4`).\n\
-        - `validate_dot(source, font_family?)`: Validates Graphviz DOT source directly with 1-based line numbers.\n\
-        - `render_dot(source, theme?, font_family?, width?, height?, title_text?, allow_links?, format?, scale?)`: Renders Graphviz DOT (`digraph` / `graph`) directly (`allow_links` defaults to `false`; raster `scale` defaults to `2`, range `1`–`4`).\n\n\
-        ### MCP Resources\n\
-        - `charts://themes`, `charts://fonts`, `charts://maps`, `charts://mermaid/capabilities`\n\
+        Stateless Streamable HTTP MCP endpoint (`/mcp`) exposing 7 tools and 10 resources/templates:\n\n\
+        ### Tools (7)\n\
+        - `list_chart_types`: Returns `chart_catalog()`, `diagram_languages`, `source_formats`, selection/variant guide, live themes, loaded fonts (with CJK hint), registered maps, Mermaid capabilities, and `RenderLimits`.\n\
+        - `get_chart_schema(chart_type, level?, diagram_type?)`: Returns Draft 2020-12 JSON Schema (`essential` default, or `full`) with live `theme`/`font_family`/`geo_json` enums, `diagram_capabilities` (for diagram types), and curated examples; when `chart_type=\"mermaid\"`, includes all {} canonical diagram examples (including Mermaid C4).\n\
+        - `validate_chart(chart_type, options)`: Validates against schema, `RenderLimits`, and diagram syntax without rendering; returns up to 50 structured `ValidationIssue` entries + font/CJK warnings.\n\
+        - `render_chart(chart_type, options, format?, scale?)`: Pre-validates and renders (`png` default, `jpeg`, `webp`, `svg`; raster `scale` defaults to `2`, range `1`–`4`). Defaults `allow_links: false` across all 8 diagram languages.\n\
+        - `validate_diagram(language, source, font_family?)`: Explicitly validates diagram source under one of the 8 diagram languages (`mermaid`, `dot`, `dbml`, `wavedrom`, `svgbob`, `plantuml`, `c4`, `d2`) with line numbers, `language_mismatch` suggestions, non-fatal warnings, and `RenderLimits`.\n\
+        - `render_diagram(language, source, theme?, font_family?, width?, height?, title_text?, compact?, sketch?, allow_links?, format?, scale?)`: Renders diagram source explicitly under the chosen language (`allow_links` defaults to `false`; raster `scale` defaults to `2`, range `1`–`4`).\n\
+        - `convert_source(source_format, input, render?, theme?, font_family?, title_text?, format?, scale?)`: Deterministically transpiles 10 structured source formats (`sql_ddl`, `open_api`, `json_schema`, `graphql_sdl`, `protobuf`, `markdown_outline`, `json`, `cargo_metadata`, `go_mod_graph`, `package_lock`) into Mermaid or Graphviz DOT source, optionally rendering in one step.\n\n\
+        ### MCP Resources (8 static + 2 templates)\n\
+        - `charts://themes`, `charts://fonts`, `charts://maps`, `charts://diagrams`, `charts://sources`, `charts://mermaid/capabilities`\n\
         - `charts://llms.txt`, `charts://llms-full.txt`\n\
         - Templates: `charts://examples/{{type}}`, `charts://examples/mermaid/{{diagram}}`\n\n\
-        Workflow tip: When calling MCP to render a chart, prefer `list_chart_types` -> `get_chart_schema(essential)` -> `render_chart` to keep context small; read `charts://llms.txt` or `charts://llms-full.txt` only when full HTTP/service documentation is needed.\n\n",
+        Workflow tip: When calling MCP to render a chart, prefer `list_chart_types` -> `get_chart_schema(essential)` -> `render_chart` (or `validate_diagram`/`render_diagram` for diagram DSLs) to keep context compact; read `charts://llms.txt` or `charts://llms-full.txt` when full HTTP/service documentation is needed.\n\n",
         caps.supported_diagrams.len()
     );
 
@@ -236,10 +246,11 @@ pub fn render_llms_txt() -> String {
     }
     let _ = writeln!(
         out,
-        "- **Active `RenderLimits`**: `max_json_bytes={}`, `max_canvas_side={}`, `max_data_points={}`, `max_mermaid_source={}`, `max_dot_source={}`\n",
+        "- **Active `RenderLimits`**: `max_json_bytes={}`, `max_canvas_side={}`, `max_data_points={}`, `max_diagram_source={}`, `max_mermaid_source={}`, `max_dot_source={}`\n",
         limits.max_json_bytes,
         limits.max_canvas_side,
         limits.max_data_points,
+        limits.max_diagram_source,
         limits.max_mermaid_source,
         limits.max_dot_source
     );
@@ -281,6 +292,63 @@ pub fn render_llms_txt() -> String {
                 let _ = writeln!(out, "- `{}`: `{line}`", info.name);
             }
         }
+    }
+    out.push('\n');
+
+    let _ = writeln!(
+        out,
+        "## Diagram Languages ({} Pure-Rust Backends)\n",
+        diagram_langs.len()
+    );
+    out.push_str("| `type` / `language` | Aliases | Supported Constructs | Unsupported |\n|---|---|---|---|\n");
+    for info in &diagram_langs {
+        let aliases = if info.aliases.is_empty() {
+            "—".to_string()
+        } else {
+            info.aliases
+                .iter()
+                .map(|a| format!("`{a}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let supported = info
+            .supported_diagrams
+            .iter()
+            .take(8)
+            .map(|s| format!("`{s}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let supported = if info.supported_diagrams.len() > 8 {
+            format!("{supported}, ... ({} total)", info.supported_diagrams.len())
+        } else {
+            supported
+        };
+        let unsupported = info.unsupported_diagrams.join("; ");
+        let _ = writeln!(
+            out,
+            "| `{}` | {} | {} | {} |",
+            info.slug,
+            md_cell(&aliases),
+            md_cell(&supported),
+            md_cell(&unsupported),
+        );
+    }
+    out.push_str("\n- **`allow_links` Policy**: Defaults to `true` on HTTP API for `mermaid` and `false` for all other diagram languages (`dot`, `c4`, `d2`, `dbml`, `plantuml`); in MCP (`render_chart`, `render_diagram`), `allow_links` defaults to `false` across all 8 diagram languages.\n\n");
+
+    let _ = writeln!(
+        out,
+        "## Source-Format Transpilers ({} Deterministic Formats)\n",
+        source_formats.len()
+    );
+    out.push_str("| `source_format` | Target Language | Description |\n|---|---|---|\n");
+    for fmt in &source_formats {
+        let _ = writeln!(
+            out,
+            "| `{}` | `{}` | {} |",
+            fmt.slug,
+            fmt.target_language.as_str(),
+            md_cell(fmt.description)
+        );
     }
     out.push('\n');
 
@@ -338,7 +406,7 @@ pub fn render_llms_txt() -> String {
         "- **Known Limitations**: {}",
         caps.limitations.join("; ")
     );
-    out.push_str("- **`allow_links` Policy**: `true` by default on HTTP API (allowing `http://`, `https://`, `mailto:`, and relative URLs only); `false` by default in MCP `render_mermaid` and `render_chart(\"mermaid\")`.\n\n");
+    out.push_str("- **`allow_links` Policy**: `true` by default on HTTP API (allowing `http://`, `https://`, `mailto:`, and relative URLs only); `false` by default in MCP `render_diagram` and `render_chart(\"mermaid\")`.\n\n");
 
     let _ = writeln!(
         out,
@@ -353,8 +421,8 @@ pub fn render_llms_txt() -> String {
     out.push_str(
         "## Validation & Error Self-Correction\n\n\
         - Invalid JSON or options are rejected explicitly rather than silently ignored.\n\
-        - HTTP errors return `{ \"message\": \"...\", \"category\": \"charts|mermaid|dot|font|json|charts_encoder\", \"code\": \"...\", \"status\": 400 }`.\n\
-        - MCP `validate_chart` / `render_chart` return structured `ValidationIssue` entries (`code`, `path`, `message`, `expected`, `suggestion`, `line`) — up to 50 issues per pass — plus non-blocking CJK/font `warnings`.\n\n"
+        - HTTP errors return `{ \"message\": \"...\", \"category\": \"charts|mermaid|dot|c4|d2|dbml|plantuml|wavedrom|svgbob|sources|font|json|charts_encoder\", \"code\": \"...\", \"status\": 400 }`.\n\
+        - MCP `validate_chart` / `render_chart` return structured `ValidationIssue` entries (`code`, `path`, `message`, `expected`, `suggestion`, `line`) — up to 50 issues per pass — plus non-blocking CJK/font `warnings`; `validate_diagram` / `render_diagram` return structured `DiagramValidation` issues (`severity`, `code`, `line`, `message`, `suggestion`).\n\n"
     );
 
     let _ = writeln!(
@@ -396,7 +464,7 @@ pub fn render_llms_full_txt() -> String {
         }
         out.push_str("### Common Options\n\n");
         out.push_str(
-            "Accepted by all chart types except `table`, `multi`, `mermaid`, and `dot` (charts ignore keys inapplicable to them).\n\n",
+            "Accepted by all chart types except `table`, `multi`, and diagram DSLs (`mermaid`, `dot`, `dbml`, `wavedrom`, `svgbob`, `plantuml`, `c4`, `d2`) (charts ignore keys inapplicable to them).\n\n",
         );
         render_object_tables("common", props, None, 0, &mut out);
     }
@@ -409,7 +477,9 @@ pub fn render_llms_full_txt() -> String {
         if let Ok(schema) = charts_rs::chart_json_schema(info.name)
             && let Some(props) = schema.get("properties").and_then(|v| v.as_object())
         {
-            let skip = if matches!(info.name, "table" | "multi" | "mermaid" | "dot") {
+            let skip = if matches!(info.name, "table" | "multi")
+                || crate::mcp::is_diagram_chart_type(info.name)
+            {
                 None
             } else {
                 Some(&common_keys)
@@ -425,7 +495,7 @@ pub fn render_llms_full_txt() -> String {
     let total_examples: usize = catalog.categories.iter().map(|c| c.items.len()).sum();
     let _ = writeln!(
         out,
-        "## Curated Chart, Mermaid & DOT Examples ({total_examples} Verified Examples)\n"
+        "## Curated Chart & Diagram DSL Examples ({total_examples} Verified Examples)\n"
     );
     for cat in &catalog.categories {
         let _ = writeln!(out, "### {} ({})\n", cat.title_en, cat.title_zh);
@@ -484,9 +554,16 @@ mod tests {
             );
         }
         assert!(txt.contains("max_dot_source"));
+        assert!(txt.contains("max_diagram_source"));
+        assert!(txt.contains("charts://diagrams"));
+        assert!(txt.contains("charts://sources"));
+        assert!(txt.contains("/api/sources/convert"));
+        assert!(txt.contains("## Diagram Languages"));
+        assert!(txt.contains("## Source-Format Transpilers"));
         assert!(txt.contains("## Graphviz DOT Specification"));
         assert!(txt.contains("journey"));
         assert!(txt.contains("gitGraph"));
+        assert!(txt.contains("C4Container"));
     }
 
     #[test]
@@ -498,6 +575,12 @@ mod tests {
         assert!(full.contains("### Common Options"));
         assert!(full.contains("### `mermaid`"));
         assert!(full.contains("### `dot`"));
+        assert!(full.contains("### `c4`"));
+        assert!(full.contains("### `d2`"));
+        assert!(full.contains("### `dbml`"));
+        assert!(full.contains("### `plantuml`"));
+        assert!(full.contains("### `wavedrom`"));
+        assert!(full.contains("### `svgbob`"));
         assert!(full.contains("### `stat`"));
         assert!(full.contains("### `timeline`"));
         assert!(full.contains("### `word_cloud`"));

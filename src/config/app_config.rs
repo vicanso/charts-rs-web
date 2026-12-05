@@ -198,9 +198,19 @@ pub fn must_new_render_limits() -> charts_rs::RenderLimits {
     }
     limits.max_data_points =
         config.get_usize_value_default("maxDataPoints", limits.max_data_points);
-    limits.max_mermaid_source =
-        config.get_usize_value_default("maxMermaidSource", limits.max_mermaid_source);
-    limits.max_dot_source = config.get_usize_value_default("maxDotSource", limits.max_dot_source);
+    let diagram_default =
+        config.get_usize_value_default("maxDiagramSource", limits.max_diagram_source);
+    limits.max_diagram_source = diagram_default;
+    limits.max_mermaid_source = config.get_usize_value_default("maxMermaidSource", diagram_default);
+    limits.max_dot_source = config.get_usize_value_default("maxDotSource", diagram_default);
+    limits.max_wavedrom_source =
+        config.get_usize_value_default("maxWavedromSource", diagram_default);
+    limits.max_svgbob_source = config.get_usize_value_default("maxSvgbobSource", diagram_default);
+    limits.max_c4_source = config.get_usize_value_default("maxC4Source", diagram_default);
+    limits.max_dbml_source = config.get_usize_value_default("maxDbmlSource", diagram_default);
+    limits.max_plantuml_source =
+        config.get_usize_value_default("maxPlantumlSource", diagram_default);
+    limits.max_d2_source = config.get_usize_value_default("maxD2Source", diagram_default);
     limits
 }
 

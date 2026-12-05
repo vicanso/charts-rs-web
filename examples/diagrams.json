@@ -1,0 +1,256 @@
+[
+  {
+    "id": "dotArchitecture",
+    "chart_type": "dot",
+    "label_zh": "DOT 架构图",
+    "label_en": "DOT architecture",
+    "short": "DOTArch",
+    "hint_zh": "有向图集群与端口表",
+    "hint_en": "Digraph clusters & table ports",
+    "glyph": "dot",
+    "options": {
+      "type": "dot",
+      "title_text": "Service Request Pipeline",
+      "sub_title_text": "Directed Graphviz DOT rendered in pure Rust",
+      "source": "digraph Architecture {\n  rankdir=LR;\n  nodesep=0.45;\n  ranksep=0.75;\n  node [shape=box, style=\"rounded,filled\", fontsize=12];\n  edge [fontsize=10];\n\n  client [label=\"Client\\nBrowser / SDK\", shape=ellipse, fillcolor=\"#eef2ff\", color=\"#4f46e5\"];\n\n  subgraph cluster_edge {\n    label=\"Edge & Auth\";\n    style=\"rounded,filled\";\n    fillcolor=\"#f8fafc\";\n    color=\"#94a3b8\";\n    gw [label=\"API Gateway\", fillcolor=\"#dbeafe\", color=\"#2563eb\"];\n    auth [label=\"JWT Verify?\", shape=diamond, fillcolor=\"#fef3c7\", color=\"#d97706\"];\n    gw -> auth [label=\"check\"];\n  }\n\n  subgraph cluster_core {\n    label=\"Core Services\";\n    style=\"rounded,filled\";\n    fillcolor=\"#f0fdf4\";\n    color=\"#86efac\";\n    api [label=<<b>Order Service</b><br/><font point-size=\"10\">gRPC :8080</font>>, fillcolor=\"#dcfce7\", color=\"#16a34a\"];\n    schema [shape=none, label=<\n      <table border=\"1\" cellborder=\"1\" cellspacing=\"0\" cellpadding=\"4\" bgcolor=\"#ffffff\" color=\"#0f766e\">\n        <tr><td bgcolor=\"#ccfbf1\" port=\"pk\"><b>orders_tbl</b></td></tr>\n        <tr><td port=\"id\" align=\"left\">+ id: uuid (PK)</td></tr>\n        <tr><td port=\"status\" align=\"left\">+ state: enum</td></tr>\n      </table>\n    >];\n    db [label=\"Primary DB\", shape=cylinder, fillcolor=\"#e0f2fe\", color=\"#0284c7\"];\n    api -> schema:pk [label=\"write\"];\n    schema:id -> db [label=\"WAL\"];\n  }\n\n  audit [label=\"Audit Log\", shape=note, fillcolor=\"#f1f5f9\", color=\"#64748b\"];\n\n  client -> gw [label=\"HTTPS\"];\n  auth -> api [label=\"ok\"];\n  auth -> audit [label=\"deny\", style=dashed, color=\"#dc2626\", constraint=false];\n  api -> audit [label=\"emit\", style=dotted];\n}"
+    }
+  },
+  {
+    "id": "dotNetwork",
+    "chart_type": "dot",
+    "label_zh": "DOT 网络拓扑",
+    "label_en": "DOT network",
+    "short": "DOTNet",
+    "hint_zh": "无向图力导向布局",
+    "hint_en": "Undirected force layout",
+    "glyph": "graph",
+    "options": {
+      "type": "dot",
+      "title_text": "Cluster Interconnect Topology",
+      "sub_title_text": "Undirected DOT graph via force layout",
+      "source": "graph Topology {\n  node [shape=box, style=\"rounded,filled\", fontsize=12];\n  edge [fontsize=10];\n\n  subgraph cluster_edge {\n    label=\"Ingress\";\n    style=\"rounded,filled\";\n    fillcolor=\"#eff6ff\";\n    color=\"#60a5fa\";\n    lb1 [label=\"Edge LB-1\", shape=doublecircle, fillcolor=\"#dbeafe\", color=\"#2563eb\"];\n    lb2 [label=\"Edge LB-2\", shape=doublecircle, fillcolor=\"#dbeafe\", color=\"#2563eb\"];\n    lb1 -- lb2 [label=\"VRRP\", style=dashed];\n  }\n\n  subgraph cluster_mesh {\n    label=\"Compute Mesh\";\n    style=\"rounded,filled\";\n    fillcolor=\"#ecfdf5\";\n    color=\"#34d399\";\n    n1 [label=\"Node A\", shape=hexagon, fillcolor=\"#d1fae5\", color=\"#059669\"];\n    n2 [label=\"Node B\", shape=hexagon, fillcolor=\"#d1fae5\", color=\"#059669\"];\n    n3 [label=\"Node C\", shape=hexagon, fillcolor=\"#d1fae5\", color=\"#059669\"];\n    n1 -- n2 [label=\"10GbE\"];\n    n2 -- n3 [label=\"10GbE\"];\n    n1 -- n3 [label=\"gossip\", style=dotted];\n  }\n\n  lb1 -- n1 [label=\"uplink\"];\n  lb1 -- n2;\n  lb2 -- n2;\n  lb2 -- n3 [label=\"uplink\"];\n}"
+    }
+  },
+  {
+    "id": "c4Banking",
+    "chart_type": "c4",
+    "label_zh": "C4 容器架构 (Structurizr)",
+    "label_en": "C4 Structurizr containers",
+    "short": "C4Bank",
+    "hint_zh": "Structurizr DSL 容器与外部系统",
+    "hint_en": "Structurizr DSL container view",
+    "glyph": "c4",
+    "options": {
+      "type": "c4",
+      "title_text": "Internet Banking - Container View",
+      "sub_title_text": "Structurizr DSL rendered in pure Rust",
+      "source": "workspace \"Big Bank plc\" {\n  !identifiers hierarchical\n  model {\n    customer = person \"Personal Banking Customer\" \"A customer of the bank, with personal bank accounts.\" \"Customer\"\n    mainframe = softwareSystem \"Mainframe Banking System\" \"Stores core banking information about customers, accounts, transactions.\" \"Existing System\"\n    email = softwareSystem \"E-mail System\" \"Internal Microsoft Exchange e-mail system.\" \"Existing System\"\n\n    internetBanking = softwareSystem \"Internet Banking System\" \"Allows customers to view account info and make payments.\" {\n      webApp = container \"Web Application\" \"Delivers static content and the SPA.\" \"Java and Spring MVC\"\n      spa = container \"Single-Page Application\" \"Provides internet banking functionality via browser.\" \"TypeScript and Angular\"\n      api = container \"API Application\" \"Provides internet banking API via JSON/HTTPS.\" \"Rust and Axum\"\n      db = container \"Database\" \"Stores user registration info, hashed credentials, and audit logs.\" \"PostgreSQL\" \"Database\"\n    }\n\n    customer -> internetBanking.webApp \"Visits bigbank.com\" \"HTTPS\"\n    customer -> internetBanking.spa \"Uses\" \"HTTPS\"\n    internetBanking.webApp -> internetBanking.spa \"Delivers\"\n    internetBanking.spa -> internetBanking.api \"Makes API calls to\" \"JSON/HTTPS\"\n    internetBanking.api -> internetBanking.db \"Reads from and writes to\" \"SQL/TCP\"\n    internetBanking.api -> mainframe \"Makes API calls to\" \"XML/HTTPS\"\n    internetBanking.api -> email \"Sends e-mail using\" \"SMTP\"\n    email -> customer \"Sends e-mails to\"\n  }\n  views {\n    container internetBanking \"Containers\" {\n      include *\n      autoLayout tb\n    }\n    styles {\n      element \"Database\" {\n        shape Cylinder\n      }\n      element \"Existing System\" {\n        border dashed\n      }\n    }\n  }\n}"
+    }
+  },
+  {
+    "id": "c4Deployment",
+    "chart_type": "c4",
+    "label_zh": "C4 生产部署 (PlantUML)",
+    "label_en": "C4 PlantUML deployment",
+    "short": "C4Dep",
+    "hint_zh": "PlantUML C4 嵌套集群部署拓扑",
+    "hint_en": "PlantUML C4 deployment nodes",
+    "glyph": "c4",
+    "options": {
+      "type": "c4",
+      "title_text": "Production Deployment Topology",
+      "source": "@startuml\n!include <C4/C4_Deployment>\nLAYOUT_LEFT_RIGHT()\nDeployment_Node(browser, \"Customer Browser\", \"Chrome / Safari\") {\n  Container(spa, \"Single Page App\", \"TypeScript\", \"Browser SPA\")\n}\nDeployment_Node(aws, \"AWS us-east-1\", \"Production VPC\") {\n  Deployment_Node(eks, \"EKS Cluster\", \"Kubernetes 1.30\") {\n    Container(api, \"Core API Pod\", \"Rust\", \"REST & gRPC handlers\")\n    Container(worker, \"Async Worker\", \"Rust\", \"Background job runner\")\n  }\n  Deployment_Node(rds, \"RDS Multi-AZ\", \"Managed PostgreSQL\") {\n    ContainerDb(pg, \"Primary DB\", \"PostgreSQL\", \"Transactional store\")\n  }\n}\nRel(spa, api, \"API requests\", \"HTTPS\")\nRel(api, pg, \"Queries\", \"TLS/5432\")\nRel(worker, pg, \"Reads queue\", \"TLS/5432\")\n@enduml"
+    }
+  },
+  {
+    "id": "d2Architecture",
+    "chart_type": "d2",
+    "label_zh": "D2 系统架构",
+    "label_en": "D2 architecture",
+    "short": "D2Arch",
+    "hint_zh": "嵌套容器、类样式与队列形状",
+    "hint_en": "Nested containers, classes & 3D store",
+    "glyph": "d2",
+    "options": {
+      "type": "d2",
+      "title_text": "Platform Architecture",
+      "source": "\"\"\"\nArchitecture Banner & Core Flow\n\"\"\"\ndirection: right\nclasses: {\n  service: {\n    shape: rectangle\n    style.border-radius: 6\n    style.shadow: true\n  }\n  store: {\n    shape: cylinder\n  }\n}\n\nclient: Web Client { shape: person }\nedge: Edge Network {\n  cdn: CDN\n  waf: WAF { shape: hexagon }\n  cdn -> waf: TLS\n}\nbackend: Backend Cluster {\n  api: API Server { class: service }\n  worker: Queue Worker { class: service }\n  mq: Job Queue { shape: queue }\n  api -> mq: enqueue { style.stroke-dash: 4 }\n  mq -> worker: consume\n}\ndb: Postgres { class: store; style.3d: true }\n\nclient -> edge.cdn: HTTPS\nedge.waf -> backend.api: Proxy\nbackend.api -> db: Read/Write\nbackend.worker -> db: Persist"
+    }
+  },
+  {
+    "id": "d2SqlSchema",
+    "chart_type": "d2",
+    "label_zh": "D2 数据表关系",
+    "label_en": "D2 SQL schema",
+    "short": "D2Sql",
+    "hint_zh": "sql_table 字段与鸦爪外键连线",
+    "hint_en": "sql_table & crow's-foot relations",
+    "glyph": "d2",
+    "options": {
+      "type": "d2",
+      "title_text": "SaaS Data Model",
+      "source": "direction: right\nusers: Users {\n  shape: sql_table\n  id: bigint { constraint: primary_key }\n  org_id: bigint { constraint: foreign_key }\n  email: varchar(255) { constraint: [unique; not_null] }\n  created_at: timestamp\n}\norgs: Organizations {\n  shape: sql_table\n  id: bigint { constraint: primary_key }\n  slug: varchar(64) { constraint: unique }\n}\norders: Orders {\n  shape: sql_table\n  id: bigint { constraint: primary_key }\n  user_id: bigint { constraint: foreign_key }\n  total_cents: int\n}\nusers.org_id -> orgs.id: belongs to {\n  source-arrowhead: \"*\" { shape: cf-many }\n  target-arrowhead: \"1\" { shape: cf-one-required }\n}\norders.user_id -> users.id: placed by {\n  source-arrowhead: \"*\" { shape: cf-many }\n  target-arrowhead: \"1\" { shape: cf-one }\n}"
+    }
+  },
+  {
+    "id": "d2ClassDiagram",
+    "chart_type": "d2",
+    "label_zh": "D2 类图",
+    "label_en": "D2 class diagram",
+    "short": "D2Cls",
+    "hint_zh": "面向对象类字段与继承关系",
+    "hint_en": "Class blocks & inheritance",
+    "glyph": "d2",
+    "options": {
+      "type": "d2",
+      "title_text": "Auth Domain Classes",
+      "source": "direction: down\nEntity: {\n  shape: class\n  +id: UUID\n  \\#created_at: Instant\n  +getId(): UUID\n}\nUser: {\n  shape: class\n  -email: String\n  -passwordHash: String\n  +authenticate(pw: String): bool\n  +updateEmail(email: String): void\n}\nSession: {\n  shape: class\n  +token: String\n  +expiresAt: Instant\n  +isValid(): bool\n}\nUser -> Entity: extends {\n  target-arrowhead.shape: triangle\n}\nUser -> Session: issues {\n  source-arrowhead: 1\n  target-arrowhead: \"*\"\n}"
+    }
+  },
+  {
+    "id": "dbmlEcommerce",
+    "chart_type": "dbml",
+    "label_zh": "DBML 电商库表",
+    "label_en": "DBML e-commerce ER",
+    "short": "DBMLEc",
+    "hint_zh": "Table / Enum / Ref 与复合主键",
+    "hint_en": "Tables, enums, indexes & table groups",
+    "glyph": "dbml",
+    "options": {
+      "type": "dbml",
+      "title_text": "E-Commerce DBML Schema",
+      "sub_title_text": "PostgreSQL transactional model with composite keys & enums",
+      "source": "// E-commerce core schema\nProject ecommerce {\n  database_type: 'PostgreSQL'\n  Note: 'Core store database'\n}\n\nEnum order_status {\n  pending [note: 'Awaiting payment']\n  paid\n  shipped\n  cancelled\n}\n\nTable users as U [headercolor: #2563EB] {\n  id bigint [pk, increment]\n  email varchar(255) [unique, not null, note: 'Login email']\n  full_name varchar(120) [not null]\n  created_at \"timestamp with time zone\" [default: `now()`]\n\n  indexes {\n    email [unique]\n    created_at [type: btree]\n  }\n}\n\nTable products [headercolor: #059669] {\n  id bigint [pk, increment]\n  sku varchar(64) [unique, not null]\n  title varchar(200) [not null]\n  price decimal(10, 2) [not null]\n  tags text[]\n}\n\nTable orders [headercolor: #D97706] {\n  id bigint [pk, increment]\n  user_id bigint [not null, ref: > U.id]\n  status order_status [not null, default: 'pending']\n  total decimal(12, 2) [not null, default: 0.00]\n  placed_at timestamp [default: `now()`]\n}\n\nTable order_items {\n  order_id bigint [pk]\n  product_id bigint [pk]\n  quantity int [not null, default: 1]\n  unit_price decimal(10, 2) [not null]\n\n  indexes {\n    (order_id, product_id) [pk]\n  }\n}\n\nRef fk_item_order: order_items.order_id > orders.id [delete: cascade, update: no action]\nRef fk_item_product: order_items.product_id > products.id [delete: restrict]\n\nTableGroup commerce [color: #10B981] {\n  products\n  orders\n  order_items\n}"
+    }
+  },
+  {
+    "id": "dbmlSaasRbac",
+    "chart_type": "dbml",
+    "label_zh": "DBML 多租户权限",
+    "label_en": "DBML SaaS RBAC",
+    "short": "DBMLAuth",
+    "hint_zh": "多 Schema 与联合外键约束",
+    "hint_en": "Multi-tenant schemas & composite FKs",
+    "glyph": "dbml",
+    "options": {
+      "type": "dbml",
+      "source": "/* Multi-tenant SaaS RBAC schema */\nProject saas_rbac {\n  database_type: 'PostgreSQL'\n}\n\nTable auth.tenants [headercolor: #4F46E5] {\n  id uuid [pk]\n  slug varchar(80) [unique, not null]\n  plan varchar(32) [not null, default: 'free']\n}\n\nTable auth.users {\n  id uuid [pk]\n  tenant_id uuid [not null]\n  email varchar(255) [not null]\n  manager_id uuid [null, ref: > auth.users.id]\n  Note: '''\n    Tenant-scoped user account.\n    Supports optional self-referential manager hierarchy.\n  '''\n\n  indexes {\n    (tenant_id, email) [unique]\n  }\n}\n\nTable auth.roles {\n  id uuid [pk]\n  tenant_id uuid [not null, ref: > auth.tenants.id]\n  name varchar(64) [not null]\n}\n\nTable auth.user_roles {\n  tenant_id uuid [pk]\n  user_id uuid [pk]\n  role_id uuid [pk]\n}\n\nRef: auth.users.tenant_id > auth.tenants.id [delete: cascade]\nRef: auth.user_roles.(tenant_id, user_id) > auth.users.(tenant_id, id)\nRef: auth.user_roles.(tenant_id, role_id) > auth.roles.(tenant_id, id)\n\nNote rbac_note {\n  '''\n    Composite tenant keys enforce cross-tenant isolation.\n  '''\n}\n\nTableGroup identity {\n  auth.tenants\n  auth.users\n  auth.roles\n  auth.user_roles\n}"
+    }
+  },
+  {
+    "id": "plantumlSequence",
+    "chart_type": "plantuml",
+    "label_zh": "PlantUML 时序图",
+    "label_en": "PlantUML sequence",
+    "short": "PUMLSeq",
+    "hint_zh": "分组框、自动编号与激活条",
+    "hint_en": "Autonumber, boxes & alt blocks",
+    "glyph": "plantuml",
+    "options": {
+      "type": "plantuml",
+      "source": "@startuml\ntitle Checkout Sequence\nautonumber\nactor Customer\nbox \"Backend Services\" #EFF6FF\n  participant \"Order API\" as API\n  database \"Orders DB\" as DB\nend box\nCustomer -> API++ : POST /checkout\nAPI -> DB : INSERT order\nDB --> API : order_id\nalt Payment Approved\n  API --> Customer : 201 Created\nelse Insufficient Funds\n  API --> Customer : 402 Payment Required\nend\ndeactivate API\n@enduml"
+    }
+  },
+  {
+    "id": "plantumlActivity",
+    "chart_type": "plantuml",
+    "label_zh": "PlantUML 活动图",
+    "label_en": "PlantUML activity",
+    "short": "PUMLAct",
+    "hint_zh": "泳道、条件分支与并行 fork",
+    "hint_en": "Swimlanes, if/else & fork/end fork",
+    "glyph": "plantuml",
+    "options": {
+      "type": "plantuml",
+      "source": "@startuml\ntitle CI Pipeline\n|Developer|\nstart\n:Push Commit;\n|CI Runner|\n:Run Unit Tests;\nif (Tests Pass?) then (yes)\n  fork\n    :Build Container;\n  fork again\n    :Security Scan;\n  end fork\n  :Deploy Staging;\nelse (no)\n  :Notify Author;\nendif\nstop\n@enduml"
+    }
+  },
+  {
+    "id": "plantumlClass",
+    "chart_type": "plantuml",
+    "label_zh": "PlantUML 类图",
+    "label_en": "PlantUML class",
+    "short": "PUMLCls",
+    "hint_zh": "包分组、抽象类、接口与重数",
+    "hint_en": "Packages, interfaces & cardinality",
+    "glyph": "plantuml",
+    "options": {
+      "type": "plantuml",
+      "source": "@startuml\ntitle Commerce Domain Model\npackage Commerce {\n  interface Payable {\n    +pay(amount: Decimal) : bool {abstract}\n  }\n  abstract class BaseEntity {\n    +id: UUID\n    +{static} version() : int\n  }\n  class Order {\n    -status: OrderStatus\n    +total() : Decimal\n  }\n  enum OrderStatus {\n    PENDING\n    PAID\n  }\n  BaseEntity <|-- Order\n  Payable <|.. Order\n  Order \"1\" *-- \"1..*\" OrderStatus : tracks\n}\nnote right of Order : Aggregate Root\n@enduml"
+    }
+  },
+  {
+    "id": "plantumlState",
+    "chart_type": "plantuml",
+    "label_zh": "PlantUML 状态机",
+    "label_en": "PlantUML state",
+    "short": "PUMLSt",
+    "hint_zh": "复合正交状态与 choice 分支",
+    "hint_en": "Orthogonal composite states & choice",
+    "glyph": "plantuml",
+    "options": {
+      "type": "plantuml",
+      "source": "@startuml\ntitle Job State Machine\n[*] --> Queued\nQueued --> Running : dispatch\nstate Running {\n  [*] --> Fetch\n  Fetch --> Compute\n  --\n  [*] --> Heartbeat\n}\nstate Check <<choice>>\nRunning --> Check : complete\nCheck --> Succeeded : exit=0\nCheck --> Failed : exit!=0\nSucceeded --> [*]\nFailed --> [*]\n@enduml"
+    }
+  },
+  {
+    "id": "wavedromAxi",
+    "chart_type": "wavedrom",
+    "label_zh": "WaveDrom 时序波形",
+    "label_en": "WaveDrom AXI timing",
+    "short": "WaveSig",
+    "hint_zh": "AXI4 总线信号与边沿标注",
+    "hint_en": "Digital signal timing & edge arrows",
+    "glyph": "wavedrom",
+    "options": {
+      "type": "wavedrom",
+      "title_text": "AXI4-Lite Write Transaction",
+      "sub_title_text": "WaveDrom Timing Waveform",
+      "source": "{\n  signal: [\n    { name: 'ACLK', wave: 'p.......', node: '.a..b.c.' },\n    ['Write Address', {\n      name: 'AWVALID', wave: '01..0...', node: '.d..e...' },\n      { name: 'AWREADY', wave: '0.1.0...', node: '..f.....' },\n      { name: 'AWADDR',  wave: 'x3..x...', data: ['0x4000'] },\n    ],\n    ['Write Data', {\n      name: 'WVALID',  wave: '01...0..', node: '.g...h..' },\n      { name: 'WREADY',  wave: '0..1.0..', node: '...i....' },\n      { name: 'WDATA',   wave: 'x4...x..', data: ['0xDEAD'] },\n    ],\n    ['Response', {\n      name: 'BVALID',  wave: '0....10.', node: '.....j..' },\n      { name: 'BREADY',  wave: '1.......' },\n      { name: 'BRESP',   wave: 'x....2x.', data: ['OKAY'] },\n    ],\n  ],\n  edge: [\n    'd~>f handshake',\n    'g->i wait',\n    'i-|j resp'\n  ],\n  head: { text: 'AXI4-Lite Write Cycles', tick: 0 },\n  foot: { tock: 1, every: 1 },\n  config: { hscale: 1 }\n}"
+    }
+  },
+  {
+    "id": "wavedromBitfield",
+    "chart_type": "wavedrom",
+    "label_zh": "WaveDrom 寄存器位域",
+    "label_en": "WaveDrom bitfield",
+    "short": "WaveReg",
+    "hint_zh": "32 位硬件寄存器布局",
+    "hint_en": "Multi-lane hardware register bitfield",
+    "glyph": "wavedrom",
+    "options": {
+      "type": "wavedrom",
+      "title_text": "UART Control & Status Register",
+      "sub_title_text": "32-bit Register Bitfield",
+      "source": "{\n  reg: [\n    { bits: 1, name: 'EN', attr: 'RW', type: 2 },\n    { bits: 1, name: 'TXE', attr: 'RW', type: 3 },\n    { bits: 1, name: 'RXE', attr: 'RW', type: 3 },\n    { bits: 2, name: 'STOP', attr: ['1b', '2b'], type: 4 },\n    { bits: 3, name: 'PARITY', attr: 'none/odd/even', type: 5 },\n    { bits: 8, name: 0, attr: 'reserved' },\n    { bits: 16, name: 'BAUD_DIV', attr: 'Clock divisor', type: 7 }\n  ],\n  config: {\n    bits: 32,\n    lanes: 2,\n    hspace: 720,\n    vspace: 82,\n    fontsize: 13,\n    label: { left: ['[31:16]', '[15:0]'] }\n  }\n}"
+    }
+  },
+  {
+    "id": "svgbobArchitecture",
+    "chart_type": "svgbob",
+    "label_zh": "svgbob ASCII 架构图",
+    "label_en": "svgbob ASCII diagram",
+    "short": "BobArch",
+    "hint_zh": "ASCII 字符框与交叉桥接线",
+    "hint_en": "ASCII boxes, bridges & arrows",
+    "glyph": "svgbob",
+    "options": {
+      "type": "svgbob",
+      "source": "+-------------+       HTTP/2       +---------------+\n|  my-client  |------------------->|  api-gateway  |\n|   (v1.0)    |                    |    (auth)     |\n+-------------+                    +---------------+\n       |                                   |\n       |             .---------------------+\n       |             |                     |\n       |             |                     v\n       |             |              .-------------.\n       '-------------)------------> |  database   |\n                     |              '-------------'\n                     v\n               +-----------+\n               | telemetry |\n               +-----------+"
+    }
+  },
+  {
+    "id": "svgbobUnicode",
+    "chart_type": "svgbob",
+    "label_zh": "svgbob Unicode 框图",
+    "label_en": "svgbob Unicode boxes",
+    "short": "BobUni",
+    "hint_zh": "圆角与双线 Unicode 制表符",
+    "hint_en": "Unicode rounded & double-line boxes",
+    "glyph": "svgbob",
+    "options": {
+      "type": "svgbob",
+      "source": "╭──────────────╮      ╔══════════════╗\n│ Ingress Edge │─────►║ Core Router  ║\n╰──────────────╯      ╠══════════════╣\n       ┆              ║ Worker Pool  ║\n       ▼              ╚══════════════╝\n   ○───●───►  [Done]"
+    }
+  }
+]

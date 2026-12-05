@@ -62,6 +62,8 @@ pub fn new_router_with_short_links(short_links: Arc<ShortLinkService>) -> Router
         .route("/s/{id}", get(preview_short_link))
         .route("/api/basic-info", get(get_basic_info))
         .route("/api/examples", get(get_examples))
+        .route("/api/sources/formats", get(get_source_formats))
+        .route("/api/sources/convert", post(convert_source_http))
         .route("/api/fonts/default", get(get_default_font))
         .route("/api/charts/svg", post(chart_svg))
         .route("/api/charts/png", post(chart_png))
@@ -125,13 +127,15 @@ async fn serve(uri: Uri) -> StaticFile {
     get_static_file(filename)
 }
 
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Debug, Clone, Serialize)]
 struct BasicInfoResult {
     pub families: Vec<String>,
     pub themes: Vec<String>,
     pub maps: Vec<String>,
     pub chart_types: Vec<&'static str>,
     pub version: String,
+    pub diagram_languages: Vec<charts_rs::DiagramLanguageInfo>,
+    pub source_formats: Vec<charts_rs::SourceFormatInfo>,
 }
 
 async fn get_basic_info() -> JsonResult<BasicInfoResult> {
@@ -150,18 +154,26 @@ async fn get_basic_info() -> JsonResult<BasicInfoResult> {
     themes.sort_unstable();
     let maps = charts_rs::list_geo_json();
     let chart_types = charts_rs::list_chart_types().to_vec();
+    let diagram_languages = charts_rs::list_diagram_languages();
+    let source_formats = charts_rs::list_source_formats();
     Ok(Json(BasicInfoResult {
         families,
         themes,
         maps,
         chart_types,
         version: charts_rs::version().to_string(),
+        diagram_languages,
+        source_formats,
     }))
 }
 
 async fn get_examples() -> JsonResult<&'static ExamplesCatalog> {
     maps::init_builtin_maps();
     Ok(Json(examples::catalog()))
+}
+
+async fn get_source_formats() -> JsonResult<Vec<charts_rs::SourceFormatInfo>> {
+    Ok(Json(charts_rs::list_source_formats()))
 }
 
 fn markdown_response(body: String) -> Response {
@@ -259,6 +271,17 @@ impl FormatType {
                 code: "invalid_format".to_string(),
                 ..Default::default()
             }),
+        }
+    }
+
+    pub fn from_extension(ext: &str) -> Option<Self> {
+        match ext.to_ascii_lowercase().as_str() {
+            "svg" => Some(FormatType::Svg),
+            "png" => Some(FormatType::Png),
+            "webp" => Some(FormatType::Webp),
+            "avif" => Some(FormatType::Avif),
+            "jpeg" | "jpg" => Some(FormatType::Jpeg),
+            _ => None,
         }
     }
 }
@@ -417,7 +440,7 @@ fn quantize_png(png: &[u8], quality: u8) -> Result<Vec<u8>, ImageError> {
     })
 }
 
-/// 将历史/缺省的图表类型别名规范化为 charts-rs 的规范类型名
+/// 将历史/缺省的图表与图语言类型别名规范化为 charts-rs 的规范类型名
 pub fn normalize_chart_type(raw: &str) -> &str {
     let trimmed = raw.trim();
     match trimmed {
@@ -425,6 +448,11 @@ pub fn normalize_chart_type(raw: &str) -> &str {
         "multi_chart" => "multi",
         // guage为历史拼写，保留兼容
         "guage" => "gauge",
+        "graphviz" => "dot",
+        "puml" | "plant_uml" => "plantuml",
+        "structurizr" => "c4",
+        "bob" => "svgbob",
+        "wave_drom" => "wavedrom",
         other => other,
     }
 }
@@ -657,6 +685,156 @@ async fn chart_jpeg(Query(query): Query<ScaleQuery>, req: Request<Body>) -> Http
 }
 
 #[derive(Deserialize, Default)]
+struct ConvertSourceQuery {
+    format: Option<String>,
+    render: Option<String>,
+    scale: Option<f32>,
+    theme: Option<String>,
+    font_family: Option<String>,
+    title_text: Option<String>,
+    compact: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct ConvertSourceRequest {
+    format: String,
+    input: String,
+    #[serde(default)]
+    render: Option<String>,
+    #[serde(default)]
+    scale: Option<f32>,
+    #[serde(default)]
+    theme: Option<String>,
+    #[serde(default)]
+    font_family: Option<String>,
+    #[serde(default)]
+    title_text: Option<String>,
+    #[serde(default)]
+    compact: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct ConvertSourceResponse {
+    format: &'static str,
+    language: &'static str,
+    source: String,
+}
+
+async fn convert_source_http(
+    Query(query): Query<ConvertSourceQuery>,
+    req: Request<Body>,
+) -> HttpResult<Response> {
+    let limits = must_new_render_limits();
+    let buf = read_http_body(req).await?;
+    if buf.len() > limits.max_json_bytes {
+        return Err(HttpError {
+            message: format!(
+                "Input payload ({} bytes) exceeds max_json_bytes ({})",
+                buf.len(),
+                limits.max_json_bytes
+            ),
+            category: "sources".to_string(),
+            code: "limit_exceeded".to_string(),
+            ..Default::default()
+        });
+    }
+
+    let (format_str, input, render_fmt, scale_opt, theme, font_family, title_text, compact) =
+        if let Some(q_fmt) = query.format {
+            (
+                q_fmt,
+                std::string::String::from_utf8_lossy(&buf).into_owned(),
+                query.render,
+                query.scale,
+                query.theme,
+                query.font_family,
+                query.title_text,
+                query.compact,
+            )
+        } else {
+            let payload: ConvertSourceRequest = serde_json::from_slice(&buf)?;
+            (
+                payload.format,
+                payload.input,
+                query.render.or(payload.render),
+                query.scale.or(payload.scale),
+                query.theme.or(payload.theme),
+                query.font_family.or(payload.font_family),
+                query.title_text.or(payload.title_text),
+                query.compact.or(payload.compact),
+            )
+        };
+
+    let source_fmt = charts_rs::SourceFormat::parse(&format_str).ok_or_else(|| HttpError {
+        message: format!("unsupported source format `{format_str}`"),
+        category: "sources".to_string(),
+        code: "invalid_source_format".to_string(),
+        ..Default::default()
+    })?;
+
+    let converted =
+        tokio::task::spawn_blocking(move || charts_rs::convert_source(source_fmt, &input))
+            .await
+            .map_err(|err| HttpError::new_with_category(&err.to_string(), "render_task"))??;
+
+    if let Some(raw_fmt) = render_fmt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let out_format = FormatType::from_str_strict(raw_fmt)?;
+        let scale = match scale_opt {
+            Some(s) => validate_scale(s)?,
+            None => DEFAULT_HTTP_SCALE,
+        };
+        let lang = converted.language.as_str();
+        let mut opts = serde_json::Map::new();
+        opts.insert(
+            "type".to_string(),
+            serde_json::Value::String(lang.to_string()),
+        );
+        opts.insert(
+            "source".to_string(),
+            serde_json::Value::String(converted.source),
+        );
+        opts.insert("allow_links".to_string(), serde_json::Value::Bool(false));
+        if let Some(t) = theme.filter(|s| !s.trim().is_empty()) {
+            opts.insert("theme".to_string(), serde_json::Value::String(t));
+        }
+        if let Some(f) = font_family.filter(|s| !s.trim().is_empty()) {
+            opts.insert("font_family".to_string(), serde_json::Value::String(f));
+        }
+        if let Some(title) = title_text.filter(|s| !s.trim().is_empty()) {
+            opts.insert("title_text".to_string(), serde_json::Value::String(title));
+        }
+        if let Some(c) = compact {
+            opts.insert("compact".to_string(), serde_json::Value::Bool(c));
+        }
+        let value = serde_json::Value::Object(opts);
+        let data = tokio::task::spawn_blocking(move || {
+            render_chart_value(lang, &value, out_format, 0, scale, &limits)
+        })
+        .await
+        .map_err(|err| HttpError::new_with_category(&err.to_string(), "render_task"))??;
+        return Ok((
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static(out_format.mime()),
+            )],
+            data,
+        )
+            .into_response());
+    }
+
+    Ok(Json(ConvertSourceResponse {
+        format: source_fmt.as_str(),
+        language: converted.language.as_str(),
+        source: converted.source,
+    })
+    .into_response())
+}
+
+#[derive(Deserialize, Default)]
 struct CreateShortLinkQuery {
     format: Option<String>,
     scale: Option<f32>,
@@ -698,6 +876,13 @@ fn short_link_not_found() -> HttpError {
         code: "not_found".to_string(),
         status: 404,
         extra: None,
+    }
+}
+
+fn parse_short_link_id_and_ext(raw: &str) -> (&str, Option<FormatType>) {
+    match raw.split_once('.') {
+        Some((id, ext)) => (id, FormatType::from_extension(ext)),
+        None => (raw, None),
     }
 }
 
@@ -806,16 +991,20 @@ async fn create_short_link(
 
 async fn get_short_link_meta(
     State(short_links): State<Arc<ShortLinkService>>,
-    Path(id): Path<String>,
+    Path(raw_id): Path<String>,
 ) -> HttpResult<Json<ShortLinkMetaResponse>> {
+    let (clean_id, ext_format) = parse_short_link_id_and_ext(&raw_id);
     let record = short_links
-        .get(&id)
+        .get(clean_id)
         .await?
         .ok_or_else(short_link_not_found)?;
+    let format = ext_format
+        .map(|fmt| fmt.as_str().to_string())
+        .unwrap_or(record.format);
     Ok(Json(ShortLinkMetaResponse {
-        path: format!("/s/{id}"),
-        id,
-        format: record.format,
+        path: format!("/s/{clean_id}"),
+        id: clean_id.to_string(),
+        format,
         scale: record.scale,
         options: record.options,
         created_at: record.created_at,
@@ -825,16 +1014,25 @@ async fn get_short_link_meta(
 
 async fn preview_short_link(
     State(short_links): State<Arc<ShortLinkService>>,
-    Path(id): Path<String>,
+    Path(raw_id): Path<String>,
     Query(query): Query<PreviewShortLinkQuery>,
 ) -> HttpResult<Response> {
+    let (id, ext_format) = parse_short_link_id_and_ext(&raw_id);
     let record = short_links
-        .get(&id)
+        .get(id)
         .await?
         .ok_or_else(short_link_not_found)?;
-    let format = match query.format.as_deref() {
+    let format = match query
+        .format
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(raw) => FormatType::from_str_strict(raw)?,
-        None => FormatType::from_str_strict(&record.format)?,
+        None => match ext_format {
+            Some(fmt) => fmt,
+            None => FormatType::from_str_strict(&record.format)?,
+        },
     };
     let scale = match query.scale {
         Some(s) => validate_scale(s)?,
@@ -1554,5 +1752,338 @@ mod tests {
         );
         let touch_bytes = touch_res.into_body().collect().await.unwrap().to_bytes();
         assert_png(&touch_bytes, 180, 180);
+    }
+
+    #[tokio::test]
+    async fn short_link_extension_overrides_format_and_falls_back_when_unknown() {
+        use crate::config::ShortLinkConfig;
+        use crate::short_link::{MemoryStore, ShortLinkStore};
+        use axum::http::StatusCode;
+        use tower::ServiceExt;
+
+        let store: Arc<dyn ShortLinkStore> = Arc::new(MemoryStore::new(16));
+        let svc = Arc::new(ShortLinkService::new(
+            store,
+            ShortLinkConfig {
+                store: String::new(),
+                default_ttl: 3600,
+                max_ttl: 7200,
+                max_entries: 16,
+                base_url: String::new(),
+            },
+        ));
+        let app = new_router_with_short_links(svc);
+
+        let chart_body = r#"{"type":"bar","width":80,"height":48,"x_axis_data":["a","b"],"series_list":[{"name":"A","data":[1,3]}]}"#;
+        let create_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/short-links?format=png&scale=2")
+                    .body(Body::from(chart_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_res.status(), StatusCode::OK);
+        let create_bytes = create_res.into_body().collect().await.unwrap().to_bytes();
+        let created: serde_json::Value = serde_json::from_slice(&create_bytes).unwrap();
+        let id = created["id"].as_str().unwrap().to_string();
+
+        // Stored format (png at 2x = 160x96).
+        let default_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/s/{id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(default_res.status(), StatusCode::OK);
+        assert_eq!(
+            default_res.headers().get(header::CONTENT_TYPE).unwrap(),
+            mime::IMAGE_PNG.as_ref()
+        );
+        let default_bytes = default_res.into_body().collect().await.unwrap().to_bytes();
+        assert_png(&default_bytes, 160, 96);
+
+        // .svg and .SVG suffixes override stored png format.
+        for path in [format!("/s/{id}.svg"), format!("/s/{id}.SVG")] {
+            let res = app
+                .clone()
+                .oneshot(Request::builder().uri(&path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(
+                res.headers().get(header::CONTENT_TYPE).unwrap(),
+                mime::IMAGE_SVG.as_ref()
+            );
+            let bytes = res.into_body().collect().await.unwrap().to_bytes();
+            assert!(bytes.starts_with(b"<svg"));
+        }
+
+        // .jpg and .webp suffixes override stored png format.
+        let jpg_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/s/{id}.jpg"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(jpg_res.status(), StatusCode::OK);
+        assert_eq!(
+            jpg_res.headers().get(header::CONTENT_TYPE).unwrap(),
+            mime::IMAGE_JPEG.as_ref()
+        );
+        let jpg_bytes = jpg_res.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&jpg_bytes[..2], &[0xFF, 0xD8]);
+
+        let webp_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/s/{id}.webp"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(webp_res.status(), StatusCode::OK);
+        assert_eq!(
+            webp_res.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/webp"
+        );
+
+        // Unrecognized or empty suffixes fall back to the stored format (png 2x).
+        for path in [
+            format!("/s/{id}.unknown"),
+            format!("/s/{id}.tar.gz"),
+            format!("/s/{id}."),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(Request::builder().uri(&path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(
+                res.headers().get(header::CONTENT_TYPE).unwrap(),
+                mime::IMAGE_PNG.as_ref()
+            );
+            let bytes = res.into_body().collect().await.unwrap().to_bytes();
+            assert_png(&bytes, 160, 96);
+        }
+
+        // Explicit ?format= query parameter wins over extension suffix.
+        let query_wins = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/s/{id}.svg?format=jpeg"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(query_wins.status(), StatusCode::OK);
+        assert_eq!(
+            query_wins.headers().get(header::CONTENT_TYPE).unwrap(),
+            mime::IMAGE_JPEG.as_ref()
+        );
+
+        // Missing or empty IDs with suffix return 404.
+        for path in ["/s/missingId1.svg", "/s/.svg"] {
+            let res = app
+                .clone()
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        }
+
+        // Metadata endpoint also parses optional extension suffixes cleanly.
+        let meta_svg = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/charts/short-links/{id}.svg"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(meta_svg.status(), StatusCode::OK);
+        let meta_svg_json: serde_json::Value =
+            serde_json::from_slice(&meta_svg.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(meta_svg_json["id"], id);
+        assert_eq!(meta_svg_json["format"], "svg");
+
+        let meta_unknown = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/charts/short-links/{id}.unknown"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(meta_unknown.status(), StatusCode::OK);
+        let meta_unknown_json: serde_json::Value =
+            serde_json::from_slice(&meta_unknown.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(meta_unknown_json["format"], "png");
+    }
+
+    #[tokio::test]
+    async fn render_chart_and_sources_support_charts_rs_2_6_diagrams_and_transpilers() {
+        use crate::config::ShortLinkConfig;
+        use crate::short_link::{MemoryStore, ShortLinkStore};
+        use axum::http::StatusCode;
+        use tower::ServiceExt;
+
+        // 1. All six new 2.6 diagram languages render through render_chart_with_scale + aliases normalize cleanly.
+        for (raw_type, normalized, payload) in [
+            (
+                "dbml",
+                "dbml",
+                r#"{"type":"dbml","source":"Table users { id int [pk] }\nTable orders { id int [pk]\n user_id int [ref: > users.id] }"}"#,
+            ),
+            (
+                "wavedrom",
+                "wavedrom",
+                r#"{"type":"wavedrom","source":"{ signal: [{ name: 'clk', wave: 'p...' }, { name: 'req', wave: '01.0' }] }"}"#,
+            ),
+            (
+                "svgbob",
+                "svgbob",
+                r#"{"type":"svgbob","source":"+---+     +---+\n| A | --> | B |\n+---+     +---+"}"#,
+            ),
+            (
+                "puml",
+                "plantuml",
+                r#"{"type":"puml","source":"@startuml\nAlice -> Bob : Hi\n@enduml"}"#,
+            ),
+            (
+                "structurizr",
+                "c4",
+                r#"{"type":"structurizr","source":"workspace {\n  model {\n    u = person \"User\"\n    s = softwareSystem \"App\"\n    u -> s \"Uses\"\n  }\n  views {\n    systemContext s {\n      include *\n      autoLayout lr\n    }\n  }\n}"}"#,
+            ),
+            (
+                "d2",
+                "d2",
+                r#"{"type":"d2","source":"web -> api: HTTPS\napi -> db: SQL"}"#,
+            ),
+        ] {
+            assert_eq!(normalize_chart_type(raw_type), normalized);
+            let svg = render_chart(payload.as_bytes(), FormatType::Svg)
+                .unwrap_or_else(|err| panic!("failed rendering {raw_type}: {}", err.message));
+            assert!(svg.starts_with(b"<svg"));
+        }
+
+        // 2. Diagram errors preserve language-specific category in HttpError.
+        let store: Arc<dyn ShortLinkStore> = Arc::new(MemoryStore::new(8));
+        let svc = Arc::new(ShortLinkService::new(store, ShortLinkConfig::default()));
+        let app = new_router_with_short_links(svc);
+
+        let bad_dbml = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/svg")
+                    .body(Body::from(r#"{"type":"dbml","source":"Table broken {"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_dbml.status(), StatusCode::BAD_REQUEST);
+        let bad_dbml_json: serde_json::Value =
+            serde_json::from_slice(&bad_dbml.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(bad_dbml_json["category"], "dbml");
+
+        // 3. GET /api/sources/formats returns all 10 source formats.
+        let fmts_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/sources/formats")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fmts_res.status(), StatusCode::OK);
+        let fmts_json: serde_json::Value =
+            serde_json::from_slice(&fmts_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(fmts_json.as_array().unwrap().len(), 10);
+
+        // 4. POST /api/sources/convert with JSON wrapper { format, input }.
+        let convert_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/sources/convert")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "format": "sql_ddl",
+                            "input": "CREATE TABLE users (id INT PRIMARY KEY);\nCREATE TABLE orders (id INT PRIMARY KEY, user_id INT REFERENCES users(id));"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(convert_res.status(), StatusCode::OK);
+        let convert_json: serde_json::Value =
+            serde_json::from_slice(&convert_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(convert_json["format"], "sql_ddl");
+        assert_eq!(convert_json["language"], "mermaid");
+        assert!(
+            convert_json["source"]
+                .as_str()
+                .unwrap()
+                .contains("erDiagram")
+        );
+
+        // 5. POST /api/sources/convert?format=json&render=svg accepts raw JSON directly as input.
+        let render_source_res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/sources/convert?format=json&render=svg")
+                    .body(Body::from(r#"{"service":"billing","ports":[8080,8443]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(render_source_res.status(), StatusCode::OK);
+        assert_eq!(
+            render_source_res
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap(),
+            mime::IMAGE_SVG.as_ref()
+        );
+        let rendered_svg = render_source_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        assert!(rendered_svg.starts_with(b"<svg"));
     }
 }

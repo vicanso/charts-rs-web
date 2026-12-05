@@ -13,10 +13,12 @@
 | `POST /api/charts/avif` | Render to AVIF (`image/avif`, slowest encode). Supports `scale` and `quality` (`0` uses `90`). |
 | `GET /api/charts?opts=<json>&format=<svg\|png\|jpeg\|webp\|avif>&scale=<1..4>` | GET preview endpoint (`format` defaults to `svg`, `scale` defaults to `1`). |
 | `POST /api/charts/short-links?format=<...>&scale=<1..4>&ttl=<secs>` | Validate, trial-render SVG (plus scaled raster bounds check), and store a 10-char NanoID short link. Returns `{ id, path, url, format, scale, ttl, expires_at }`. |
-| `GET /s/{id}?format=<...>&scale=<1..4>` | Render a stored short link (optional `format`/`scale` query overrides; returns `404` if missing or expired). |
+| `GET /s/{id}[.{ext}]?format=<...>&scale=<1..4>` | Render a stored short link; an optional extension (`.svg`, `.png`, `.jpeg`, `.jpg`, `.webp`, `.avif`) overrides the output format, while unrecognized suffixes fall back to the stored format (`?format`/`?scale` query overrides take precedence; returns `404` if missing or expired). |
 | `GET /api/charts/short-links/{id}` | Retrieve stored metadata and raw `options` JSON (used by the Workbench `/?s={id}` reload flow; `expires_at` is `null` for SQL stores). |
-| `GET /api/basic-info` | Return `families`, `themes`, `maps`, `chart_types`, and `charts-rs` `version`. |
-| `GET /api/examples` | Return the unified Gallery catalog (94 verified examples: 70 chart variants + 22 Mermaid + 2 DOT). |
+| `GET /api/basic-info` | Return `families`, `themes`, `maps`, `chart_types`, `version`, `diagram_languages`, and `source_formats`. |
+| `GET /api/examples` | Return the unified Gallery catalog (114 verified examples: 70 chart variants + 27 Mermaid + 17 Diagram DSLs). |
+| `GET /api/sources/formats` | List all 10 deterministic source-format transpilers with descriptions and minimal valid inputs. |
+| `POST /api/sources/convert` | Transpile structured input (`sql_ddl`, `open_api`, `json_schema`, `graphql_sdl`, `protobuf`, `markdown_outline`, `json`, `cargo_metadata`, `go_mod_graph`, `package_lock`) to Mermaid or DOT; pass `?format=<slug>` for raw input bodies, or JSON `{"format", "input"}`. Add `render=<svg\|png\|...>` to render directly. |
 | `GET /api/fonts/default` | Serve embedded `Roboto` TTF font for browser SVG text consistency. |
 | `GET /llms.txt` / `GET /llms-full.txt` | Auto-generated Markdown service & full JSON schema reference reflecting live runtime state. |
 | `GET /ping` | Lightweight liveness check (`pong`). |
@@ -41,7 +43,8 @@ curl -sX POST 'http://127.0.0.1:5000/api/charts/short-links?format=png&scale=2' 
 
 Every chart payload is strictly validated before rendering: unknown keys (with typo hints), mismatched types, invalid enum values, or out-of-bounds dimensions return HTTP `400` JSON `{ "message", "category", "code", "status", "extra" }` instead of being silently ignored.
 
-- **`type`** (34 supported types, defaults to `"bar"`): `bar`, `horizontal_bar`, `line`, `pie`, `radar`, `scatter`, `candlestick`, `table`, `heatmap`, `funnel`, `waterfall`, `calendar`, `gauge` (alias `guage`), `treemap`, `box_plot`, `sunburst`, `sankey`, `tree`, `graph`, `parallel`, `theme_river`, `histogram`, `polar_bar`, `chord`, `gantt`, `stat`, `timeline`, `word_cloud`, `map`, `lines`, `bullet`, `mermaid`, `dot`, `multi` (alias `multi_chart`).
+- **`type`** (40 supported types, defaults to `"bar"`): `bar`, `horizontal_bar`, `line`, `pie`, `radar`, `scatter`, `candlestick`, `table`, `heatmap`, `funnel`, `waterfall`, `calendar`, `gauge` (alias `guage`), `treemap`, `box_plot`, `sunburst`, `sankey`, `tree`, `graph`, `parallel`, `theme_river`, `histogram`, `polar_bar`, `chord`, `gantt`, `stat`, `timeline`, `word_cloud`, `map`, `lines`, `bullet`, `multi` (alias `multi_chart`), and 8 diagram DSLs: `mermaid`, `dot` (`graphviz`), `c4` (`structurizr`), `d2`, `dbml`, `plantuml` (`puml`, `plant_uml`), `wavedrom` (`wave_drom`), `svgbob` (`bob`).
+- **`axis_precision`**: Optional integer (`0`–`20`) controlling fixed decimal places for `y_axis_configs` and `parallel` axis labels.
 - **`theme`**: `light`, `dark`, `ant`, `vintage`, `shine`, `walden`, `westeros`, `chalk`, `grafana`, `shadcn` (plus custom themes registered via `CHARTS_THEME_<name>`).
 - **`scale`**: Raster pixel scale factor in `1.0`–`4.0` (ignored for SVG). HTTP API defaults to `1.0`; MCP & Web Workbench default to `2.0`. Scaled edges are bounded by `LIMITS_MAXCANVASSIDE`.
 - **`quality`**: `0`–`100` (default `0`). For **PNG**, `0` keeps lossless 32-bit RGBA PNG while `1`–`100` applies NeuQuant palette quantization (64–256 colors, deflate 1–9). For **JPEG** / **AVIF**, `0` uses `92` / `90`. **WebP** is lossless.
@@ -55,12 +58,12 @@ For the full chart gallery (including Graphviz DOT) and complete per-field JSON 
 
 ## Mermaid Diagrams
 
-`type: "mermaid"` renders **19 canonical diagram types** and **10 aliases** directly in Rust without Puppeteer or Chromium:
+`type: "mermaid"` renders **24 canonical diagram types** and **10 aliases** directly in Rust without Puppeteer or Chromium:
 
-- **Canonical**: `flowchart`, `sequenceDiagram`, `stateDiagram-v2`, `classDiagram`, `erDiagram`, `mindmap`, `quadrantChart`, `pie`, `gantt`, `sankey-beta`, `xychart-beta`, `radar-beta`, `treemap-beta`, `timeline`, `packet-beta`, `kanban`, `gitGraph`, `block-beta`, `architecture-beta`
+- **Canonical**: `flowchart`, `sequenceDiagram`, `stateDiagram-v2`, `classDiagram`, `erDiagram`, `mindmap`, `quadrantChart`, `pie`, `gantt`, `sankey-beta`, `xychart-beta`, `radar-beta`, `treemap-beta`, `timeline`, `packet-beta`, `kanban`, `gitGraph`, `block-beta`, `architecture-beta`, `C4Context`, `C4Container`, `C4Component`, `C4Dynamic`, `C4Deployment`
 - **Aliases**: `graph` → `flowchart`, `stateDiagram` → `stateDiagram-v2`, `classDiagram-v2` → `classDiagram`, `sankey` → `sankey-beta`, `xychart` → `xychart-beta`, `radar` → `radar-beta`, `treemap` → `treemap-beta`, `packet` → `packet-beta`, `block` → `block-beta`, `architecture` → `architecture-beta`
 - **Styling & Sketch**: Supports frontmatter `theme: base` + `themeVariables` (and JSON `"theme_variables"` overrides) as well as hand-drawn `look: handDrawn` / `handDrawnSeed` (or JSON `"sketch"`).
-- **Link safety (`allow_links`)**: Defaults to `true` on HTTP API (allowing `http://`, `https://`, `mailto:`, and relative URLs while blocking `javascript:`/`data:`), and defaults to `false` in MCP `render_mermaid` / `render_chart("mermaid")`.
+- **Link safety (`allow_links`)**: Defaults to `true` on HTTP API (allowing `http://`, `https://`, `mailto:`, and relative URLs while blocking `javascript:`/`data:`), and defaults to `false` in MCP `render_diagram` / `render_chart("mermaid")`.
 
 ```json
 {
@@ -70,26 +73,26 @@ For the full chart gallery (including Graphviz DOT) and complete per-field JSON 
 }
 ```
 
-## Graphviz DOT Diagrams
+## Pure-Rust Diagram Languages & Source Transpilers
 
-`type: "dot"` renders directed (`digraph` via layered Sugiyama with `rankdir`, `rank=same`, nested `subgraph cluster_*`, `record`/`Mrecord`, HTML-like `<table>` `:port` cells, orthogonal/spline/polyline routing, and `constraint=false` cross edges) and undirected/force (`graph`, `layout=neato|fdp|circo`) DOT graphs purely in Rust:
+In addition to `mermaid` and Graphviz `dot`, `charts-rs` natively renders 6 new diagram languages (all share `LIMITS_MAXDIAGRAMSOURCE` = `65536` default, and default `allow_links: false` in MCP):
 
-- **Link safety (`allow_links`)**: Defaults to `false` on **both** HTTP API and MCP (`"allow_links": true` must be opted in explicitly to emit safe `http://`, `https://`, `mailto:`, or relative `<a href>` wrappers).
-- **Size limits & styling**: Bounded by `LIMITS_MAXDOTSOURCE` (default `65536` bytes); supports `theme`, `font_family`, `title_*`, `texts`, `compact`, and `sketch`.
+- **`c4`** (Structurizr `workspace`, Mermaid `C4Context`/`C4Container`/`C4Component`/`C4Dynamic`/`C4Deployment`, and PlantUML C4 stdlib macros)
+- **`d2`** (`direction`, containers, classes, `sql_table`, `class`, 21 shapes, crow's-foot arrowheads)
+- **`dbml`** (`Table`, `Ref`, `Enum`, `TableGroup`, `Project`, `indexes`)
+- **`plantuml`** (sequence, class/object, activity, state, component, `@startmindmap`, `@startwbs`, `@startgantt`)
+- **`wavedrom`** (WaveJSON digital `signal` timing waveforms and `reg` bitfields)
+- **`svgbob`** (ASCII & Unicode box-and-arrow diagrams)
 
-```json
-{
-  "type": "dot",
-  "source": "digraph { rankdir=LR; Client -> Gateway -> Database; }"
-}
-```
+10 deterministic source transpilers (`GET /api/sources/formats`, `POST /api/sources/convert`, MCP `convert_source`):
+`sql_ddl` → Mermaid `erDiagram`; `markdown_outline` / `json` → Mermaid `mindmap`; `open_api` / `json_schema` / `graphql_sdl` / `protobuf` → Mermaid `classDiagram`; `cargo_metadata` / `go_mod_graph` / `package_lock` → Graphviz DOT `digraph`.
 
 ## MCP Server (`/mcp`)
 
-The stateless Streamable HTTP MCP endpoint (`/mcp`) lets AI assistants inspect live capabilities, validate options, and render charts, Mermaid diagrams, or Graphviz DOT diagrams:
+The stateless Streamable HTTP MCP endpoint (`/mcp`) lets AI assistants inspect live capabilities, validate options, transpile structured inputs, and render any of the 40 chart types / 8 diagram languages:
 
-- **Tools (8)**: `list_chart_types`, `get_chart_schema` (`essential` / `full`), `validate_chart`, `render_chart`, `validate_mermaid`, `render_mermaid`, `validate_dot`, `render_dot` (MCP raster output defaults to `png` at `scale: 2`).
-- **Resources & Templates (8)**: `charts://themes`, `charts://fonts`, `charts://maps`, `charts://mermaid/capabilities`, `charts://llms.txt`, `charts://llms-full.txt`, `charts://examples/{type}`, `charts://examples/mermaid/{diagram}`.
+- **Tools (7)**: `list_chart_types`, `get_chart_schema` (`essential` / `full`), `validate_chart`, `render_chart`, `validate_diagram`, `render_diagram`, `convert_source` (MCP raster output defaults to `png` at `scale: 2`).
+- **Resources & Templates (10)**: `charts://themes`, `charts://fonts`, `charts://maps`, `charts://diagrams`, `charts://sources`, `charts://mermaid/capabilities`, `charts://llms.txt`, `charts://llms-full.txt`, `charts://examples/{type}`, `charts://examples/mermaid/{diagram}`.
 
 Connect with Claude Code or `.mcp.json`:
 

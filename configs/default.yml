@@ -11,6 +11,7 @@ limits:
   maxDataPoints: "100000"
   maxMermaidSource: "65536"
   maxDotSource: "65536"
+  maxDiagramSource: "65536"
 shortLink:
   store: ""
   defaultTtl: "86400"

@@ -31,7 +31,7 @@ const zh = {
   examplesDrawerTooltip: "展开或收起示例目录",
 
   gallery: "图表图库",
-  galleryHeading: "全部图表、Mermaid 与 DOT 示例",
+  galleryHeading: "全部图表与架构 DSL 示例",
   galleryLead: "点击任意卡片即可载入工作台进行实时编辑与导出",
   backToWorkbench: "返回工作台",
   categoryAll: "全部",
@@ -67,6 +67,19 @@ const zh = {
   editorModeJson: "JSON",
   mermaidModeTooltip: "在纯文本 Mermaid 源码与完整 JSON 配置之间切换",
   dotModeTooltip: "在纯文本 DOT 源码与完整 JSON 配置之间切换",
+  sourceModeTooltip: "在原始图语言源码与完整 JSON 配置之间切换",
+  importSource: "转译导入",
+  importSourceTooltip: "从 SQL DDL、OpenAPI、Protobuf、GraphQL 等源格式转译为图表",
+  importSourceTitle: "从工程源格式转译为图表",
+  importSourceLead:
+    "将结构化文本或 JSON 确定性转译为 Mermaid 或 Graphviz DOT 源码，可直接加载到工作台预览与编辑。",
+  sourceFormatLabel: "源格式",
+  loadSample: "填入示例",
+  sourceInputPlaceholder: "在此粘贴 SQL DDL、OpenAPI JSON、JSON Schema、GraphQL SDL、Protobuf、Markdown 大纲或依赖锁文件内容…",
+  convertAndPreview: "转译并预览",
+  convertSuccess: "已转译为",
+  convertFailed: "源格式转译失败",
+  sourceEmptyWarning: "请先粘贴要转译的内容",
   parseError: "解析失败",
   resizeEditor: "拖拽调整分屏尺寸",
   compactOn: "压缩",
@@ -93,29 +106,27 @@ const zh = {
 
   mcpTitle: "MCP 接入",
   mcpLead:
-    "通过 MCP（Streamable HTTP）让 LLM 直接调用本服务生成 34 类图表、19 种 Mermaid 图表与 Graphviz DOT 图，可返回 PNG、JPEG、WebP 图片或 SVG 文本。",
+    "通过 MCP（Streamable HTTP）让 LLM 直接调用本服务生成 40 类图表（含 8 种纯 Rust 图语言与 24 种 Mermaid 图），以及 10 种工程源格式转译，可返回 PNG、JPEG、WebP 图片或 SVG 文本。",
   mcpEndpoint: "服务地址",
   mcpEndpointCopied: "MCP 地址已复制",
   mcpTools: "工具（Tools）",
   mcpToolList:
-    "列出 34 种图表类型、变体选图指南、主题、已加载字体、已注册地图以及 Mermaid / DOT 能力。",
+    "列出 40 种图表类型、8 种图语言、10 种源格式转译器、变体选图指南、主题、已加载字体与已注册地图。",
   mcpToolSchema:
-    "获取指定图表的 JSON Schema（essential/full）、实时主题/字体/地图枚举及验证过的示例（Mermaid 含全部 19 种规范图，DOT 含集群与拓扑示例）。",
+    "获取指定图表的 JSON Schema（essential/full）、图语言能力（diagram_capabilities）与验证示例（Mermaid 含全部 24 种规范图，含 C4）。",
   mcpToolValidate:
-    "校验图表 JSON、RenderLimits 及 Mermaid / DOT 语法，一次返回最多 50 条结构化错误及字体提示。",
+    "按 Schema、RenderLimits 与图语言语法预校验 JSON 参数，一次返回最多 50 条结构化错误及字体提示。",
   mcpToolRender:
-    "按 chart_type、options、format（默认 png）与 scale（1–4，默认 2x）渲染图表，支持图片或 SVG。",
-  mcpToolValidateMermaid:
-    "校验 Mermaid 源码语法与语义，返回带行号的定位提示。",
-  mcpToolRenderMermaid:
-    "直接从 Mermaid 源码渲染图表（位图默认 2x，allow_links 默认关闭以保障安全）。",
-  mcpToolValidateDot:
-    "校验 Graphviz DOT 源码语法，返回带行号的定位提示。",
-  mcpToolRenderDot:
-    "直接从 Graphviz DOT 源码渲染有向/无向图（位图默认 2x，allow_links 默认关闭以保障安全）。",
+    "按 chart_type、options、format（默认 png）与 scale（1–4，默认 2x）渲染图表，全部 8 种图语言默认关闭 allow_links。",
+  mcpToolValidateDiagram:
+    "按显式指定的图语言（mermaid / dot / dbml / wavedrom / svgbob / plantuml / c4 / d2）校验源码，返回带行号诊断与跨语言纠错建议。",
+  mcpToolRenderDiagram:
+    "直接从原始图语言源码渲染 8 种纯 Rust 图表（位图默认 2x，allow_links 默认关闭以保障安全）。",
+  mcpToolConvertSource:
+    "将 SQL DDL、OpenAPI、JSON Schema、GraphQL、Protobuf、Markdown、JSON、Cargo/Go/npm 依赖等 10 种格式确定性转译为 Mermaid / DOT，并可选一步渲染。",
   mcpResources: "资源（Resources）",
   mcpResourcesDesc:
-    "提供 charts://themes、charts://fonts、charts://maps、charts://mermaid/capabilities、charts://llms.txt、charts://llms-full.txt、charts://examples/{type} 与 charts://examples/mermaid/{diagram}（HTTP 侧亦提供 /llms.txt 与 /llms-full.txt）。",
+    "提供 charts://themes、charts://fonts、charts://maps、charts://diagrams、charts://sources、charts://mermaid/capabilities、charts://llms.txt、charts://llms-full.txt、charts://examples/{type} 与 charts://examples/mermaid/{diagram}。",
   mcpCommandCopied: "命令已复制",
   mcpConfig: "JSON 配置（.mcp.json）",
   mcpConfigCopied: "配置已复制",
@@ -148,7 +159,7 @@ const en: Record<MessageKey, string> = {
   examplesDrawerTooltip: "Toggle examples list",
 
   gallery: "Gallery",
-  galleryHeading: "Chart, Mermaid & DOT gallery",
+  galleryHeading: "Chart & diagram DSL gallery",
   galleryLead: "Select any card to load it into the workbench for editing and export",
   backToWorkbench: "Back to workbench",
   categoryAll: "All",
@@ -184,6 +195,20 @@ const en: Record<MessageKey, string> = {
   editorModeJson: "JSON",
   mermaidModeTooltip: "Switch between raw Mermaid syntax and full JSON options",
   dotModeTooltip: "Switch between raw Graphviz DOT syntax and full JSON options",
+  sourceModeTooltip: "Switch between raw diagram source and full JSON options",
+  importSource: "Import source",
+  importSourceTooltip: "Transpile SQL DDL, OpenAPI, Protobuf, GraphQL, etc. into a diagram",
+  importSourceTitle: "Convert structured source to diagram",
+  importSourceLead:
+    "Deterministically transpile structured engineering inputs into Mermaid or Graphviz DOT source and preview it directly.",
+  sourceFormatLabel: "Source format",
+  loadSample: "Load sample",
+  sourceInputPlaceholder:
+    "Paste SQL DDL, OpenAPI JSON, JSON Schema, GraphQL SDL, Protobuf, Markdown outline, or dependency lockfile content…",
+  convertAndPreview: "Convert & preview",
+  convertSuccess: "Converted to",
+  convertFailed: "Source conversion failed",
+  sourceEmptyWarning: "Paste source content first",
   parseError: "Parse error",
   resizeEditor: "Drag to resize split pane",
   compactOn: "Compact",
@@ -212,29 +237,27 @@ const en: Record<MessageKey, string> = {
 
   mcpTitle: "Connect over MCP",
   mcpLead:
-    "Let an LLM render 34 chart types, 19 Mermaid diagram types, and Graphviz DOT over MCP (Streamable HTTP). Returns PNG, JPEG, WebP images or SVG text.",
+    "Let an LLM render 40 chart types (including 8 pure-Rust diagram DSLs and 24 Mermaid diagrams) and transpile 10 source formats over MCP (Streamable HTTP). Returns PNG, JPEG, WebP images or SVG text.",
   mcpEndpoint: "Endpoint",
   mcpEndpointCopied: "Endpoint copied",
   mcpTools: "Tools",
   mcpToolList:
-    "Lists all 34 chart types, variant guide, themes, loaded fonts, registered maps, and Mermaid / DOT capabilities.",
+    "Lists all 40 chart types, 8 diagram languages, 10 source transpilers, variant guide, themes, loaded fonts, and registered maps.",
   mcpToolSchema:
-    "Returns Draft 2020-12 JSON Schema (essential/full), live enums, and verified examples (all 19 diagrams for mermaid; digraph & network topologies for dot).",
+    "Returns Draft 2020-12 JSON Schema (essential/full), diagram_capabilities, live enums, and verified examples (including all 24 Mermaid diagrams & C4).",
   mcpToolValidate:
-    "Validates JSON options, RenderLimits, Mermaid syntax, and Graphviz DOT syntax, returning up to 50 structured issues and CJK/font warnings.",
+    "Validates JSON options, RenderLimits, and diagram syntax, returning up to 50 structured issues and CJK/font warnings.",
   mcpToolRender:
-    "Renders a chart from chart_type, options, format (png by default; jpeg, webp, svg), and scale (1–4, default 2x).",
-  mcpToolValidateMermaid:
-    "Validates Mermaid syntax & semantics with 1-based line numbers and typo suggestions.",
-  mcpToolRenderMermaid:
-    "Renders Mermaid source directly (raster scale defaults to 2x; allow_links defaults to false for safety).",
-  mcpToolValidateDot:
-    "Validates Graphviz DOT syntax with 1-based line numbers.",
-  mcpToolRenderDot:
-    "Renders Graphviz DOT source directly (raster scale defaults to 2x; allow_links defaults to false for safety).",
+    "Renders a chart from chart_type, options, format (png default; jpeg, webp, svg), and scale (1–4, default 2x); defaults allow_links to false for all 8 DSLs.",
+  mcpToolValidateDiagram:
+    "Validates raw diagram source under an explicit language (`mermaid`, `dot`, `dbml`, `wavedrom`, `svgbob`, `plantuml`, `c4`, `d2`) with line numbers and mismatch hints.",
+  mcpToolRenderDiagram:
+    "Renders diagram source directly across all 8 pure-Rust engines (raster scale defaults to 2x; allow_links defaults to false for safety).",
+  mcpToolConvertSource:
+    "Transpiles 10 structured engineering formats (`sql_ddl`, `open_api`, `json_schema`, `graphql_sdl`, `protobuf`, `markdown_outline`, `json`, `cargo_metadata`, `go_mod_graph`, `package_lock`) to Mermaid or DOT, optionally rendering in one call.",
   mcpResources: "Resources",
   mcpResourcesDesc:
-    "Exposes charts://themes, charts://fonts, charts://maps, charts://mermaid/capabilities, charts://llms.txt, charts://llms-full.txt, charts://examples/{type}, and charts://examples/mermaid/{diagram} (also served via HTTP at /llms.txt and /llms-full.txt).",
+    "Exposes charts://themes, charts://fonts, charts://maps, charts://diagrams, charts://sources, charts://mermaid/capabilities, charts://llms.txt, charts://llms-full.txt, charts://examples/{type}, and charts://examples/mermaid/{diagram}.",
   mcpCommandCopied: "Command copied",
   mcpConfig: "JSON config (.mcp.json)",
   mcpConfigCopied: "Config copied",

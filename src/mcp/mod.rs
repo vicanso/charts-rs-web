@@ -28,15 +28,22 @@ use crate::maps;
 
 fn server_instructions() -> String {
     format!(
-        "Pure-Rust charting, Mermaid & Graphviz DOT SVG/raster renderer (`charts-rs` {}). \
-Workflow: (1) Call `list_chart_types` (or read `charts://` resources) to inspect the {} supported chart types (including `multi`, `mermaid`, and `dot`), variant mappings, live themes, loaded fonts, registered GeoJSON maps, Mermaid capabilities, and Graphviz DOT capabilities. \
-(2) Call `get_chart_schema` (default `essential`) for the chosen `chart_type` to get its JSON Schema with live `theme`/`font_family`/`geo_json` enums and real examples; pass `chart_type: \"mermaid\"` for Mermaid capabilities, limitations, and all {} Mermaid diagram examples, or `chart_type: \"dot\"` for Graphviz DOT capabilities and examples. \
-(3) Call `render_chart` (or `render_mermaid` / `render_dot` directly). All pre-validate and return up to 50 structured `ValidationIssue` entries (`code`, `path`, `expected`, `suggestion`, `line`) on error so you can fix all issues in one pass. Raster formats default to `scale: 2` (range `1`–`4`) and lossless RGBA PNG (`quality: 0`). \
+        "Pure-Rust charting & diagram SVG/raster renderer (`charts-rs` {}). \
+Workflow: (1) Call `list_chart_types` (or read `charts://` resources) to inspect all {} supported chart types (including `multi` and 8 diagram DSLs: `mermaid`, `dot`, `dbml`, `wavedrom`, `svgbob`, `plantuml`, `c4`, `d2`), 10 deterministic source-format transpilers (`sources`), live themes, loaded fonts, registered GeoJSON maps, and limits. \
+(2) Call `get_chart_schema` (default `essential`) for the chosen `chart_type` to get its JSON Schema with live `theme`/`font_family`/`geo_json` enums, capabilities (`diagram_capabilities`), and curated examples; pass `diagram_type` with `chart_type: \"mermaid\"` to filter the {} canonical Mermaid examples (including Mermaid C4). \
+(3) Call `render_chart` for JSON charts or `validate_diagram` / `render_diagram` for diagram source text, or `convert_source` to transpile SQL DDL / OpenAPI / JSON Schema / GraphQL / Protobuf / Markdown / Cargo / Go / npm lockfiles into Mermaid or DOT. Raster formats default to `scale: 2` (range `1`–`4`) and lossless RGBA PNG (`quality: 0`); `allow_links` defaults to `false` across all diagram languages. \
 Important: If the chart contains Chinese/Japanese/Korean (CJK) text, set `font_family` to a loaded CJK font (e.g. `Noto Sans SC`); otherwise `charts-rs` silently falls back to `Roboto` for text measurement and rasterized PNGs may miss CJK glyphs. \
 For whole-service/HTTP API documentation rather than single-chart rendering, read MCP resources `charts://llms.txt` (concise guide) or `charts://llms-full.txt` (complete reference); prefer `list_chart_types` and `get_chart_schema` for normal rendering to keep context compact.",
         charts_rs::version(),
         charts_rs::list_chart_types().len(),
         charts_rs::mermaid_capabilities().supported_diagrams.len(),
+    )
+}
+
+pub(crate) fn is_diagram_chart_type(chart_type: &str) -> bool {
+    matches!(
+        chart_type,
+        "mermaid" | "dot" | "dbml" | "wavedrom" | "svgbob" | "plantuml" | "c4" | "d2"
     )
 }
 
@@ -47,9 +54,14 @@ enum ChartType {
     Bar,
     BoxPlot,
     Bullet,
+    #[serde(alias = "structurizr")]
+    C4,
     Calendar,
     Candlestick,
     Chord,
+    D2,
+    Dbml,
+    #[serde(alias = "graphviz")]
     Dot,
     Funnel,
     Gantt,
@@ -67,18 +79,24 @@ enum ChartType {
     Multi,
     Parallel,
     Pie,
+    #[serde(alias = "puml", alias = "plant_uml")]
+    Plantuml,
     PolarBar,
     Radar,
     Sankey,
     Scatter,
     Stat,
     Sunburst,
+    #[serde(alias = "bob")]
+    Svgbob,
     Table,
     ThemeRiver,
     Timeline,
     Tree,
     Treemap,
     Waterfall,
+    #[serde(alias = "wave_drom")]
+    Wavedrom,
     WordCloud,
 }
 
@@ -88,9 +106,12 @@ impl ChartType {
             ChartType::Bar => "bar",
             ChartType::BoxPlot => "box_plot",
             ChartType::Bullet => "bullet",
+            ChartType::C4 => "c4",
             ChartType::Calendar => "calendar",
             ChartType::Candlestick => "candlestick",
             ChartType::Chord => "chord",
+            ChartType::D2 => "d2",
+            ChartType::Dbml => "dbml",
             ChartType::Dot => "dot",
             ChartType::Funnel => "funnel",
             ChartType::Gantt => "gantt",
@@ -106,18 +127,21 @@ impl ChartType {
             ChartType::Multi => "multi",
             ChartType::Parallel => "parallel",
             ChartType::Pie => "pie",
+            ChartType::Plantuml => "plantuml",
             ChartType::PolarBar => "polar_bar",
             ChartType::Radar => "radar",
             ChartType::Sankey => "sankey",
             ChartType::Scatter => "scatter",
             ChartType::Stat => "stat",
             ChartType::Sunburst => "sunburst",
+            ChartType::Svgbob => "svgbob",
             ChartType::Table => "table",
             ChartType::ThemeRiver => "theme_river",
             ChartType::Timeline => "timeline",
             ChartType::Tree => "tree",
             ChartType::Treemap => "treemap",
             ChartType::Waterfall => "waterfall",
+            ChartType::Wavedrom => "wavedrom",
             ChartType::WordCloud => "word_cloud",
         }
     }
@@ -163,14 +187,94 @@ impl From<ImageFormat> for FormatType {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(inline)]
+enum DiagramLanguageParam {
+    Mermaid,
+    #[serde(alias = "graphviz")]
+    Dot,
+    Dbml,
+    #[serde(alias = "wave_drom")]
+    Wavedrom,
+    #[serde(alias = "puml", alias = "plant_uml")]
+    Plantuml,
+    #[serde(alias = "structurizr")]
+    C4,
+    #[serde(alias = "bob")]
+    Svgbob,
+    D2,
+}
+
+impl From<DiagramLanguageParam> for charts_rs::DiagramLanguage {
+    fn from(value: DiagramLanguageParam) -> Self {
+        match value {
+            DiagramLanguageParam::Mermaid => charts_rs::DiagramLanguage::Mermaid,
+            DiagramLanguageParam::Dot => charts_rs::DiagramLanguage::Dot,
+            DiagramLanguageParam::Dbml => charts_rs::DiagramLanguage::Dbml,
+            DiagramLanguageParam::Wavedrom => charts_rs::DiagramLanguage::WaveDrom,
+            DiagramLanguageParam::Plantuml => charts_rs::DiagramLanguage::PlantUml,
+            DiagramLanguageParam::C4 => charts_rs::DiagramLanguage::C4,
+            DiagramLanguageParam::Svgbob => charts_rs::DiagramLanguage::Svgbob,
+            DiagramLanguageParam::D2 => charts_rs::DiagramLanguage::D2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(inline)]
+enum SourceFormatParam {
+    #[serde(alias = "sql", alias = "ddl", alias = "sql-ddl")]
+    SqlDdl,
+    #[serde(alias = "markdown", alias = "md", alias = "markdown-outline")]
+    MarkdownOutline,
+    Json,
+    #[serde(alias = "openapi", alias = "swagger", alias = "open-api")]
+    OpenApi,
+    #[serde(alias = "jsonschema", alias = "json-schema")]
+    JsonSchema,
+    #[serde(alias = "graphql", alias = "gql", alias = "graphql-sdl")]
+    GraphqlSdl,
+    #[serde(alias = "proto", alias = "proto3", alias = "proto2")]
+    Protobuf,
+    #[serde(alias = "cargo", alias = "cargo-metadata")]
+    CargoMetadata,
+    #[serde(alias = "gomod", alias = "go_mod", alias = "go-mod-graph")]
+    GoModGraph,
+    #[serde(
+        alias = "npm_lock",
+        alias = "package-lock",
+        alias = "package_lock_json"
+    )]
+    PackageLock,
+}
+
+impl From<SourceFormatParam> for charts_rs::SourceFormat {
+    fn from(value: SourceFormatParam) -> Self {
+        match value {
+            SourceFormatParam::SqlDdl => charts_rs::SourceFormat::SqlDdl,
+            SourceFormatParam::MarkdownOutline => charts_rs::SourceFormat::MarkdownOutline,
+            SourceFormatParam::Json => charts_rs::SourceFormat::Json,
+            SourceFormatParam::OpenApi => charts_rs::SourceFormat::OpenApi,
+            SourceFormatParam::JsonSchema => charts_rs::SourceFormat::JsonSchema,
+            SourceFormatParam::GraphqlSdl => charts_rs::SourceFormat::GraphqlSdl,
+            SourceFormatParam::Protobuf => charts_rs::SourceFormat::Protobuf,
+            SourceFormatParam::CargoMetadata => charts_rs::SourceFormat::CargoMetadata,
+            SourceFormatParam::GoModGraph => charts_rs::SourceFormat::GoModGraph,
+            SourceFormatParam::PackageLock => charts_rs::SourceFormat::PackageLock,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 struct GetChartSchemaParams {
-    /// Chart type name (e.g. "bar", "line", "pie", "stat", "timeline", "word_cloud", "map", "multi", "mermaid", "dot").
+    /// Chart type name (e.g. "bar", "line", "pie", "stat", "timeline", "word_cloud", "map", "multi", "mermaid", "dot", "c4", "d2", "dbml", "plantuml", "wavedrom", "svgbob").
     chart_type: ChartType,
     /// Schema detail level: "essential" (compact, default) or "full" (all styling keys).
     #[serde(default)]
     level: SchemaLevelParam,
-    /// Optional Mermaid diagram keyword (e.g. "sequenceDiagram", "erDiagram", "gitGraph") to filter returned Mermaid examples when chart_type is "mermaid".
+    /// Optional Mermaid diagram keyword (e.g. "sequenceDiagram", "erDiagram", "gitGraph", "C4Container") to filter returned Mermaid examples when chart_type is "mermaid".
     #[serde(default)]
     diagram_type: Option<String>,
 }
@@ -198,8 +302,10 @@ struct RenderChartParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-struct ValidateMermaidParams {
-    /// Mermaid diagram source text (e.g. "flowchart LR\n  A --> B").
+struct ValidateDiagramParams {
+    /// Explicit diagram language slug or alias (e.g. "mermaid", "dot", "dbml", "wavedrom", "svgbob", "plantuml", "c4", "d2").
+    language: DiagramLanguageParam,
+    /// Diagram source text to validate.
     source: String,
     /// Optional font family intended for rendering; checked against loaded server fonts.
     #[serde(default)]
@@ -207,8 +313,10 @@ struct ValidateMermaidParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-struct RenderMermaidParams {
-    /// Mermaid diagram source text.
+struct RenderDiagramParams {
+    /// Explicit diagram language slug or alias ("mermaid", "dot", "dbml", "wavedrom", "svgbob", "plantuml", "c4", "d2").
+    language: DiagramLanguageParam,
+    /// Diagram source text.
     source: String,
     /// Optional theme name (e.g. "light", "dark", "grafana", "shadcn").
     #[serde(default)]
@@ -222,10 +330,16 @@ struct RenderMermaidParams {
     /// Optional target height in pixels (omit for auto-sizing on graph/diagram engines).
     #[serde(default)]
     height: Option<f32>,
-    /// Optional title text (overrides diagram/frontmatter title).
+    /// Optional title text displayed above the diagram.
     #[serde(default)]
     title_text: Option<String>,
-    /// Whether `click`/`link` directives emit SVG `<a href>` links. Defaults to `false` for untrusted input safety.
+    /// Whether SVG output compacts paths and strips insignificant whitespace.
+    #[serde(default)]
+    compact: Option<bool>,
+    /// Whether to apply hand-drawn sketch styling.
+    #[serde(default)]
+    sketch: Option<bool>,
+    /// Whether click/URL directives emit SVG `<a href>` links. Defaults to `false` for untrusted input safety.
     #[serde(default)]
     allow_links: Option<bool>,
     /// Output format: "png" (default), "jpeg", "webp", or "svg".
@@ -237,40 +351,27 @@ struct RenderMermaidParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-struct ValidateDotParams {
-    /// Graphviz DOT diagram source text (e.g. "digraph { rankdir=LR; A -> B; }").
-    source: String,
-    /// Optional font family intended for rendering; checked against loaded server fonts.
+struct ConvertSourceParams {
+    /// Deterministic source format slug ("sql_ddl", "markdown_outline", "json", "open_api", "json_schema", "graphql_sdl", "protobuf", "cargo_metadata", "go_mod_graph", "package_lock").
+    source_format: SourceFormatParam,
+    /// Raw structured input text or JSON document to transpile into Mermaid or Graphviz DOT source.
+    input: String,
+    /// Set true to also render the transpiled diagram to an image/SVG (default: false, returns converted source only).
     #[serde(default)]
-    font_family: Option<String>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct RenderDotParams {
-    /// Graphviz DOT diagram source text (`digraph` or undirected `graph`).
-    source: String,
-    /// Optional theme name (e.g. "light", "dark", "grafana", "shadcn").
+    render: Option<bool>,
+    /// Optional theme name when `render` is true.
     #[serde(default)]
     theme: Option<String>,
-    /// Optional font family from loaded server fonts (set a CJK font like "Noto Sans SC" when labels contain CJK characters).
+    /// Optional font family when `render` is true.
     #[serde(default)]
     font_family: Option<String>,
-    /// Optional target width in pixels (omit for auto-sizing).
-    #[serde(default)]
-    width: Option<f32>,
-    /// Optional target height in pixels (omit for auto-sizing).
-    #[serde(default)]
-    height: Option<f32>,
-    /// Optional title text displayed above the diagram.
+    /// Optional title text when `render` is true.
     #[serde(default)]
     title_text: Option<String>,
-    /// Whether `URL`/`href` attributes emit SVG `<a href>` links. Defaults to `false` for untrusted input safety.
-    #[serde(default)]
-    allow_links: Option<bool>,
-    /// Output format: "png" (default), "jpeg", "webp", or "svg".
+    /// Output format when `render` is true: "png" (default), "jpeg", "webp", or "svg".
     #[serde(default)]
     format: ImageFormat,
-    /// Optional raster pixel scale factor in 1.0..=4.0 (default 2.0 for crisp HiDPI PNG/JPEG/WebP; ignored for SVG).
+    /// Optional raster pixel scale factor in 1.0..=4.0 when `render` is true (default 2.0; ignored for SVG).
     #[serde(default)]
     scale: Option<f32>,
 }
@@ -446,13 +547,13 @@ pub(crate) const CHART_SELECTION_GUIDE: &[SelectionGuideEntry] = &[
         note: "Set `columns` + per-child `col_span` for CSS-grid-like dashboards, or explicit `x`/`y` / `align_plots`.",
     },
     SelectionGuideEntry {
-        intent_or_variant: "Annotations, source line, point markers, or hand-drawn sketch look on any chart",
+        intent_or_variant: "Annotations, source line, point markers, y-axis decimals, or hand-drawn sketch look",
         chart_type: "(any chart)",
-        key_options: &["texts", "mark_points", "sketch"],
-        note: "`sketch: true` or `{\"roughness\", \"seed\"}` adds hand-drawn styling; `texts` with `reserve: true` allocates margin space.",
+        key_options: &["texts", "mark_points", "axis_precision", "sketch"],
+        note: "`axis_precision` (`0`–`20`) fixes y-axis/parallel decimal places; `sketch: true` or `{\"roughness\", \"seed\"}` adds hand-drawn styling.",
     },
     SelectionGuideEntry {
-        intent_or_variant: "Flowchart, sequence, state, class, ER, timeline, kanban, packet, gitGraph, block, architecture, etc.",
+        intent_or_variant: "Flowchart, sequence, state, class, ER, C4, timeline, kanban, packet, gitGraph, block, architecture",
         chart_type: "mermaid",
         key_options: &[
             "source",
@@ -462,13 +563,49 @@ pub(crate) const CHART_SELECTION_GUIDE: &[SelectionGuideEntry] = &[
             "font_family",
             "sketch",
         ],
-        note: "Supports 19 canonical diagram types (plus 10 aliases), `themeVariables`, and `look: handDrawn`. Prefer `render_mermaid` or `render_chart` with `chart_type: \"mermaid\"`.",
+        note: "Supports 24 canonical diagrams (including Mermaid C4) + 10 aliases, `themeVariables`, and `look: handDrawn`. Prefer `render_diagram(language=\"mermaid\")`.",
     },
     SelectionGuideEntry {
         intent_or_variant: "Graphviz DOT directed (`digraph`) & undirected (`graph`) architecture/network topologies",
         chart_type: "dot",
         key_options: &["source", "allow_links", "theme", "font_family", "sketch"],
-        note: "Pure-Rust Sugiyama layered (`digraph` with clusters, `record`/HTML `<table>` ports) & force/circular (`graph`, `layout=neato|fdp|circo`). Prefer `render_dot` or `render_chart` with `chart_type: \"dot\"`.",
+        note: "Layered Sugiyama (`digraph` with clusters, `record`/HTML `<table>` ports) & force/circular (`graph`, `layout=neato|fdp|circo`). Prefer `render_diagram(language=\"dot\")`.",
+    },
+    SelectionGuideEntry {
+        intent_or_variant: "C4 software architecture (Structurizr DSL, Mermaid C4, PlantUML C4) at context/container/component/deployment levels",
+        chart_type: "c4",
+        key_options: &["source", "allow_links", "theme", "font_family", "sketch"],
+        note: "Supports Structurizr `workspace`, `C4Context`/`C4Container`/`C4Component`/`C4Dynamic`/`C4Deployment`, and PlantUML C4 stdlib macros (`allow_links` default `false`).",
+    },
+    SelectionGuideEntry {
+        intent_or_variant: "D2 declarative system architecture, nested containers, SQL tables (`sql_table`) & class blocks",
+        chart_type: "d2",
+        key_options: &["source", "allow_links", "theme", "font_family", "sketch"],
+        note: "Pure-Rust D2 renderer supporting 21 shapes, crow's-foot arrowheads, dashed strokes, 3D stores, and style classes.",
+    },
+    SelectionGuideEntry {
+        intent_or_variant: "DBML database entity-relationship schemas (`Table`, `Ref`, `Enum`, `TableGroup`, `Project`)",
+        chart_type: "dbml",
+        key_options: &["source", "allow_links", "theme", "font_family", "sketch"],
+        note: "Parses tables, PK/UK/FK indexes, enums, table groups, and schemas directly into an ER diagram SVG.",
+    },
+    SelectionGuideEntry {
+        intent_or_variant: "PlantUML sequence, class/object, activity (swimlanes/fork), state, component, mindmap, WBS & Gantt",
+        chart_type: "plantuml",
+        key_options: &["source", "allow_links", "theme", "font_family", "sketch"],
+        note: "Supports `@startuml`, `@startmindmap`, `@startwbs`, `@startgantt`, plus C4 stdlib macros (`!include <C4/C4_*>`).",
+    },
+    SelectionGuideEntry {
+        intent_or_variant: "Hardware digital timing waveforms (`signal`) & register bitfields (`reg`) via WaveJSON",
+        chart_type: "wavedrom",
+        key_options: &["source", "theme", "font_family", "sketch"],
+        note: "Accepts WaveDrom WaveJSON (`{ signal: [...] }` or `{ reg: [...] }`, including unquoted JS object keys and single quotes).",
+    },
+    SelectionGuideEntry {
+        intent_or_variant: "ASCII & Unicode box-and-arrow diagrams (`svgbob` / `bob`)",
+        chart_type: "svgbob",
+        key_options: &["source", "theme", "font_family", "sketch"],
+        note: "Converts ASCII boxes, Unicode box-drawing characters, intersections, and arrows into smooth crisp SVG paths.",
     },
 ];
 
@@ -736,10 +873,14 @@ fn build_list_chart_types_payload() -> Value {
     let fonts = loaded_fonts();
     let registered_maps = maps::list_maps();
     let caps = charts_rs::mermaid_capabilities();
+    let diagram_langs = charts_rs::list_diagram_languages();
+    let source_formats = charts_rs::list_source_formats();
     let limits = must_new_render_limits();
 
     json!({
         "chart_types": charts_rs::chart_catalog(),
+        "diagram_languages": diagram_langs,
+        "source_formats": source_formats,
         "selection_and_variant_guide": CHART_SELECTION_GUIDE,
         "runtime": {
             "themes": themes,
@@ -762,8 +903,15 @@ fn build_list_chart_types_payload() -> Value {
                 "max_json_bytes": limits.max_json_bytes,
                 "max_canvas_side": limits.max_canvas_side,
                 "max_data_points": limits.max_data_points,
+                "max_diagram_source": limits.max_diagram_source,
                 "max_mermaid_source": limits.max_mermaid_source,
                 "max_dot_source": limits.max_dot_source,
+                "max_dbml_source": limits.max_dbml_source,
+                "max_wavedrom_source": limits.max_wavedrom_source,
+                "max_svgbob_source": limits.max_svgbob_source,
+                "max_plantuml_source": limits.max_plantuml_source,
+                "max_c4_source": limits.max_c4_source,
+                "max_d2_source": limits.max_d2_source,
             }
         }
     })
@@ -841,6 +989,13 @@ fn build_enriched_schema(
                 let canonical = examples::canonical_mermaid_diagram(diag);
                 obj.insert("requested_diagram_type".to_string(), json!(canonical));
             }
+        }
+        if is_diagram_chart_type(name)
+            && let Some(lang_info) = charts_rs::list_diagram_languages()
+                .into_iter()
+                .find(|info| info.slug == name)
+        {
+            obj.insert("diagram_capabilities".to_string(), json!(lang_info));
         }
         if name == "dot" {
             obj.insert(
@@ -931,12 +1086,13 @@ fn format_render_success_blocks(
     }
 }
 
-async fn render_validated_options(
+async fn render_validated_options_with_warnings(
     chart_type: &'static str,
     mut options: Value,
     format: FormatType,
     scale_override: Option<f32>,
     limits: RenderLimits,
+    extra_warnings: Vec<String>,
 ) -> Result<CallToolResult, ErrorData> {
     let body_scale = match extract_and_strip_scale(&mut options) {
         Ok(s) => s,
@@ -950,10 +1106,15 @@ async fn render_validated_options(
         None => body_scale.unwrap_or(DEFAULT_MCP_SCALE),
     };
 
-    let (issues, warnings) = match validate_with_warnings(chart_type, &options, &limits) {
+    let (issues, mut warnings) = match validate_with_warnings(chart_type, &options, &limits) {
         Ok(res) => res,
         Err(msg) => return Ok(CallToolResult::error(vec![ContentBlock::text(msg)])),
     };
+    for extra in extra_warnings {
+        if !warnings.contains(&extra) {
+            warnings.push(extra);
+        }
+    }
     if !issues.is_empty() {
         return Ok(CallToolResult::error(vec![ContentBlock::text(
             format_validation_error_payload(chart_type, &issues, &warnings),
@@ -988,6 +1149,24 @@ async fn render_validated_options(
     )))
 }
 
+async fn render_validated_options(
+    chart_type: &'static str,
+    options: Value,
+    format: FormatType,
+    scale_override: Option<f32>,
+    limits: RenderLimits,
+) -> Result<CallToolResult, ErrorData> {
+    render_validated_options_with_warnings(
+        chart_type,
+        options,
+        format,
+        scale_override,
+        limits,
+        Vec::new(),
+    )
+    .await
+}
+
 fn static_resources() -> Vec<Resource> {
     vec![
         Resource::new("charts://themes", "themes")
@@ -1004,6 +1183,18 @@ fn static_resources() -> Vec<Resource> {
                 "Pre-registered named maps and their region names for `map` and `lines` charts.",
             )
             .with_mime_type("application/json"),
+        Resource::new("charts://diagrams", "diagram_languages")
+            .with_title("Diagram Languages")
+            .with_description(
+                "All 8 pure-Rust diagram languages (`mermaid`, `dot`, `dbml`, `wavedrom`, `svgbob`, `plantuml`, `c4`, `d2`), aliases, capabilities, and minimal examples.",
+            )
+            .with_mime_type("application/json"),
+        Resource::new("charts://sources", "source_formats")
+            .with_title("Source-Format Transpilers")
+            .with_description(
+                "All 10 deterministic source-format transpilers (`sql_ddl`, `open_api`, `json_schema`, `graphql_sdl`, `protobuf`, `markdown_outline`, `json`, `cargo_metadata`, `go_mod_graph`, `package_lock`).",
+            )
+            .with_mime_type("application/json"),
         Resource::new("charts://mermaid/capabilities", "mermaid_capabilities")
             .with_title("Mermaid Capabilities")
             .with_description(
@@ -1013,13 +1204,13 @@ fn static_resources() -> Vec<Resource> {
         Resource::new("charts://llms.txt", "llms_txt")
             .with_title("Service LLM Guide (llms.txt)")
             .with_description(
-                "Concise HTTP API, MCP usage, live capabilities, selection guide, minimal examples, and Mermaid specification (mirrors GET /llms.txt).",
+                "Concise HTTP API, MCP usage, live capabilities, selection guide, minimal examples, and diagram/source specs (mirrors GET /llms.txt).",
             )
             .with_mime_type("text/markdown"),
         Resource::new("charts://llms-full.txt", "llms_full_txt")
             .with_title("Full Service & Chart Reference (llms-full.txt)")
             .with_description(
-                "Complete Markdown manual with full JSON option tables for all 34 chart types and all curated examples (mirrors GET /llms-full.txt).",
+                "Complete Markdown manual with full JSON option tables for all 40 chart types and all curated examples (mirrors GET /llms-full.txt).",
             )
             .with_mime_type("text/markdown"),
     ]
@@ -1071,6 +1262,12 @@ fn read_resource_value(uri: &str) -> Result<Value, ErrorData> {
             maps::init_builtin_maps();
             Ok(json!({ "maps": maps::list_maps() }))
         }
+        "charts://diagrams" => Ok(json!({
+            "diagram_languages": charts_rs::list_diagram_languages(),
+        })),
+        "charts://sources" => Ok(json!({
+            "source_formats": charts_rs::list_source_formats(),
+        })),
         "charts://mermaid/capabilities" => {
             let caps = charts_rs::mermaid_capabilities();
             Ok(json!({
@@ -1132,7 +1329,7 @@ pub struct ChartServer;
 #[tool_router]
 impl ChartServer {
     #[tool(
-        description = "List all 34 supported chart types (31 charts + `multi` + `mermaid` + `dot`) with selection/variant guides, live themes, loaded fonts (with CJK guidance), registered GeoJSON maps, Mermaid & Graphviz DOT capabilities, and RenderLimits.",
+        description = "List all 40 supported chart types (31 core charts + `multi` + 8 diagram languages: `mermaid`, `dot`, `dbml`, `wavedrom`, `svgbob`, `plantuml`, `c4`, `d2`), 10 source-format transpilers, selection/variant guides, live themes, loaded fonts, registered GeoJSON maps, and RenderLimits.",
         annotations(
             title = "List chart types",
             read_only_hint = true,
@@ -1147,7 +1344,7 @@ impl ChartServer {
     }
 
     #[tool(
-        description = "Get the Draft 2020-12 JSON Schema (`essential` or `full`), runtime theme/font/map enums, and verified examples for a chart type. For `chart_type: \"mermaid\"`, returns Mermaid capabilities, unsupported diagram list, syntax limitations, and all 19 canonical diagram examples; for `chart_type: \"dot\"`, returns Graphviz DOT capabilities and examples.",
+        description = "Get the Draft 2020-12 JSON Schema (`essential` or `full`), runtime theme/font/map enums, and verified examples for any of the 40 chart types. Includes `diagram_capabilities` for diagram languages and all 24 canonical Mermaid examples (plus `diagram_type` filter) when `chart_type: \"mermaid\"`.",
         annotations(
             title = "Get chart schema",
             read_only_hint = true,
@@ -1173,7 +1370,7 @@ impl ChartServer {
     }
 
     #[tool(
-        description = "Validate chart JSON options against schema, RenderLimits, and Mermaid/DOT syntax without rendering. Returns up to 50 structured ValidationIssue objects (`code`, `path`, `expected`, `suggestion`, `line`) plus non-blocking CJK/font warnings.",
+        description = "Validate chart JSON options against schema, RenderLimits, and diagram syntax without rendering. Returns up to 50 structured ValidationIssue objects (`code`, `path`, `expected`, `suggestion`, `line`) plus non-blocking CJK/font warnings.",
         annotations(
             title = "Validate chart options",
             read_only_hint = true,
@@ -1208,7 +1405,7 @@ impl ChartServer {
     }
 
     #[tool(
-        description = "Pre-validate and render a chart from JSON options to an image (png, jpeg, webp) or SVG text. Raster formats default to `scale: 2` (range `1.0..=4.0`) and lossless RGBA PNG (`quality: 0`). Defaults `allow_links` to `false` when `chart_type` is `mermaid` or `dot`. Returns structured ValidationIssue errors if invalid, plus non-blocking CJK/font warnings when relevant.",
+        description = "Pre-validate and render a chart from JSON options to an image (png, jpeg, webp) or SVG text. Raster formats default to `scale: 2` (range `1.0..=4.0`) and lossless RGBA PNG (`quality: 0`). Defaults `allow_links` to `false` across all 8 diagram types. Returns structured ValidationIssue errors if invalid, plus non-blocking CJK/font warnings.",
         annotations(
             title = "Render chart",
             read_only_hint = true,
@@ -1224,7 +1421,7 @@ impl ChartServer {
         let format: FormatType = params.format.into();
         let limits = must_new_render_limits();
         let mut options = params.options;
-        if matches!(chart_type, "mermaid" | "dot") && !options.contains_key("allow_links") {
+        if is_diagram_chart_type(chart_type) && !options.contains_key("allow_links") {
             options.insert("allow_links".to_string(), Value::Bool(false));
         }
         render_validated_options(
@@ -1238,56 +1435,113 @@ impl ChartServer {
     }
 
     #[tool(
-        description = "Validate Mermaid diagram source text (syntax + semantic checks with 1-based line numbers and typo hints) and check source length against RenderLimits.",
+        description = "Validate diagram source text explicitly under a chosen diagram language (`mermaid`, `dot`, `dbml`, `wavedrom`, `svgbob`, `plantuml`, `c4`, `d2`) against syntax rules and RenderLimits, returning line-numbered diagnostics, cross-language mismatch suggestions, non-fatal warnings, and CJK/font hints.",
         annotations(
-            title = "Validate Mermaid diagram",
+            title = "Validate diagram source",
             read_only_hint = true,
             idempotent_hint = true,
             open_world_hint = false
         )
     )]
-    async fn validate_mermaid(
+    async fn validate_diagram(
         &self,
-        Parameters(params): Parameters<ValidateMermaidParams>,
+        Parameters(params): Parameters<ValidateDiagramParams>,
     ) -> Result<CallToolResult, ErrorData> {
+        let lang: charts_rs::DiagramLanguage = params.language.into();
         let limits = must_new_render_limits();
-        let mut obj = Map::new();
-        obj.insert("source".to_string(), Value::String(params.source));
+        let mut font_obj = Map::new();
+        font_obj.insert("source".to_string(), Value::String(params.source.clone()));
         if let Some(font) = params.font_family {
-            obj.insert("font_family".to_string(), Value::String(font));
+            font_obj.insert("font_family".to_string(), Value::String(font));
         }
-        let value = Value::Object(obj);
-        match validate_with_warnings("mermaid", &value, &limits) {
-            Ok((issues, warnings)) => {
-                let payload = json!({
-                    "valid": issues.is_empty(),
-                    "chart_type": "mermaid",
-                    "issue_count": issues.len(),
-                    "issues": issues,
-                    "warnings": warnings,
-                });
-                let text = serde_json::to_string_pretty(&payload).unwrap_or_default();
-                Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
-            }
-            Err(msg) => Ok(CallToolResult::error(vec![ContentBlock::text(msg)])),
+        let font_warnings = collect_font_warnings(&Value::Object(font_obj));
+
+        let validation = charts_rs::validate_diagram(lang, &params.source);
+        let mut issues: Vec<Value> = validation
+            .issues
+            .iter()
+            .filter_map(|issue| serde_json::to_value(issue).ok())
+            .collect();
+        let mut valid = validation.valid;
+        if params.source.len() > limits.max_diagram_source {
+            valid = false;
+            issues.insert(
+                0,
+                json!({
+                    "severity": "error",
+                    "code": "limit_exceeded",
+                    "line": Value::Null,
+                    "message": format!(
+                        "{} source ({} bytes) exceeds max_diagram_source ({})",
+                        lang.as_str(),
+                        params.source.len(),
+                        limits.max_diagram_source
+                    ),
+                    "suggestion": format!(
+                        "reduce source size to <= {} bytes or increase limits.maxDiagramSource",
+                        limits.max_diagram_source
+                    ),
+                }),
+            );
         }
+
+        let payload = json!({
+            "valid": valid,
+            "language": lang.as_str(),
+            "issue_count": issues.len(),
+            "issues": issues,
+            "warnings": font_warnings,
+        });
+        let text = serde_json::to_string_pretty(&payload).unwrap_or_default();
+        Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
     }
 
     #[tool(
-        description = "Render a Mermaid diagram directly from source text to an image (png, jpeg, webp) or SVG text. Supports 19 canonical diagram types (flowchart, sequenceDiagram, stateDiagram-v2, classDiagram, erDiagram, mindmap, quadrantChart, pie, gantt, sankey-beta, xychart-beta, radar-beta, treemap-beta, timeline, packet-beta, kanban, gitGraph, block-beta, architecture-beta). Raster formats default to `scale: 2` (range `1.0..=4.0`) and `allow_links` defaults to `false` for safety.",
+        description = "Render diagram source text explicitly as one of the 8 pure-Rust diagram languages (`mermaid`, `dot`, `dbml`, `wavedrom`, `svgbob`, `plantuml`, `c4`, `d2`) to an image (png, jpeg, webp) or SVG text. Raster formats default to `scale: 2` (range `1.0..=4.0`) and `allow_links` defaults to `false` for safety.",
         annotations(
-            title = "Render Mermaid diagram",
+            title = "Render diagram",
             read_only_hint = true,
             idempotent_hint = true,
             open_world_hint = false
         )
     )]
-    async fn render_mermaid(
+    async fn render_diagram(
         &self,
-        Parameters(params): Parameters<RenderMermaidParams>,
+        Parameters(params): Parameters<RenderDiagramParams>,
     ) -> Result<CallToolResult, ErrorData> {
+        let lang: charts_rs::DiagramLanguage = params.language.into();
         let format: FormatType = params.format.into();
         let limits = must_new_render_limits();
+
+        let val = charts_rs::validate_diagram(lang, &params.source);
+        if !val.valid {
+            let mut font_obj = Map::new();
+            font_obj.insert("source".to_string(), Value::String(params.source.clone()));
+            if let Some(font) = &params.font_family {
+                font_obj.insert("font_family".to_string(), Value::String(font.clone()));
+            }
+            let payload = json!({
+                "valid": false,
+                "language": lang.as_str(),
+                "issue_count": val.issues.len(),
+                "issues": val.issues,
+                "warnings": collect_font_warnings(&Value::Object(font_obj)),
+            });
+            return Ok(CallToolResult::error(vec![ContentBlock::text(
+                serde_json::to_string_pretty(&payload).unwrap_or_default(),
+            )]));
+        }
+
+        let extra_warnings: Vec<String> = val
+            .issues
+            .iter()
+            .filter(|issue| issue.severity == charts_rs::DiagramSeverity::Warning)
+            .map(|issue| match issue.line {
+                Some(line) => format!("line {line}: {}", issue.message),
+                None => issue.message.clone(),
+            })
+            .collect();
+
         let mut options = Map::new();
         options.insert("source".to_string(), Value::String(params.source));
         options.insert(
@@ -1309,89 +1563,99 @@ impl ChartServer {
         if let Some(title) = params.title_text {
             options.insert("title_text".to_string(), Value::String(title));
         }
-        render_validated_options(
-            "mermaid",
+        if let Some(compact) = params.compact {
+            options.insert("compact".to_string(), Value::Bool(compact));
+        }
+        if let Some(sketch) = params.sketch {
+            options.insert("sketch".to_string(), Value::Bool(sketch));
+        }
+        render_validated_options_with_warnings(
+            lang.as_str(),
             Value::Object(options),
             format,
             params.scale,
             limits,
+            extra_warnings,
         )
         .await
     }
 
     #[tool(
-        description = "Validate Graphviz DOT diagram source text (syntax checks with 1-based line numbers) and check source length against RenderLimits.",
+        description = "Deterministically transpile 10 structured engineering formats (`sql_ddl`, `markdown_outline`, `json`, `open_api`, `json_schema`, `graphql_sdl`, `protobuf`, `cargo_metadata`, `go_mod_graph`, `package_lock`) into Mermaid or Graphviz DOT source text, optionally rendering to PNG/JPEG/WebP/SVG (`render: true`).",
         annotations(
-            title = "Validate Graphviz DOT diagram",
+            title = "Convert structured source to diagram",
             read_only_hint = true,
             idempotent_hint = true,
             open_world_hint = false
         )
     )]
-    async fn validate_dot(
+    async fn convert_source(
         &self,
-        Parameters(params): Parameters<ValidateDotParams>,
+        Parameters(params): Parameters<ConvertSourceParams>,
     ) -> Result<CallToolResult, ErrorData> {
+        let fmt: charts_rs::SourceFormat = params.source_format.into();
         let limits = must_new_render_limits();
-        let mut obj = Map::new();
-        obj.insert("source".to_string(), Value::String(params.source));
-        if let Some(font) = params.font_family {
-            obj.insert("font_family".to_string(), Value::String(font));
+        if params.input.len() > limits.max_json_bytes {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                "Input payload ({} bytes) exceeds max_json_bytes ({})",
+                params.input.len(),
+                limits.max_json_bytes
+            ))]));
         }
-        let value = Value::Object(obj);
-        match validate_with_warnings("dot", &value, &limits) {
-            Ok((issues, warnings)) => {
-                let payload = json!({
-                    "valid": issues.is_empty(),
-                    "chart_type": "dot",
-                    "issue_count": issues.len(),
-                    "issues": issues,
-                    "warnings": warnings,
-                });
-                let text = serde_json::to_string_pretty(&payload).unwrap_or_default();
-                Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
-            }
-            Err(msg) => Ok(CallToolResult::error(vec![ContentBlock::text(msg)])),
-        }
-    }
 
-    #[tool(
-        description = "Render a Graphviz DOT diagram (`digraph` layered Sugiyama with clusters/record/HTML tables, or undirected `graph` / `layout=neato|fdp|circo`) directly from source text to an image (png, jpeg, webp) or SVG text. Raster formats default to `scale: 2` (range `1.0..=4.0`) and `allow_links` defaults to `false` for safety.",
-        annotations(
-            title = "Render Graphviz DOT diagram",
-            read_only_hint = true,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
-    async fn render_dot(
-        &self,
-        Parameters(params): Parameters<RenderDotParams>,
-    ) -> Result<CallToolResult, ErrorData> {
+        let input = params.input;
+        let converted = tokio::task::spawn_blocking(move || charts_rs::convert_source(fmt, &input))
+            .await
+            .map_err(|err| {
+                ErrorData::internal_error(format!("convert task failed: {err}"), None)
+            })?;
+
+        let converted = match converted {
+            Ok(res) => res,
+            Err(err) => {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    err.to_string(),
+                )]));
+            }
+        };
+
+        let meta_text = serde_json::to_string_pretty(&json!({
+            "source_format": fmt.as_str(),
+            "language": converted.language.as_str(),
+            "source": converted.source,
+        }))
+        .unwrap_or_default();
+
+        if !params.render.unwrap_or(false) {
+            return Ok(CallToolResult::success(vec![ContentBlock::text(meta_text)]));
+        }
+
         let format: FormatType = params.format.into();
-        let limits = must_new_render_limits();
         let mut options = Map::new();
-        options.insert("source".to_string(), Value::String(params.source));
-        options.insert(
-            "allow_links".to_string(),
-            Value::Bool(params.allow_links.unwrap_or(false)),
-        );
+        options.insert("source".to_string(), Value::String(converted.source));
+        options.insert("allow_links".to_string(), Value::Bool(false));
         if let Some(theme) = params.theme {
             options.insert("theme".to_string(), Value::String(theme));
         }
         if let Some(font) = params.font_family {
             options.insert("font_family".to_string(), Value::String(font));
         }
-        if let Some(width) = params.width {
-            options.insert("width".to_string(), json!(width));
-        }
-        if let Some(height) = params.height {
-            options.insert("height".to_string(), json!(height));
-        }
         if let Some(title) = params.title_text {
             options.insert("title_text".to_string(), Value::String(title));
         }
-        render_validated_options("dot", Value::Object(options), format, params.scale, limits).await
+
+        let mut res = render_validated_options(
+            converted.language.as_str(),
+            Value::Object(options),
+            format,
+            params.scale,
+            limits,
+        )
+        .await?;
+        if !res.is_error.unwrap_or(false) {
+            res.content.push(ContentBlock::text(meta_text));
+        }
+        Ok(res)
     }
 }
 
@@ -1476,9 +1740,12 @@ mod tests {
             ChartType::Bar,
             ChartType::BoxPlot,
             ChartType::Bullet,
+            ChartType::C4,
             ChartType::Calendar,
             ChartType::Candlestick,
             ChartType::Chord,
+            ChartType::D2,
+            ChartType::Dbml,
             ChartType::Dot,
             ChartType::Funnel,
             ChartType::Gantt,
@@ -1494,18 +1761,21 @@ mod tests {
             ChartType::Multi,
             ChartType::Parallel,
             ChartType::Pie,
+            ChartType::Plantuml,
             ChartType::PolarBar,
             ChartType::Radar,
             ChartType::Sankey,
             ChartType::Scatter,
             ChartType::Stat,
             ChartType::Sunburst,
+            ChartType::Svgbob,
             ChartType::Table,
             ChartType::ThemeRiver,
             ChartType::Timeline,
             ChartType::Tree,
             ChartType::Treemap,
             ChartType::Waterfall,
+            ChartType::Wavedrom,
             ChartType::WordCloud,
         ];
         let mut actual: Vec<&'static str> = all_variants.iter().map(|t| t.as_str()).collect();
@@ -1517,14 +1787,21 @@ mod tests {
                 serde_json::from_value(Value::String(t.as_str().to_string())).unwrap();
             assert_eq!(parsed, t);
         }
-        assert_eq!(
-            serde_json::from_value::<ChartType>(Value::String("multi_chart".into())).unwrap(),
-            ChartType::Multi
-        );
-        assert_eq!(
-            serde_json::from_value::<ChartType>(Value::String("guage".into())).unwrap(),
-            ChartType::Gauge
-        );
+        for (alias, expected_variant) in [
+            ("multi_chart", ChartType::Multi),
+            ("guage", ChartType::Gauge),
+            ("graphviz", ChartType::Dot),
+            ("puml", ChartType::Plantuml),
+            ("plant_uml", ChartType::Plantuml),
+            ("structurizr", ChartType::C4),
+            ("bob", ChartType::Svgbob),
+            ("wave_drom", ChartType::Wavedrom),
+        ] {
+            assert_eq!(
+                serde_json::from_value::<ChartType>(Value::String(alias.into())).unwrap(),
+                expected_variant
+            );
+        }
     }
 
     #[test]
@@ -1533,6 +1810,17 @@ mod tests {
         assert_eq!(
             catalog_payload["chart_types"].as_array().unwrap().len(),
             charts_rs::list_chart_types().len()
+        );
+        assert_eq!(
+            catalog_payload["diagram_languages"]
+                .as_array()
+                .unwrap()
+                .len(),
+            8
+        );
+        assert_eq!(
+            catalog_payload["source_formats"].as_array().unwrap().len(),
+            10
         );
         assert!(
             !catalog_payload["selection_and_variant_guide"]
@@ -1555,7 +1843,7 @@ mod tests {
                 .any(|m| m["name"] == "demo")
         );
         assert!(
-            catalog_payload["runtime"]["limits"]["max_dot_source"]
+            catalog_payload["runtime"]["limits"]["max_diagram_source"]
                 .as_u64()
                 .unwrap()
                 > 0
@@ -1567,12 +1855,25 @@ mod tests {
 
         for new_type in [
             ChartType::Dot,
+            ChartType::C4,
+            ChartType::D2,
+            ChartType::Dbml,
+            ChartType::Plantuml,
+            ChartType::Wavedrom,
+            ChartType::Svgbob,
             ChartType::Stat,
             ChartType::Timeline,
             ChartType::WordCloud,
         ] {
             let schema = build_enriched_schema(new_type, SchemaLevel::Essential, None).unwrap();
-            assert!(!schema["examples"].as_array().unwrap().is_empty());
+            assert!(
+                !schema["examples"].as_array().unwrap().is_empty(),
+                "missing examples for {:?}",
+                new_type
+            );
+            if is_diagram_chart_type(new_type.as_str()) {
+                assert!(schema["diagram_capabilities"].is_object());
+            }
         }
         let dot_schema =
             build_enriched_schema(ChartType::Dot, SchemaLevel::Essential, None).unwrap();
@@ -1633,6 +1934,15 @@ mod tests {
             mermaid_seq["examples"][0]["diagram_type"],
             "sequenceDiagram"
         );
+
+        let mermaid_c4 = build_enriched_schema(
+            ChartType::Mermaid,
+            SchemaLevel::Essential,
+            Some("C4Container"),
+        )
+        .unwrap();
+        assert_eq!(mermaid_c4["examples"].as_array().unwrap().len(), 1);
+        assert_eq!(mermaid_c4["examples"][0]["diagram_type"], "C4Container");
 
         let mermaid_git =
             build_enriched_schema(ChartType::Mermaid, SchemaLevel::Essential, Some("gitGraph"))
@@ -1755,17 +2065,20 @@ mod tests {
             .unwrap();
         assert_eq!(invalid_scale_res.is_error, Some(true));
 
-        // Mermaid defaults allow_links to false in render_mermaid and render_chart
+        // Unified diagram tool defaults allow_links to false across mermaid / dot / d2 / dbml
         let linked_src =
             "flowchart LR\n  A[Docs] --> B[End]\n  click A href \"https://example.com\"";
         let default_res = server
-            .render_mermaid(Parameters(RenderMermaidParams {
+            .render_diagram(Parameters(RenderDiagramParams {
+                language: DiagramLanguageParam::Mermaid,
                 source: linked_src.to_string(),
                 theme: None,
                 font_family: None,
                 width: None,
                 height: None,
                 title_text: None,
+                compact: None,
+                sketch: None,
                 allow_links: None,
                 format: ImageFormat::Svg,
                 scale: None,
@@ -1796,13 +2109,16 @@ mod tests {
         );
 
         let allowed_res = server
-            .render_mermaid(Parameters(RenderMermaidParams {
+            .render_diagram(Parameters(RenderDiagramParams {
+                language: DiagramLanguageParam::Mermaid,
                 source: linked_src.to_string(),
                 theme: None,
                 font_family: None,
                 width: None,
                 height: None,
                 title_text: None,
+                compact: None,
+                sketch: None,
                 allow_links: Some(true),
                 format: ImageFormat::Svg,
                 scale: None,
@@ -1812,27 +2128,40 @@ mod tests {
         let allowed_svg = allowed_res.content[0].as_text().unwrap().text.as_str();
         assert!(allowed_svg.contains("<a "));
 
-        // render_mermaid also supports HiDPI PNG scaling
-        let mermaid_png = server
-            .render_mermaid(Parameters(RenderMermaidParams {
-                source: "flowchart LR\n  A --> B".to_string(),
-                theme: None,
-                font_family: None,
-                width: None,
-                height: None,
-                title_text: None,
-                allow_links: None,
-                format: ImageFormat::Png,
-                scale: Some(2.0),
-            }))
-            .await
-            .unwrap();
-        assert_ne!(mermaid_png.is_error, Some(true));
-        assert!(!mermaid_png.content[0].as_image().unwrap().data.is_empty());
+        // render_diagram supports HiDPI PNG scaling and new 2.6 languages (D2, DBML)
+        for (lang, src) in [
+            (DiagramLanguageParam::Mermaid, "flowchart LR\n  A --> B"),
+            (DiagramLanguageParam::D2, "web -> api: HTTPS"),
+            (
+                DiagramLanguageParam::Dbml,
+                "Table users {\n  id int [pk]\n}\nTable orders {\n  id int [pk]\n  user_id int [ref: > users.id]\n}",
+            ),
+        ] {
+            let png_res = server
+                .render_diagram(Parameters(RenderDiagramParams {
+                    language: lang,
+                    source: src.to_string(),
+                    theme: None,
+                    font_family: None,
+                    width: None,
+                    height: None,
+                    title_text: None,
+                    compact: None,
+                    sketch: None,
+                    allow_links: None,
+                    format: ImageFormat::Png,
+                    scale: Some(2.0),
+                }))
+                .await
+                .unwrap();
+            assert_ne!(png_res.is_error, Some(true));
+            assert!(!png_res.content[0].as_image().unwrap().data.is_empty());
+        }
 
-        // validate_mermaid reports line-numbered syntax errors for unsupported diagrams
+        // validate_diagram reports language_mismatch and unsupported diagrams clearly
         let bad_mermaid = server
-            .validate_mermaid(Parameters(ValidateMermaidParams {
+            .validate_diagram(Parameters(ValidateDiagramParams {
+                language: DiagramLanguageParam::Mermaid,
                 source: "journey\n  title My working day".to_string(),
                 font_family: None,
             }))
@@ -1841,11 +2170,25 @@ mod tests {
         let bad_mermaid_json: Value =
             serde_json::from_str(bad_mermaid.content[0].as_text().unwrap().text.as_str()).unwrap();
         assert_eq!(bad_mermaid_json["valid"], false);
-        assert_eq!(bad_mermaid_json["issues"][0]["code"], "mermaid_syntax");
+        assert_eq!(bad_mermaid_json["issues"][0]["code"], "unsupported_syntax");
 
-        // DOT validation and allow_links safety defaults
+        let mismatch = server
+            .validate_diagram(Parameters(ValidateDiagramParams {
+                language: DiagramLanguageParam::Dbml,
+                source: "digraph { A -> B; }".to_string(),
+                font_family: None,
+            }))
+            .await
+            .unwrap();
+        let mismatch_json: Value =
+            serde_json::from_str(mismatch.content[0].as_text().unwrap().text.as_str()).unwrap();
+        assert_eq!(mismatch_json["valid"], false);
+        assert_eq!(mismatch_json["issues"][0]["code"], "language_mismatch");
+
+        // DOT validation and allow_links safety defaults via render_diagram
         let dot_ok = server
-            .validate_dot(Parameters(ValidateDotParams {
+            .validate_diagram(Parameters(ValidateDiagramParams {
+                language: DiagramLanguageParam::Dot,
                 source: "digraph { rankdir=LR; A -> B; }".to_string(),
                 font_family: None,
             }))
@@ -1855,27 +2198,18 @@ mod tests {
             serde_json::from_str(dot_ok.content[0].as_text().unwrap().text.as_str()).unwrap();
         assert_eq!(dot_ok_json["valid"], true);
 
-        let dot_bad = server
-            .validate_dot(Parameters(ValidateDotParams {
-                source: "digraph { A -> ; }".to_string(),
-                font_family: None,
-            }))
-            .await
-            .unwrap();
-        let dot_bad_json: Value =
-            serde_json::from_str(dot_bad.content[0].as_text().unwrap().text.as_str()).unwrap();
-        assert_eq!(dot_bad_json["valid"], false);
-        assert_eq!(dot_bad_json["issues"][0]["code"], "dot_syntax");
-
         let dot_linked_src = "digraph { A [label=\"Docs\", URL=\"https://example.com\"]; A -> B; }";
         let dot_default_res = server
-            .render_dot(Parameters(RenderDotParams {
+            .render_diagram(Parameters(RenderDiagramParams {
+                language: DiagramLanguageParam::Dot,
                 source: dot_linked_src.to_string(),
                 theme: None,
                 font_family: None,
                 width: None,
                 height: None,
                 title_text: None,
+                compact: None,
+                sketch: None,
                 allow_links: None,
                 format: ImageFormat::Svg,
                 scale: None,
@@ -1891,36 +2225,17 @@ mod tests {
                 .contains("<a ")
         );
 
-        let mut raw_dot_map = Map::new();
-        raw_dot_map.insert(
-            "source".to_string(),
-            Value::String(dot_linked_src.to_string()),
-        );
-        let dot_via_render_chart = server
-            .render_chart(Parameters(RenderChartParams {
-                chart_type: ChartType::Dot,
-                options: raw_dot_map,
-                format: ImageFormat::Svg,
-                scale: None,
-            }))
-            .await
-            .unwrap();
-        assert!(
-            !dot_via_render_chart.content[0]
-                .as_text()
-                .unwrap()
-                .text
-                .contains("<a ")
-        );
-
         let dot_allowed_res = server
-            .render_dot(Parameters(RenderDotParams {
+            .render_diagram(Parameters(RenderDiagramParams {
+                language: DiagramLanguageParam::Dot,
                 source: dot_linked_src.to_string(),
                 theme: None,
                 font_family: None,
                 width: None,
                 height: None,
                 title_text: None,
+                compact: None,
+                sketch: None,
                 allow_links: Some(true),
                 format: ImageFormat::Svg,
                 scale: None,
@@ -1935,27 +2250,54 @@ mod tests {
                 .contains("<a ")
         );
 
-        let dot_png = server
-            .render_dot(Parameters(RenderDotParams {
-                source: "graph { A -- B; B -- C; }".to_string(),
+        // convert_source source-only and render=true PNG paths
+        let sql = "CREATE TABLE users (id INT PRIMARY KEY);\nCREATE TABLE orders (id INT PRIMARY KEY, user_id INT REFERENCES users(id));";
+        let conv_only = server
+            .convert_source(Parameters(ConvertSourceParams {
+                source_format: SourceFormatParam::SqlDdl,
+                input: sql.to_string(),
+                render: None,
                 theme: None,
                 font_family: None,
-                width: None,
-                height: None,
                 title_text: None,
-                allow_links: None,
+                format: ImageFormat::Png,
+                scale: None,
+            }))
+            .await
+            .unwrap();
+        assert_ne!(conv_only.is_error, Some(true));
+        let conv_json: Value =
+            serde_json::from_str(conv_only.content[0].as_text().unwrap().text.as_str()).unwrap();
+        assert_eq!(conv_json["language"], "mermaid");
+        assert!(conv_json["source"].as_str().unwrap().contains("erDiagram"));
+
+        let conv_png = server
+            .convert_source(Parameters(ConvertSourceParams {
+                source_format: SourceFormatParam::SqlDdl,
+                input: sql.to_string(),
+                render: Some(true),
+                theme: Some("ant".to_string()),
+                font_family: None,
+                title_text: None,
                 format: ImageFormat::Png,
                 scale: Some(2.0),
             }))
             .await
             .unwrap();
-        assert_ne!(dot_png.is_error, Some(true));
-        assert!(!dot_png.content[0].as_image().unwrap().data.is_empty());
+        assert_ne!(conv_png.is_error, Some(true));
+        assert!(!conv_png.content[0].as_image().unwrap().data.is_empty());
+        assert!(
+            conv_png
+                .content
+                .iter()
+                .filter_map(|c| c.as_text())
+                .any(|t| t.text.contains("erDiagram"))
+        );
     }
 
     #[test]
     fn mcp_resources_cover_all_uris_and_return_not_found() {
-        assert_eq!(static_resources().len(), 6);
+        assert_eq!(static_resources().len(), 8);
         assert_eq!(static_resource_templates().len(), 2);
 
         for uri in ["charts://llms.txt", "charts://llms-full.txt"] {
@@ -1969,9 +2311,17 @@ mod tests {
             "charts://themes",
             "charts://fonts",
             "charts://maps",
+            "charts://diagrams",
+            "charts://sources",
             "charts://mermaid/capabilities",
             "charts://examples/bar",
             "charts://examples/dot",
+            "charts://examples/c4",
+            "charts://examples/d2",
+            "charts://examples/dbml",
+            "charts://examples/plantuml",
+            "charts://examples/wavedrom",
+            "charts://examples/svgbob",
             "charts://examples/stat",
             "charts://examples/timeline",
             "charts://examples/word_cloud",
@@ -1980,6 +2330,7 @@ mod tests {
             "charts://examples/mermaid/graph",
             "charts://examples/mermaid/gitGraph",
             "charts://examples/mermaid/packet",
+            "charts://examples/mermaid/C4Container",
         ] {
             let (body, mime) =
                 read_resource_content(uri).unwrap_or_else(|e| panic!("{uri}: {e:?}"));

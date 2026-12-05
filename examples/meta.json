@@ -4,14 +4,14 @@
     "sankeyChart",
     "mermaidFlowchart",
     "mermaidSequence",
+    "c4Banking",
+    "d2Architecture",
+    "dbmlEcommerce",
     "dotArchitecture",
+    "wavedromAxi",
     "statCard",
     "wordCloud",
-    "mapChart",
-    "sunburstChart",
-    "treeRadial",
-    "ganttChart",
-    "pieNested"
+    "mapChart"
   ],
   "categories": [
     {
@@ -51,10 +51,10 @@
       "file": "mermaid.json"
     },
     {
-      "key": "dot",
-      "title_zh": "Graphviz DOT",
-      "title_en": "Graphviz DOT",
-      "file": "dot.json"
+      "key": "diagrams",
+      "title_zh": "架构与 DSL 图表",
+      "title_en": "Diagrams & DSL",
+      "file": "diagrams.json"
     },
     {
       "key": "other",

@@ -341,5 +341,81 @@
       },
       "source": "---\nconfig:\n  theme: base\n  themeVariables:\n    primaryColor: '#4f46e5'\n    secondaryColor: '#0ea5e9'\n    tertiaryColor: '#eef2ff'\n    lineColor: '#6366f1'\n    textColor: '#1e1b4b'\n    edgeLabelBackground: '#ffffff'\n---\nflowchart LR\n  subgraph Platform\n    A[API Gateway] -->|verify| B{Auth Service}\n    B -->|valid| C[(Primary DB)]\n  end\n  B -->|deny| D([Audit Log])"
     }
+  },
+  {
+    "id": "mermaidC4Context",
+    "chart_type": "mermaid",
+    "diagram_type": "C4Context",
+    "label_zh": "Mermaid C4 上下文图",
+    "label_en": "Mermaid C4Context",
+    "short": "MC4Ctx",
+    "hint_zh": "系统边界与外部依赖上下文",
+    "hint_en": "System context boundaries & actors",
+    "glyph": "c4",
+    "options": {
+      "type": "mermaid",
+      "source": "C4Context\n  title Payment System Context\n  Person(buyer, \"Buyer\", \"Initiates online checkout\")\n  Enterprise_Boundary(ent, \"FinTech Org\") {\n    System(core, \"Core Ledger\", \"Double-entry account ledger\")\n    SystemDb(ledger_db, \"Ledger Store\", \"Immutable append store\")\n    SystemQueue(events, \"Settlement Bus\", \"Kafka topic\")\n  }\n  System_Ext(card_net, \"Card Network\", \"Visa / Mastercard\")\n  Rel(buyer, core, \"Pays\", \"HTTPS\")\n  BiRel(core, card_net, \"Settles\", \"ISO 8583\")\n  Rel(core, ledger_db, \"Appends\", \"SQL\")\n  Rel(core, events, \"Publishes\", \"Kafka\")\n  SHOW_LEGEND()"
+    }
+  },
+  {
+    "id": "mermaidC4Container",
+    "chart_type": "mermaid",
+    "diagram_type": "C4Container",
+    "label_zh": "Mermaid C4 容器图",
+    "label_en": "Mermaid C4Container",
+    "short": "MC4Cnt",
+    "hint_zh": "SaaS 订单平台容器交互",
+    "hint_en": "SaaS order platform containers",
+    "glyph": "c4",
+    "options": {
+      "type": "mermaid",
+      "title_text": "SaaS Order Platform",
+      "source": "C4Container\n  Person(user, \"Customer\", \"Places and tracks orders\")\n  System_Boundary(b1, \"Order Platform\") {\n    Container(spa, \"Web Portal\", \"React, TypeScript\", \"Storefront and checkout UI\")\n    Container(api, \"Order API\", \"Rust, Axum\", \"Handles checkout and fulfillment\")\n    ContainerDb(db, \"Orders DB\", \"PostgreSQL 16\", \"Stores orders and line items\")\n    ContainerQueue(bus, \"Event Bus\", \"Apache Kafka\", \"Streams order lifecycle events\")\n  }\n  System_Ext(stripe, \"Stripe\", \"External payment processor\")\n  Rel(user, spa, \"Uses\", \"HTTPS\")\n  Rel(spa, api, \"Submits orders\", \"JSON/HTTPS\")\n  Rel(api, db, \"Reads/writes\", \"SQL\")\n  Rel(api, bus, \"Publishes events\", \"Kafka\")\n  Rel(api, stripe, \"Charges card\", \"REST/TLS\")\n  SHOW_LEGEND()"
+    }
+  },
+  {
+    "id": "mermaidC4Component",
+    "chart_type": "mermaid",
+    "diagram_type": "C4Component",
+    "label_zh": "Mermaid C4 组件图",
+    "label_en": "Mermaid C4Component",
+    "short": "MC4Cmp",
+    "hint_zh": "服务内部控制器与存储组件",
+    "hint_en": "Service internal components",
+    "glyph": "c4",
+    "options": {
+      "type": "mermaid",
+      "source": "C4Component\n  Container(gw, \"API Gateway\", \"Envoy\")\n  Container_Boundary(svc, \"Catalog Service\") {\n    Component(ctrl, \"HTTP Controller\", \"Axum\")\n    Component(cache, \"Cache Layer\", \"Redis\")\n    ComponentDb(pg, \"Catalog Store\", \"SQLx\")\n  }\n  Rel(gw, ctrl, \"Forwards\", \"HTTP\")\n  Rel(ctrl, cache, \"Checks\")\n  Rel(cache, pg, \"Fills on miss\", \"SQL\")"
+    }
+  },
+  {
+    "id": "mermaidC4Dynamic",
+    "chart_type": "mermaid",
+    "diagram_type": "C4Dynamic",
+    "label_zh": "Mermaid C4 动态流",
+    "label_en": "Mermaid C4Dynamic",
+    "short": "MC4Dyn",
+    "hint_zh": "按序号标注的运行时调用链",
+    "hint_en": "Numbered runtime interactions",
+    "glyph": "c4",
+    "options": {
+      "type": "mermaid",
+      "source": "C4Dynamic\n  title Sign-In Sequence\n  Person(u, \"User\")\n  Container(spa, \"SPA\", \"React\")\n  Container(api, \"Auth API\", \"Rust\")\n  ContainerDb(db, \"Users DB\", \"PostgreSQL\")\n  Rel(u, spa, \"Enters password\")\n  Rel(spa, api, \"POST /login\", \"JSON\")\n  Rel(api, db, \"Checks hash\", \"SQL\")\n  Rel_Back(spa, api, \"Issues cookie\")"
+    }
+  },
+  {
+    "id": "mermaidC4Deployment",
+    "chart_type": "mermaid",
+    "diagram_type": "C4Deployment",
+    "label_zh": "Mermaid C4 部署图",
+    "label_en": "Mermaid C4Deployment",
+    "short": "MC4Dep",
+    "hint_zh": "边缘节点与云 VPC 多层部署",
+    "hint_en": "Edge CDN & VPC cluster nodes",
+    "glyph": "c4",
+    "options": {
+      "type": "mermaid",
+      "source": "C4Deployment\n  Deployment_Node(edge, \"CDN\", \"Cloudflare\") {\n    Container(assets, \"Static Assets\", \"HTML/JS\")\n  }\n  Deployment_Node(vpc, \"AWS VPC\", \"eu-west-1\") {\n    Deployment_Node(ecs, \"ECS Fargate\", \"Docker\") {\n      Container(api, \"API Task\", \"Rust\")\n    }\n    ContainerDb(rds, \"Aurora\", \"PostgreSQL\")\n  }\n  Rel(assets, api, \"Calls\", \"HTTPS\")\n  Rel(api, rds, \"Connects\", \"TLS\")"
+    }
   }
 ]
