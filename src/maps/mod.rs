@@ -84,6 +84,7 @@ pub fn register_map(name: &str, value: serde_json::Value) -> Result<MapInfo, Str
     if let Ok(mut guard) = registry().write() {
         guard.insert(trimmed.to_string(), info.clone());
     }
+    crate::cache::bump_runtime_epoch();
     Ok(info)
 }
 

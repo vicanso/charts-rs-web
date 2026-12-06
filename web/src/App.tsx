@@ -22,8 +22,7 @@ import {
 } from "antd";
 import zhCN from "antd/locale/zh_CN";
 import enUS from "antd/locale/en_US";
-import * as monaco from "monaco-editor";
-import { editor } from "monaco-editor";
+import type { editor } from "monaco-editor";
 import axios, { AxiosError, AxiosRequestConfig } from "axios";
 
 import { Lang, MessageKey, detectLang, translate } from "./i18n";
@@ -36,12 +35,12 @@ type UiTheme = "light" | "dark";
 type SplitMode = "horizontal" | "vertical";
 
 let monacoThemesReady = false;
-function ensureMonacoThemes() {
+function ensureMonacoThemes(edApi: typeof editor) {
   if (monacoThemesReady) {
     return;
   }
   monacoThemesReady = true;
-  monaco.editor.defineTheme("charts-light", {
+  edApi.defineTheme("charts-light", {
     base: "vs",
     inherit: true,
     rules: [],
@@ -56,7 +55,7 @@ function ensureMonacoThemes() {
       "editorCursor.foreground": "#1b6c80",
     },
   });
-  monaco.editor.defineTheme("charts-dark", {
+  edApi.defineTheme("charts-dark", {
     base: "vs-dark",
     inherit: true,
     rules: [],
@@ -89,14 +88,20 @@ function applyUiThemeToDocument(uiTheme: UiTheme) {
   }
 }
 
-function createEditor(params: {
-  dom: HTMLElement;
-  uiTheme: UiTheme;
-}): editor.IStandaloneCodeEditor {
-  ensureMonacoThemes();
-  const e = editor.create(params.dom, {
+function createEditor(
+  edApi: typeof editor,
+  params: {
+    dom: HTMLElement;
+    uiTheme: UiTheme;
+    value: string;
+    language: "json" | "plaintext";
+  },
+): editor.IStandaloneCodeEditor {
+  ensureMonacoThemes(edApi);
+  const e = edApi.create(params.dom, {
     readOnly: false,
-    language: "json",
+    value: params.value,
+    language: params.language,
     theme: monacoThemeFor(params.uiTheme),
     automaticLayout: true,
     minimap: { enabled: false },
@@ -842,8 +847,7 @@ function isCommonBaseChart(chartType: string): boolean {
     chartType !== "table" &&
     chartType !== "multi" &&
     chartType !== "multi_chart" &&
-    chartType !== "mermaid" &&
-    chartType !== "dot"
+    !asSourceChartType(chartType)
   );
 }
 
@@ -913,6 +917,7 @@ loadChartFont();
 
 const THUMB_CONCURRENCY = 4;
 const thumbCache = new Map<string, Promise<string>>();
+const themeThumbBundleCache = new Map<string, Promise<Record<string, string>>>();
 const thumbQueue: Array<() => void> = [];
 let thumbRunning = 0;
 
@@ -935,20 +940,46 @@ function runThumbTask<T>(task: () => Promise<T>): Promise<T> {
   });
 }
 
+function loadThemeThumbBundle(
+  themeName: string,
+): Promise<Record<string, string>> {
+  let pending = themeThumbBundleCache.get(themeName);
+  if (!pending) {
+    pending = axios
+      .get<Record<string, string>>("./api/examples/thumbs", {
+        params: { theme: themeName },
+      })
+      .then((res) => res.data);
+    pending.catch(() => themeThumbBundleCache.delete(themeName));
+    themeThumbBundleCache.set(themeName, pending);
+  }
+  return pending;
+}
+
 function loadThumb(item: ExampleItem, themeName: string): Promise<string> {
   const key = `${themeName}:${item.id}`;
   let pending = thumbCache.get(key);
   if (!pending) {
-    pending = runThumbTask(async () => {
-      const options: Record<string, unknown> = {
-        ...item.options,
-        type: item.chart_type,
-        theme: themeName,
-        compact: true,
-      };
-      const { data } = await axios.post<string>("./api/charts/svg", options);
-      return data;
-    });
+    pending = (async () => {
+      try {
+        const bundle = await loadThemeThumbBundle(themeName);
+        if (typeof bundle?.[item.id] === "string") {
+          return bundle[item.id];
+        }
+      } catch {
+        // Fall back to individual render endpoint if batch request fails.
+      }
+      return runThumbTask(async () => {
+        const options: Record<string, unknown> = {
+          ...item.options,
+          type: item.chart_type,
+          theme: themeName,
+          compact: true,
+        };
+        const { data } = await axios.post<string>("./api/charts/svg", options);
+        return data;
+      });
+    })();
     pending.catch(() => thumbCache.delete(key));
     thumbCache.set(key, pending);
   }
@@ -1130,6 +1161,10 @@ class App extends Component<any, AppState> {
   debounceTimer: ReturnType<typeof setTimeout> | null;
   contentChangeDisposable: { dispose: () => void } | null;
   editorInstance: editor.IStandaloneCodeEditor | null;
+  monacoEditorApi: typeof editor | null;
+  pendingEditorText: string;
+  pendingEditorLang: "json" | "plaintext";
+  unmounted: boolean;
   resizingMode: SplitMode | null;
   resizeStartPos: number;
   resizeStartValue: number;
@@ -1146,6 +1181,10 @@ class App extends Component<any, AppState> {
     this.debounceTimer = null;
     this.contentChangeDisposable = null;
     this.editorInstance = null;
+    this.monacoEditorApi = null;
+    this.pendingEditorText = "";
+    this.pendingEditorLang = "json";
+    this.unmounted = false;
     this.resizingMode = null;
     this.resizeStartPos = 0;
     this.resizeStartValue = DEFAULT_EDITOR_HEIGHT;
@@ -1238,15 +1277,23 @@ class App extends Component<any, AppState> {
     window.addEventListener("popstate", this.handleLocationChange);
     this.syncDocumentLang();
 
-    if (!this.editorInited && this.editorDom.current) {
+    if (!this.editorInited) {
       this.editorInited = true;
-      const ed = createEditor({
-        dom: this.editorDom.current,
-        uiTheme: this.state.uiTheme,
+      void import("./monaco").then(({ editor: edApi }) => {
+        if (this.unmounted || !this.editorDom.current) {
+          return;
+        }
+        this.monacoEditorApi = edApi;
+        const ed = createEditor(edApi, {
+          dom: this.editorDom.current,
+          uiTheme: this.state.uiTheme,
+          value: this.pendingEditorText,
+          language: this.pendingEditorLang,
+        });
+        this.editorInstance = ed;
+        this.bindEditorChange();
+        this.setState({ editor: ed });
       });
-      this.editorInstance = ed;
-      this.bindEditorChange();
-      this.setState({ editor: ed });
     } else {
       this.bindEditorChange();
     }
@@ -1460,6 +1507,7 @@ class App extends Component<any, AppState> {
   }
 
   componentWillUnmount(): void {
+    this.unmounted = true;
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
     }
@@ -1487,7 +1535,7 @@ class App extends Component<any, AppState> {
     const nextUiTheme: UiTheme =
       this.state.uiTheme === "light" ? "dark" : "light";
     applyUiThemeToDocument(nextUiTheme);
-    monaco.editor.setTheme(monacoThemeFor(nextUiTheme));
+    this.monacoEditorApi?.setTheme(monacoThemeFor(nextUiTheme));
 
     const prevDefault = defaultChartThemeFor(this.state.uiTheme);
     const nextDefault = defaultChartThemeFor(nextUiTheme);
@@ -1670,12 +1718,14 @@ class App extends Component<any, AppState> {
   };
 
   setEditorValue(text: string, language: "json" | "plaintext") {
+    this.pendingEditorText = text;
+    this.pendingEditorLang = language;
     const ed = this.editorInstance || this.state.editor;
     if (!ed) return;
     this.ignoreContentChange = true;
     const model = ed.getModel();
-    if (model && model.getLanguageId() !== language) {
-      monaco.editor.setModelLanguage(model, language);
+    if (model && model.getLanguageId() !== language && this.monacoEditorApi) {
+      this.monacoEditorApi.setModelLanguage(model, language);
     }
     ed.setValue(text);
     requestAnimationFrame(() => {
@@ -1685,16 +1735,14 @@ class App extends Component<any, AppState> {
 
   getChartOption(silent = false): Record<string, unknown> | null {
     const ed = this.editorInstance || this.state.editor;
-    if (!ed) {
-      return null;
-    }
+    const rawText = ed ? (ed.getValue() as string) : this.pendingEditorText;
     if (this.state.editorMode === "source" && this.state.sourceChartType) {
       if (this.state.jsonError) {
         this.setState({ jsonError: "" });
       }
       const base = Object.assign({}, this.state.sourceOptions || {});
       base.type = this.state.sourceChartType;
-      base.source = ed.getValue();
+      base.source = rawText;
       base.theme = this.state.theme;
       base.compact = this.state.compact;
       if (this.state.fontFamily) {
@@ -1702,9 +1750,11 @@ class App extends Component<any, AppState> {
       }
       return base;
     }
-    const value = ed.getValue() as string;
+    if (!ed && !rawText) {
+      return null;
+    }
     try {
-      const parsed = JSON.parse(value) as Record<string, unknown>;
+      const parsed = JSON.parse(rawText) as Record<string, unknown>;
       if (this.state.jsonError) {
         this.setState({ jsonError: "" });
       }
@@ -1799,8 +1849,6 @@ class App extends Component<any, AppState> {
     if (target === this.state.editorMode) {
       return;
     }
-    const ed = this.editorInstance || this.state.editor;
-    if (!ed) return;
 
     if (target === "json") {
       const full = this.getChartOption(false);

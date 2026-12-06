@@ -1,55 +1,40 @@
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, HeaderValue, Request, Uri, header};
+use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use http_body_util::BodyExt;
-use image::codecs::{avif::AvifEncoder, jpeg::JpegEncoder};
-use image::{ExtendedColorType, ImageEncoder, ImageFormat, load};
+use parking_lot::RwLock;
 use serde::Deserialize;
 use serde::Serialize;
-use snafu::{ResultExt, Snafu};
-use std::io::Cursor;
-use std::sync::Arc;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, OnceLock};
 
+use crate::cache::{self, CachedHttpPayload};
 use crate::config::must_new_render_limits;
-use crate::dist::{StaticFile, get_static_file};
+use crate::dist::get_static_response;
 use crate::error::{HttpError, HttpResult};
-use crate::examples::{self, ExamplesCatalog};
+use crate::examples;
 use crate::llms;
 use crate::maps;
-use crate::short_link::ShortLinkService;
-use charts_rs::{
-    RenderLimits, svg_to_png, svg_to_png_with_size, svg_to_webp, svg_to_webp_with_size,
+use crate::raster::{
+    encode_svg_avif, encode_svg_jpeg, encode_svg_png, encode_svg_quantized_png, encode_svg_webp,
 };
+use crate::short_link::ShortLinkService;
+use charts_rs::RenderLimits;
 
-#[derive(Debug, Snafu)]
-pub enum ImageError {
-    #[snafu(display("Handle image {category}: {source}"))]
-    Image {
-        category: String,
-        source: image::ImageError,
-    },
-    #[snafu(display("Handle image {category}: {source}"))]
-    LodePNG {
-        category: String,
-        source: lodepng::Error,
-    },
-}
-impl From<ImageError> for HttpError {
-    fn from(value: ImageError) -> Self {
-        HttpError {
-            message: value.to_string(),
-            category: "image".to_string(),
-            ..Default::default()
-        }
-    }
-}
+#[cfg(test)]
+use crate::raster::{png_encode_settings, quantize_png};
+#[cfg(test)]
+use image::{ImageFormat, load};
+#[cfg(test)]
+use std::io::Cursor;
 
-// json响应的result
-pub type JsonResult<T> = HttpResult<Json<T>>;
+type EpochPayloadCache = OnceLock<RwLock<Option<(u64, Arc<CachedHttpPayload>)>>>;
+type ThumbsCache = OnceLock<RwLock<HashMap<String, (u64, i32, Arc<CachedHttpPayload>)>>>;
 
 pub fn new_router_with_short_links(short_links: Arc<ShortLinkService>) -> Router {
     Router::new()
@@ -62,6 +47,7 @@ pub fn new_router_with_short_links(short_links: Arc<ShortLinkService>) -> Router
         .route("/s/{id}", get(preview_short_link))
         .route("/api/basic-info", get(get_basic_info))
         .route("/api/examples", get(get_examples))
+        .route("/api/examples/thumbs", get(get_example_thumbs))
         .route("/api/sources/formats", get(get_source_formats))
         .route("/api/sources/convert", post(convert_source_http))
         .route("/api/fonts/default", get(get_default_font))
@@ -86,10 +72,15 @@ struct ScaleQuery {
     scale: Option<f32>,
 }
 
-async fn preview(params: Query<PrevieParams>) -> HttpResult<Response> {
+#[derive(Deserialize, Default)]
+struct ThumbsQuery {
+    theme: Option<String>,
+}
+
+async fn preview(Query(params): Query<PrevieParams>) -> HttpResult<Response> {
     let format = match params
         .format
-        .clone()
+        .as_deref()
         .unwrap_or_default()
         .to_lowercase()
         .as_str()
@@ -100,7 +91,7 @@ async fn preview(params: Query<PrevieParams>) -> HttpResult<Response> {
         "jpeg" => FormatType::Jpeg,
         _ => FormatType::Svg,
     };
-    render(params.opts.as_bytes().to_vec(), format, params.scale).await
+    render(Bytes::from(params.opts.into_bytes()), format, params.scale).await
 }
 
 /// 读取http body
@@ -118,13 +109,13 @@ async fn ping() -> HttpResult<&'static str> {
     Ok("pong")
 }
 
-async fn serve(uri: Uri) -> StaticFile {
+async fn serve(headers: HeaderMap, uri: Uri) -> Response {
     let mut filename = &uri.path()[1..];
     // html无版本号，因此不设置缓存
     if filename.is_empty() {
         filename = "index.html";
     }
-    get_static_file(filename)
+    get_static_response(filename, &headers)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -138,7 +129,7 @@ struct BasicInfoResult {
     pub source_formats: Vec<charts_rs::SourceFormatInfo>,
 }
 
-async fn get_basic_info() -> JsonResult<BasicInfoResult> {
+fn build_basic_info_payload() -> HttpResult<Arc<CachedHttpPayload>> {
     maps::init_builtin_maps();
     // charts-rs按名称排序返回，将默认字体调整至最前
     let mut families = charts_rs::get_font_families()?;
@@ -156,7 +147,7 @@ async fn get_basic_info() -> JsonResult<BasicInfoResult> {
     let chart_types = charts_rs::list_chart_types().to_vec();
     let diagram_languages = charts_rs::list_diagram_languages();
     let source_formats = charts_rs::list_source_formats();
-    Ok(Json(BasicInfoResult {
+    let json = serde_json::to_vec(&BasicInfoResult {
         families,
         themes,
         maps,
@@ -164,64 +155,220 @@ async fn get_basic_info() -> JsonResult<BasicInfoResult> {
         version: charts_rs::version().to_string(),
         diagram_languages,
         source_formats,
-    }))
+    })?;
+    Ok(Arc::new(CachedHttpPayload::new(
+        Bytes::from(json),
+        HeaderValue::from_static("application/json"),
+        HeaderValue::from_static("no-cache"),
+        true,
+    )))
 }
 
-async fn get_examples() -> JsonResult<&'static ExamplesCatalog> {
+async fn get_basic_info(headers: HeaderMap) -> HttpResult<Response> {
+    static CACHE: EpochPayloadCache = OnceLock::new();
+    let epoch = cache::runtime_epoch();
+    let lock = CACHE.get_or_init(|| RwLock::new(None));
+    if let Some((cached_epoch, payload)) = lock.read().as_ref()
+        && *cached_epoch == epoch
+    {
+        return Ok(payload.to_response(&headers));
+    }
+    let payload = build_basic_info_payload()?;
+    *lock.write() = Some((epoch, payload.clone()));
+    Ok(payload.to_response(&headers))
+}
+
+async fn get_examples(headers: HeaderMap) -> HttpResult<Response> {
+    static CACHE: OnceLock<Arc<CachedHttpPayload>> = OnceLock::new();
+    let payload = CACHE.get_or_init(|| {
+        maps::init_builtin_maps();
+        let json = serde_json::to_vec(examples::catalog()).unwrap_or_default();
+        Arc::new(CachedHttpPayload::new(
+            Bytes::from(json),
+            HeaderValue::from_static("application/json"),
+            HeaderValue::from_static("public, max-age=300"),
+            true,
+        ))
+    });
+    Ok(payload.to_response(&headers))
+}
+
+async fn get_source_formats(headers: HeaderMap) -> HttpResult<Response> {
+    static CACHE: OnceLock<Arc<CachedHttpPayload>> = OnceLock::new();
+    let payload = CACHE.get_or_init(|| {
+        let json = serde_json::to_vec(&charts_rs::list_source_formats()).unwrap_or_default();
+        Arc::new(CachedHttpPayload::new(
+            Bytes::from(json),
+            HeaderValue::from_static("application/json"),
+            HeaderValue::from_static("public, max-age=300"),
+            true,
+        ))
+    });
+    Ok(payload.to_response(&headers))
+}
+
+fn build_example_thumbs_payload(theme_name: &str) -> HttpResult<Arc<CachedHttpPayload>> {
     maps::init_builtin_maps();
-    Ok(Json(examples::catalog()))
+    let limits = must_new_render_limits();
+    let limits_ref = &limits;
+    let items: Vec<&examples::ExampleItem> = examples::all_examples().collect();
+    let workers = num_cpus::get().clamp(1, 8).min(items.len().max(1));
+    let chunk_size = items.len().div_ceil(workers);
+
+    let chunk_results: Vec<HttpResult<Vec<(&'static str, String)>>> = std::thread::scope(|s| {
+        let handles: Vec<_> = items
+            .chunks(chunk_size)
+            .map(|chunk| {
+                s.spawn(move || {
+                    let mut rendered = Vec::with_capacity(chunk.len());
+                    for item in chunk {
+                        let mut opts = item.options.clone();
+                        if let Some(obj) = opts.as_object_mut() {
+                            obj.insert(
+                                "type".to_string(),
+                                serde_json::Value::String(item.chart_type.clone()),
+                            );
+                            obj.insert(
+                                "theme".to_string(),
+                                serde_json::Value::String(theme_name.to_string()),
+                            );
+                            obj.insert("compact".to_string(), serde_json::Value::Bool(true));
+                        }
+                        let svg = charts_rs::render_chart_from_value_with_limits(
+                            &item.chart_type,
+                            &opts,
+                            limits_ref,
+                        )?;
+                        rendered.push((item.id.as_str(), svg));
+                    }
+                    Ok(rendered)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join().map_err(|_| {
+                    HttpError::new_with_category("thumbnail worker panicked", "render_task")
+                })?
+            })
+            .collect()
+    });
+
+    let mut map: BTreeMap<&'static str, String> = BTreeMap::new();
+    for res in chunk_results {
+        for (id, svg) in res? {
+            map.insert(id, svg);
+        }
+    }
+    let json = serde_json::to_vec(&map)?;
+    Ok(Arc::new(CachedHttpPayload::new(
+        Bytes::from(json),
+        HeaderValue::from_static("application/json"),
+        HeaderValue::from_static("public, max-age=300"),
+        true,
+    )))
 }
 
-async fn get_source_formats() -> JsonResult<Vec<charts_rs::SourceFormatInfo>> {
-    Ok(Json(charts_rs::list_source_formats()))
+async fn get_example_thumbs(
+    headers: HeaderMap,
+    Query(query): Query<ThumbsQuery>,
+) -> HttpResult<Response> {
+    static THUMBS_CACHE: ThumbsCache = OnceLock::new();
+
+    let requested = query.theme.as_deref().map(str::trim).unwrap_or("");
+    let theme_name = if requested.is_empty() {
+        "ant"
+    } else {
+        requested
+    };
+    if !charts_rs::list_theme_name().iter().any(|t| t == theme_name) {
+        return Err(HttpError {
+            message: format!("unsupported theme `{theme_name}`"),
+            category: "charts".to_string(),
+            code: "invalid_theme".to_string(),
+            ..Default::default()
+        });
+    }
+
+    let epoch = cache::runtime_epoch();
+    let year = cache::current_utc_year();
+    let cache_lock = THUMBS_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Some((cached_epoch, cached_year, payload)) = cache_lock.read().get(theme_name)
+        && *cached_epoch == epoch
+        && *cached_year == year
+    {
+        return Ok(payload.to_response(&headers));
+    }
+
+    let theme_owned = theme_name.to_string();
+    let payload = tokio::task::spawn_blocking(move || build_example_thumbs_payload(&theme_owned))
+        .await
+        .map_err(|err| HttpError::new_with_category(&err.to_string(), "render_task"))??;
+    cache_lock
+        .write()
+        .insert(theme_name.to_string(), (epoch, year, payload.clone()));
+    Ok(payload.to_response(&headers))
 }
 
-fn markdown_response(body: String) -> Response {
-    (
-        [
-            (
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("text/markdown; charset=utf-8"),
-            ),
-            (
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("public, max-age=300"),
-            ),
-        ],
-        body,
-    )
-        .into_response()
-}
-
-async fn get_llms_txt() -> HttpResult<Response> {
+async fn get_llms_txt(headers: HeaderMap) -> HttpResult<Response> {
+    static CACHE: EpochPayloadCache = OnceLock::new();
+    let epoch = cache::runtime_epoch();
+    let lock = CACHE.get_or_init(|| RwLock::new(None));
+    if let Some((cached_epoch, payload)) = lock.read().as_ref()
+        && *cached_epoch == epoch
+    {
+        return Ok(payload.to_response(&headers));
+    }
     let body = tokio::task::spawn_blocking(llms::render_llms_txt)
         .await
         .map_err(|err| HttpError::new_with_category(&err.to_string(), "llms_task"))?;
-    Ok(markdown_response(body))
+    let payload = Arc::new(CachedHttpPayload::new(
+        Bytes::from(body),
+        HeaderValue::from_static("text/markdown; charset=utf-8"),
+        HeaderValue::from_static("public, max-age=300"),
+        true,
+    ));
+    *lock.write() = Some((epoch, payload.clone()));
+    Ok(payload.to_response(&headers))
 }
 
-async fn get_llms_full_txt() -> HttpResult<Response> {
+async fn get_llms_full_txt(headers: HeaderMap) -> HttpResult<Response> {
+    static CACHE: EpochPayloadCache = OnceLock::new();
+    let epoch = cache::runtime_epoch();
+    let lock = CACHE.get_or_init(|| RwLock::new(None));
+    if let Some((cached_epoch, payload)) = lock.read().as_ref()
+        && *cached_epoch == epoch
+    {
+        return Ok(payload.to_response(&headers));
+    }
     let body = tokio::task::spawn_blocking(llms::render_llms_full_txt)
         .await
         .map_err(|err| HttpError::new_with_category(&err.to_string(), "llms_task"))?;
-    Ok(markdown_response(body))
+    let payload = Arc::new(CachedHttpPayload::new(
+        Bytes::from(body),
+        HeaderValue::from_static("text/markdown; charset=utf-8"),
+        HeaderValue::from_static("public, max-age=300"),
+        true,
+    ));
+    *lock.write() = Some((epoch, payload.clone()));
+    Ok(payload.to_response(&headers))
 }
 
 /// 返回图表默认使用的字体(Roboto)，
 /// 浏览器若未安装该字体，svg中的文本会以其它字体展示，与服务端计算文本宽度所使用的字体不一致，
 /// 因此提供给页面加载
-async fn get_default_font() -> Response {
-    (
-        [
-            (header::CONTENT_TYPE, HeaderValue::from_static("font/ttf")),
-            (
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("public, max-age=604800"),
-            ),
-        ],
-        charts_rs::DEFAULT_FONT_DATA,
-    )
-        .into_response()
+async fn get_default_font(headers: HeaderMap) -> Response {
+    static FONT_PAYLOAD: OnceLock<CachedHttpPayload> = OnceLock::new();
+    let payload = FONT_PAYLOAD.get_or_init(|| {
+        CachedHttpPayload::new(
+            Bytes::from_static(charts_rs::DEFAULT_FONT_DATA),
+            HeaderValue::from_static("font/ttf"),
+            HeaderValue::from_static("public, max-age=604800"),
+            false,
+        )
+    });
+    payload.to_response(&headers)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -389,55 +536,7 @@ async fn render_from_bdoy(
 ) -> HttpResult<Response> {
     // TODO 是否校验content-type
     let buf = read_http_body(req).await?;
-    render(buf.to_vec(), format, query.scale).await
-}
-
-/// `quality` 1–100 → (NeuQuant samplefac, 调色板颜色数, deflate level)。
-/// 100 为 sample 1、256 色、deflate 9；80 为 sample 6、217 色、deflate 7；1 为 sample 30、64 色、deflate 1。
-fn png_encode_settings(quality: u8) -> (i32, usize, u8) {
-    let q = quality.clamp(1, 100);
-    let sample_fac = 1 + (100 - i32::from(q)) * 29 / 99;
-    let colors = 64 + (256 - 64) * (usize::from(q) - 1) / 99;
-    let level = 1 + (u16::from(q) - 1) * 8 / 99;
-    (sample_fac, colors, level as u8)
-}
-
-fn quantize_png(png: &[u8], quality: u8) -> Result<Vec<u8>, ImageError> {
-    let (sample_fac, colors, level) = png_encode_settings(quality);
-    let dynamic_image = load(Cursor::new(png), ImageFormat::Png).context(ImageSnafu {
-        category: "load_image",
-    })?;
-    let rgba = dynamic_image.to_rgba8();
-    let width = rgba.width() as usize;
-    let height = rgba.height() as usize;
-    if width == 0 || height == 0 {
-        return Ok(png.to_vec());
-    }
-    let pixels = rgba.as_raw();
-    let nq = color_quant::NeuQuant::new(sample_fac, colors, pixels);
-    let indexed: Vec<u8> = pixels
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|pix| nq.index_of(pix).min(colors - 1) as u8)
-        .collect();
-    let map = nq.color_map_rgba();
-    let palette: Vec<lodepng::RGBA> = map
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .take(colors)
-        .map(|c| lodepng::RGBA::new(c[0], c[1], c[2], c[3]))
-        .collect();
-    let mut enc = lodepng::Encoder::new();
-    enc.set_auto_convert(false);
-    enc.settings_mut().set_level(level);
-    enc.set_palette(&palette).context(LodePNGSnafu {
-        category: "png_encoder",
-    })?;
-    enc.encode(&indexed, width, height).context(LodePNGSnafu {
-        category: "png_encode",
-    })
+    render(buf, format, query.scale).await
 }
 
 /// 将历史/缺省的图表与图语言类型别名规范化为 charts-rs 的规范类型名
@@ -455,68 +554,6 @@ pub fn normalize_chart_type(raw: &str) -> &str {
         "wave_drom" => "wavedrom",
         other => other,
     }
-}
-
-pub const DEFAULT_JPEG_QUALITY: u8 = 92;
-pub const DEFAULT_AVIF_QUALITY: u8 = 90;
-
-fn rasterize_svg_png(
-    svg: &str,
-    target_w: Option<u32>,
-    target_h: Option<u32>,
-) -> HttpResult<Vec<u8>> {
-    Ok(match (target_w, target_h) {
-        (None, None) => svg_to_png(svg)?,
-        (w, h) => svg_to_png_with_size(svg, w, h)?,
-    })
-}
-
-fn encode_jpeg_from_png(png: &[u8], quality: u8) -> Result<Vec<u8>, ImageError> {
-    let dynamic_image = load(Cursor::new(png), ImageFormat::Png).context(ImageSnafu {
-        category: "load_image",
-    })?;
-    let rgb = dynamic_image.to_rgb8();
-    let q = if quality == 0 {
-        DEFAULT_JPEG_QUALITY
-    } else {
-        quality.clamp(1, 100)
-    };
-    let mut buf = Vec::new();
-    JpegEncoder::new_with_quality(&mut buf, q)
-        .write_image(
-            rgb.as_raw(),
-            rgb.width(),
-            rgb.height(),
-            ExtendedColorType::Rgb8,
-        )
-        .context(ImageSnafu {
-            category: "jpeg_encode",
-        })?;
-    Ok(buf)
-}
-
-fn encode_avif_from_png(png: &[u8], quality: u8) -> Result<Vec<u8>, ImageError> {
-    let dynamic_image = load(Cursor::new(png), ImageFormat::Png).context(ImageSnafu {
-        category: "load_image",
-    })?;
-    let rgba = dynamic_image.to_rgba8();
-    let q = if quality == 0 {
-        DEFAULT_AVIF_QUALITY
-    } else {
-        quality.clamp(1, 100)
-    };
-    let mut buf = Vec::new();
-    AvifEncoder::new_with_speed_quality(&mut buf, 4, q)
-        .write_image(
-            rgba.as_raw(),
-            rgba.width(),
-            rgba.height(),
-            ExtendedColorType::Rgba8,
-        )
-        .context(ImageSnafu {
-            category: "avif_encode",
-        })?;
-    Ok(buf)
 }
 
 fn resolve_scaled_dimensions(
@@ -570,28 +607,31 @@ pub fn encode_svg(
 
     let data = match format {
         FormatType::Svg => unreachable!(),
-        FormatType::Webp => match (target_w, target_h) {
-            (None, None) => Bytes::from(svg_to_webp(svg)?),
-            (w, h) => Bytes::from(svg_to_webp_with_size(svg, w, h)?),
-        },
-        FormatType::Avif => {
-            let png = rasterize_svg_png(svg, target_w, target_h)?;
-            Bytes::from(encode_avif_from_png(&png, quality)?)
-        }
-        FormatType::Jpeg => {
-            let png = rasterize_svg_png(svg, target_w, target_h)?;
-            Bytes::from(encode_jpeg_from_png(&png, quality)?)
-        }
+        FormatType::Webp => Bytes::from(encode_svg_webp(svg, target_w, target_h)?),
+        FormatType::Avif => Bytes::from(encode_svg_avif(svg, target_w, target_h, quality)?),
+        FormatType::Jpeg => Bytes::from(encode_svg_jpeg(svg, target_w, target_h, quality)?),
         FormatType::Png => {
-            let data = rasterize_svg_png(svg, target_w, target_h)?;
             if quality == 0 {
-                Bytes::from(data)
+                Bytes::from(encode_svg_png(svg, target_w, target_h)?)
             } else {
-                Bytes::from(quantize_png(&data, quality)?)
+                Bytes::from(encode_svg_quantized_png(svg, target_w, target_h, quality)?)
             }
         }
     };
     Ok(data)
+}
+
+pub fn encode_svg_owned(
+    svg: String,
+    format: FormatType,
+    quality: u8,
+    scale: f32,
+    limits: &RenderLimits,
+) -> HttpResult<Bytes> {
+    if matches!(format, FormatType::Svg) {
+        return Ok(Bytes::from(svg));
+    }
+    encode_svg(&svg, format, quality, scale, limits)
 }
 
 pub fn render_chart_value(
@@ -605,19 +645,56 @@ pub fn render_chart_value(
     maps::init_builtin_maps();
     let canonical = normalize_chart_type(chart_type);
     let svg = charts_rs::render_chart_from_value_with_limits(canonical, value, limits)?;
-    encode_svg(&svg, format, quality, scale, limits)
+    encode_svg_owned(svg, format, quality, scale, limits)
+}
+
+#[derive(Deserialize)]
+struct ChartEnvelope<'a> {
+    #[serde(rename = "type", borrow, default)]
+    chart_type: Option<Cow<'a, str>>,
+    #[serde(default)]
+    quality: Option<serde_json::Value>,
+    #[serde(default)]
+    scale: Option<serde_json::Value>,
 }
 
 async fn render(
-    params: Vec<u8>,
+    params: Bytes,
     format: FormatType,
     query_scale: Option<f32>,
 ) -> HttpResult<Response> {
-    let data =
+    let limits = must_new_render_limits();
+    if params.len() > limits.max_json_bytes {
+        return Err(HttpError {
+            message: format!(
+                "JSON payload ({} bytes) exceeds max_json_bytes ({})",
+                params.len(),
+                limits.max_json_bytes
+            ),
+            category: "charts".to_string(),
+            code: "limit_exceeded".to_string(),
+            ..Default::default()
+        });
+    }
+    if let Some(q) = query_scale {
+        validate_scale(q)?;
+    }
+    let cache = cache::render_cache();
+    let content_type = HeaderValue::from_static(format.mime());
+    if cache.is_enabled() {
+        let key = cache::raw_request_key(format, query_scale, &params);
+        if let Some(cached) = cache.get(&key) {
+            return Ok(([(header::CONTENT_TYPE, content_type)], cached).into_response());
+        }
+    }
+
+    let data = if matches!(format, FormatType::Svg) && params.len() <= 16 * 1024 {
+        render_chart_with_scale(&params, format, query_scale)?
+    } else {
         tokio::task::spawn_blocking(move || render_chart_with_scale(&params, format, query_scale))
             .await
-            .map_err(|err| HttpError::new_with_category(&err.to_string(), "render_task"))??;
-    let content_type = HeaderValue::from_static(format.mime());
+            .map_err(|err| HttpError::new_with_category(&err.to_string(), "render_task"))??
+    };
     Ok(([(header::CONTENT_TYPE, content_type)], data).into_response())
 }
 
@@ -645,23 +722,64 @@ pub fn render_chart_with_scale(
             ..Default::default()
         });
     }
-    let json = std::string::String::from_utf8_lossy(params);
-    let mut value: serde_json::Value = serde_json::from_str(&json)?;
-    let body_scale = extract_and_strip_scale(&mut value)?;
-    let scale = match query_scale {
-        Some(q) => validate_scale(q)?,
-        None => body_scale.unwrap_or(DEFAULT_HTTP_SCALE),
-    };
-    let chart_type = value
-        .get("type")
-        .and_then(|item| item.as_str())
-        .unwrap_or_default()
-        .to_string();
-    let mut quality: u8 = 0;
-    if let Some(q) = value.get("quality").and_then(|item| item.as_u64()) {
-        quality = q.min(100) as u8;
+    if let Some(q) = query_scale {
+        validate_scale(q)?;
     }
-    render_chart_value(&chart_type, &value, format, quality, scale, &limits)
+
+    let cache = cache::render_cache();
+    let cache_key = if cache.is_enabled() {
+        let key = cache::raw_request_key(format, query_scale, params);
+        if let Some(cached) = cache.get(&key) {
+            return Ok(cached);
+        }
+        Some(key)
+    } else {
+        None
+    };
+
+    let json = std::string::String::from_utf8_lossy(params);
+    let data = match serde_json::from_str::<ChartEnvelope<'_>>(&json) {
+        Ok(envelope)
+            if envelope
+                .scale
+                .as_ref()
+                .is_none_or(serde_json::Value::is_null) =>
+        {
+            let scale = query_scale.unwrap_or(DEFAULT_HTTP_SCALE);
+            let canonical =
+                normalize_chart_type(envelope.chart_type.as_deref().unwrap_or_default());
+            let quality = envelope
+                .quality
+                .as_ref()
+                .and_then(|item| item.as_u64())
+                .map(|q| q.min(100) as u8)
+                .unwrap_or(0);
+            maps::init_builtin_maps();
+            let svg = charts_rs::render_chart_from_json_with_limits(canonical, &json, &limits)?;
+            encode_svg_owned(svg, format, quality, scale, &limits)?
+        }
+        _ => {
+            let mut value: serde_json::Value = serde_json::from_str(&json)?;
+            let body_scale = extract_and_strip_scale(&mut value)?;
+            let scale = query_scale.unwrap_or_else(|| body_scale.unwrap_or(DEFAULT_HTTP_SCALE));
+            let chart_type = value
+                .get("type")
+                .and_then(|item| item.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let quality = value
+                .get("quality")
+                .and_then(|item| item.as_u64())
+                .map(|q| q.min(100) as u8)
+                .unwrap_or(0);
+            render_chart_value(&chart_type, &value, format, quality, scale, &limits)?
+        }
+    };
+
+    if let Some(key) = cache_key {
+        cache.insert(key, data.clone());
+    }
+    Ok(data)
 }
 
 async fn chart_svg(Query(query): Query<ScaleQuery>, req: Request<Body>) -> HttpResult<Response> {
@@ -944,7 +1062,7 @@ async fn create_short_link(
         .unwrap_or_default()
         .to_string();
     let value_for_render = value.clone();
-    tokio::task::spawn_blocking(move || -> HttpResult<()> {
+    let pre_rendered_svg = tokio::task::spawn_blocking(move || -> HttpResult<Option<Bytes>> {
         maps::init_builtin_maps();
         let canonical = normalize_chart_type(&chart_type);
         let issues =
@@ -967,8 +1085,9 @@ async fn create_short_link(
             charts_rs::render_chart_from_value_with_limits(canonical, &value_for_render, &limits)?;
         if !matches!(format, FormatType::Svg) {
             resolve_scaled_dimensions(&svg, scale, &limits)?;
+            return Ok(None);
         }
-        Ok(())
+        Ok(Some(Bytes::from(svg)))
     })
     .await
     .map_err(|err| HttpError::new_with_category(&err.to_string(), "render_task"))??;
@@ -976,6 +1095,10 @@ async fn create_short_link(
     let created = short_links
         .create(format.as_str(), scale, value, query.ttl)
         .await?;
+    if let Some(svg_bytes) = pre_rendered_svg {
+        let key = cache::short_link_key(&created.id, created.created_at, FormatType::Svg, scale);
+        cache::render_cache().insert(key, svg_bytes);
+    }
     let url = build_short_link_url(short_links.base_url(), &headers, &created.path);
 
     Ok(Json(CreateShortLinkResponse {
@@ -1016,10 +1139,11 @@ async fn preview_short_link(
     State(short_links): State<Arc<ShortLinkService>>,
     Path(raw_id): Path<String>,
     Query(query): Query<PreviewShortLinkQuery>,
+    headers: HeaderMap,
 ) -> HttpResult<Response> {
     let (id, ext_format) = parse_short_link_id_and_ext(&raw_id);
     let record = short_links
-        .get(id)
+        .get_arc(id)
         .await?
         .ok_or_else(short_link_not_found)?;
     let format = match query
@@ -1045,23 +1169,45 @@ async fn preview_short_link(
     let cache_control = HeaderValue::from_str(&format!("public, max-age={remaining_ttl}"))
         .unwrap_or_else(|_| HeaderValue::from_static("public, max-age=60"));
 
-    let data = tokio::task::spawn_blocking(move || {
-        let limits = must_new_render_limits();
-        let chart_type = record
-            .options
-            .get("type")
-            .and_then(|item| item.as_str())
-            .unwrap_or_default();
-        let quality: u8 = record
-            .options
-            .get("quality")
-            .and_then(|item| item.as_u64())
-            .map(|q| q.min(100) as u8)
-            .unwrap_or(0);
-        render_chart_value(chart_type, &record.options, format, quality, scale, &limits)
-    })
-    .await
-    .map_err(|err| HttpError::new_with_category(&err.to_string(), "render_task"))??;
+    let cache_key = cache::short_link_key(id, record.created_at, format, scale);
+    let etag = cache::etag_from_digest(&cache_key);
+    if cache::matches_if_none_match(&headers, &etag) {
+        return Ok((
+            StatusCode::NOT_MODIFIED,
+            [(header::ETAG, etag), (header::CACHE_CONTROL, cache_control)],
+        )
+            .into_response());
+    }
+
+    let cache = cache::render_cache();
+    let data = if let Some(cached) = cache.get(&cache_key) {
+        cached
+    } else {
+        let render_fn = move || {
+            let limits = must_new_render_limits();
+            let chart_type = record
+                .options
+                .get("type")
+                .and_then(|item| item.as_str())
+                .unwrap_or_default();
+            let quality: u8 = record
+                .options
+                .get("quality")
+                .and_then(|item| item.as_u64())
+                .map(|q| q.min(100) as u8)
+                .unwrap_or(0);
+            render_chart_value(chart_type, &record.options, format, quality, scale, &limits)
+        };
+        let rendered = if matches!(format, FormatType::Svg) {
+            render_fn()?
+        } else {
+            tokio::task::spawn_blocking(render_fn)
+                .await
+                .map_err(|err| HttpError::new_with_category(&err.to_string(), "render_task"))??
+        };
+        cache.insert(cache_key, rendered.clone());
+        rendered
+    };
 
     Ok((
         [
@@ -1070,6 +1216,7 @@ async fn preview_short_link(
                 HeaderValue::from_static(format.mime()),
             ),
             (header::CACHE_CONTROL, cache_control),
+            (header::ETAG, etag),
         ],
         data,
     )
@@ -2085,5 +2232,249 @@ mod tests {
             .unwrap()
             .to_bytes();
         assert!(rendered_svg.starts_with(b"<svg"));
+    }
+
+    #[tokio::test]
+    async fn example_thumbs_endpoint_renders_all_and_handles_etag_and_invalid_theme() {
+        use crate::config::ShortLinkConfig;
+        use crate::short_link::{MemoryStore, ShortLinkStore};
+        use tower::ServiceExt;
+
+        let store: Arc<dyn ShortLinkStore> = Arc::new(MemoryStore::new(8));
+        let svc = Arc::new(ShortLinkService::new(store, ShortLinkConfig::default()));
+        let app = new_router_with_short_links(svc);
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/examples/thumbs?theme=ant")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let etag = res.headers().get(header::ETAG).unwrap().clone();
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        let thumbs: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(&body).unwrap();
+        let expected_count = examples::all_examples().count();
+        assert_eq!(thumbs.len(), expected_count);
+        for item in examples::all_examples() {
+            let svg = thumbs
+                .get(&item.id)
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| panic!("missing thumb for {}", item.id));
+            assert!(svg.starts_with("<svg"), "thumb {} is not svg", item.id);
+        }
+
+        // Subsequent request with If-None-Match returns 304 Not Modified.
+        let res_304 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/examples/thumbs?theme=ant")
+                    .header(header::IF_NONE_MATCH, etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_304.status(), StatusCode::NOT_MODIFIED);
+
+        // Unknown theme returns 400 invalid_theme.
+        let bad_theme = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/examples/thumbs?theme=nonexistent_theme_xyz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_theme.status(), StatusCode::BAD_REQUEST);
+        let err_json: serde_json::Value =
+            serde_json::from_slice(&bad_theme.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(err_json["code"], "invalid_theme");
+    }
+
+    #[tokio::test]
+    async fn cached_endpoints_support_br_gzip_and_etag_304() {
+        use crate::config::ShortLinkConfig;
+        use crate::short_link::{MemoryStore, ShortLinkStore};
+        use tower::ServiceExt;
+
+        let store: Arc<dyn ShortLinkStore> = Arc::new(MemoryStore::new(8));
+        let svc = Arc::new(ShortLinkService::new(store, ShortLinkConfig::default()));
+        let app = new_router_with_short_links(svc);
+
+        for uri in ["/", "/favicon.svg", "/llms-full.txt", "/api/examples"] {
+            let br_res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header(header::ACCEPT_ENCODING, "br")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(br_res.status(), StatusCode::OK, "br {uri}");
+            assert_eq!(
+                br_res.headers().get(header::CONTENT_ENCODING).unwrap(),
+                "br",
+                "br encoding missing for {uri}"
+            );
+            let etag = br_res.headers().get(header::ETAG).unwrap().clone();
+
+            let gz_res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header(header::ACCEPT_ENCODING, "gzip")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(gz_res.status(), StatusCode::OK, "gzip {uri}");
+            assert_eq!(
+                gz_res.headers().get(header::CONTENT_ENCODING).unwrap(),
+                "gzip",
+                "gzip encoding missing for {uri}"
+            );
+
+            let res_304 = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header(header::IF_NONE_MATCH, etag)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res_304.status(), StatusCode::NOT_MODIFIED, "304 {uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn short_link_cache_respects_etag_and_ttl_expiry() {
+        use crate::config::ShortLinkConfig;
+        use crate::short_link::{MemoryStore, ShortLinkStore};
+        use tower::ServiceExt;
+
+        let store: Arc<dyn ShortLinkStore> = Arc::new(MemoryStore::new(16));
+        let svc = Arc::new(ShortLinkService::new(
+            store,
+            ShortLinkConfig {
+                store: String::new(),
+                default_ttl: 3600,
+                max_ttl: 7200,
+                max_entries: 16,
+                base_url: String::new(),
+            },
+        ));
+        let app = new_router_with_short_links(svc);
+
+        let body = r#"{"type":"bar","width":80,"height":48,"x_axis_data":["a","b"],"series_list":[{"name":"A","data":[1,3]}]}"#;
+        let created_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/short-links?format=svg&ttl=1")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created_res.status(), StatusCode::OK);
+        let created_json: serde_json::Value =
+            serde_json::from_slice(&created_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let id = created_json["id"].as_str().unwrap().to_string();
+
+        let hit1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/s/{id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hit1.status(), StatusCode::OK);
+        let etag = hit1.headers().get(header::ETAG).unwrap().clone();
+        let bytes1 = hit1.into_body().collect().await.unwrap().to_bytes();
+        assert!(bytes1.starts_with(b"<svg"));
+
+        let hit_304 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/s/{id}"))
+                    .header(header::IF_NONE_MATCH, etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hit_304.status(), StatusCode::NOT_MODIFIED);
+
+        tokio::time::sleep(std::time::Duration::from_millis(1150)).await;
+        let expired = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/s/{id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(expired.status(), StatusCode::NOT_FOUND);
+    }
+
+    fn avif_ispe_dimensions(avif: &[u8]) -> Option<(u32, u32)> {
+        let pos = avif.windows(4).position(|w| w == b"ispe")?;
+        let dims = avif.get(pos + 8..pos + 16)?;
+        let w = u32::from_be_bytes([dims[0], dims[1], dims[2], dims[3]]);
+        let h = u32::from_be_bytes([dims[4], dims[5], dims[6], dims[7]]);
+        Some((w, h))
+    }
+
+    #[test]
+    fn direct_resvg_avif_webp_and_render_cache_consistency() {
+        let payload = br#"{"type":"bar","width":96,"height":64,"x_axis_data":["a","b"],"series_list":[{"name":"A","data":[2,5]}]}"#;
+
+        let avif_1x =
+            render_chart_with_scale(payload, FormatType::Avif, None).expect("avif 1x render");
+        assert_eq!(&avif_1x[4..12], b"ftypavif");
+        assert_eq!(avif_ispe_dimensions(&avif_1x), Some((96, 64)));
+
+        let avif_2x =
+            render_chart_with_scale(payload, FormatType::Avif, Some(2.0)).expect("avif 2x render");
+        assert_eq!(&avif_2x[4..12], b"ftypavif");
+        assert_eq!(avif_ispe_dimensions(&avif_2x), Some((192, 128)));
+
+        let webp_2x =
+            render_chart_with_scale(payload, FormatType::Webp, Some(2.0)).expect("webp 2x render");
+        let img_webp = load(Cursor::new(&webp_2x), ImageFormat::WebP).expect("decode webp 2x");
+        assert_eq!((img_webp.width(), img_webp.height()), (192, 128));
+
+        // Second identical calls hit render cache and match byte-for-byte.
+        let svg_a = render_chart_with_scale(payload, FormatType::Svg, None).expect("svg a");
+        let svg_b = render_chart_with_scale(payload, FormatType::Svg, Some(2.0)).expect("svg b");
+        assert_eq!(svg_a, svg_b);
+        assert_eq!(
+            avif_2x,
+            render_chart_with_scale(payload, FormatType::Avif, Some(2.0)).unwrap()
+        );
     }
 }

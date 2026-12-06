@@ -1,6 +1,7 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use charts_rs::{RenderLimits, SchemaLevel, ValidationIssue};
+use parking_lot::RwLock;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
     CallToolResult, ContentBlock, Implementation, ListResourceTemplatesResult, ListResourcesResult,
@@ -14,12 +15,13 @@ use rmcp::{ErrorData, RoleServer, ServerHandler, tool, tool_handler, tool_router
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, OnceLock};
 
+use crate::cache;
 use crate::config::{must_new_mcp_config, must_new_render_limits};
 use crate::controller::{
-    DEFAULT_MCP_SCALE, FormatType, encode_svg, extract_and_strip_scale, normalize_chart_type,
+    DEFAULT_MCP_SCALE, FormatType, encode_svg_owned, extract_and_strip_scale, normalize_chart_type,
     validate_scale,
 };
 use crate::examples::{self, ExampleItem};
@@ -47,7 +49,7 @@ pub(crate) fn is_diagram_chart_type(chart_type: &str) -> bool {
     )
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[schemars(inline)]
 enum ChartType {
@@ -187,7 +189,7 @@ impl From<ImageFormat> for FormatType {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[schemars(inline)]
 enum DiagramLanguageParam {
@@ -221,7 +223,7 @@ impl From<DiagramLanguageParam> for charts_rs::DiagramLanguage {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[schemars(inline)]
 enum SourceFormatParam {
@@ -1127,22 +1129,62 @@ async fn render_validated_options_with_warnings(
         .map(|v| v.min(100) as u8)
         .unwrap_or(0);
 
-    let rendered = tokio::task::spawn_blocking(move || {
-        let svg = charts_rs::render_chart_from_value_with_limits(chart_type, &options, &limits)
-            .map_err(|e| e.to_string())?;
-        encode_svg(&svg, format, quality, scale, &limits).map_err(|e| e.message)
-    })
-    .await;
+    let cache = cache::render_cache();
+    let (cache_key, json_for_render) = if cache.is_enabled() {
+        let json_bytes = serde_json::to_vec(&options).unwrap_or_default();
+        let key = cache::value_render_key(chart_type, &json_bytes, format, quality, scale);
+        if let Some(cached) = cache.get(&key) {
+            return Ok(CallToolResult::success(format_render_success_blocks(
+                chart_type, format, &cached, &warnings,
+            )));
+        }
+        (Some(key), String::from_utf8(json_bytes).ok())
+    } else {
+        (None, None)
+    };
 
-    let data = match rendered {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(msg)) => return Ok(CallToolResult::error(vec![ContentBlock::text(msg)])),
-        Err(join_err) => {
-            return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
-                "render task failed: {join_err}"
-            ))]));
+    let data = if matches!(format, FormatType::Svg)
+        && cache_key.is_some()
+        && json_for_render
+            .as_ref()
+            .is_some_and(|json_str| json_str.len() <= 16 * 1024)
+    {
+        let json_str = json_for_render.as_deref().unwrap_or_default();
+        let svg = charts_rs::render_chart_from_json_with_limits(chart_type, json_str, &limits)
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        match encode_svg_owned(svg, format, quality, scale, &limits) {
+            Ok(bytes) => bytes,
+            Err(err) => return Ok(CallToolResult::error(vec![ContentBlock::text(err.message)])),
+        }
+    } else {
+        let rendered = tokio::task::spawn_blocking(move || {
+            let svg = match json_for_render {
+                Some(json_str) => {
+                    charts_rs::render_chart_from_json_with_limits(chart_type, &json_str, &limits)
+                }
+                None => {
+                    charts_rs::render_chart_from_value_with_limits(chart_type, &options, &limits)
+                }
+            }
+            .map_err(|e| e.to_string())?;
+            encode_svg_owned(svg, format, quality, scale, &limits).map_err(|e| e.message)
+        })
+        .await;
+
+        match rendered {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(msg)) => return Ok(CallToolResult::error(vec![ContentBlock::text(msg)])),
+            Err(join_err) => {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                    "render task failed: {join_err}"
+                ))]));
+            }
         }
     };
+
+    if let Some(key) = cache_key {
+        cache.insert(key, data.clone());
+    }
 
     Ok(CallToolResult::success(format_render_success_blocks(
         chart_type, format, &data, &warnings,
@@ -1233,8 +1275,39 @@ fn static_resource_templates() -> Vec<ResourceTemplate> {
     ]
 }
 
-fn read_resource_content(uri: &str) -> Result<(String, &'static str), ErrorData> {
+fn static_resource_cache_key(uri: &str) -> Option<&'static str> {
     match uri {
+        "charts://llms.txt" => Some("charts://llms.txt"),
+        "charts://llms-full.txt" => Some("charts://llms-full.txt"),
+        "charts://themes" => Some("charts://themes"),
+        "charts://fonts" => Some("charts://fonts"),
+        "charts://maps" => Some("charts://maps"),
+        "charts://diagrams" => Some("charts://diagrams"),
+        "charts://sources" => Some("charts://sources"),
+        "charts://mermaid/capabilities" => Some("charts://mermaid/capabilities"),
+        _ => None,
+    }
+}
+
+type ResourceCache = OnceLock<RwLock<HashMap<&'static str, (u64, String, &'static str)>>>;
+type ListTypesCache = OnceLock<RwLock<Option<(u64, String)>>>;
+type SchemaCache = OnceLock<RwLock<HashMap<(ChartType, bool), (u64, String)>>>;
+
+fn static_resource_cache() -> &'static RwLock<HashMap<&'static str, (u64, String, &'static str)>> {
+    static CACHE: ResourceCache = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn read_resource_content(uri: &str) -> Result<(String, &'static str), ErrorData> {
+    let epoch = cache::runtime_epoch();
+    if let Some(static_uri) = static_resource_cache_key(uri)
+        && let Some((cached_epoch, text, mime)) = static_resource_cache().read().get(static_uri)
+        && *cached_epoch == epoch
+    {
+        return Ok((text.clone(), *mime));
+    }
+
+    let result = match uri {
         "charts://llms.txt" => Ok((llms::render_llms_txt(), "text/markdown; charset=utf-8")),
         "charts://llms-full.txt" => {
             Ok((llms::render_llms_full_txt(), "text/markdown; charset=utf-8"))
@@ -1244,7 +1317,14 @@ fn read_resource_content(uri: &str) -> Result<(String, &'static str), ErrorData>
             let text = serde_json::to_string_pretty(&value).unwrap_or_default();
             Ok((text, "application/json"))
         }
+    }?;
+
+    if let Some(static_uri) = static_resource_cache_key(uri) {
+        static_resource_cache()
+            .write()
+            .insert(static_uri, (epoch, result.0.clone(), result.1));
     }
+    Ok(result)
 }
 
 fn read_resource_value(uri: &str) -> Result<Value, ErrorData> {
@@ -1338,8 +1418,19 @@ impl ChartServer {
         )
     )]
     async fn list_chart_types(&self) -> Result<CallToolResult, ErrorData> {
+        static CACHE: ListTypesCache = OnceLock::new();
+        let epoch = cache::runtime_epoch();
+        let lock = CACHE.get_or_init(|| RwLock::new(None));
+        if let Some((cached_epoch, text)) = lock.read().as_ref()
+            && *cached_epoch == epoch
+        {
+            return Ok(CallToolResult::success(vec![ContentBlock::text(
+                text.clone(),
+            )]));
+        }
         let payload = build_list_chart_types_payload();
         let text = serde_json::to_string_pretty(&payload).unwrap_or_default();
+        *lock.write() = Some((epoch, text.clone()));
         Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
     }
 
@@ -1356,6 +1447,22 @@ impl ChartServer {
         &self,
         Parameters(params): Parameters<GetChartSchemaParams>,
     ) -> Result<CallToolResult, ErrorData> {
+        static SCHEMA_CACHE: SchemaCache = OnceLock::new();
+        let is_full = matches!(params.level, SchemaLevelParam::Full);
+        let can_cache = params
+            .diagram_type
+            .as_deref()
+            .is_none_or(|d| d.trim().is_empty());
+        let epoch = cache::runtime_epoch();
+        let lock = SCHEMA_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+        if can_cache
+            && let Some((cached_epoch, text)) = lock.read().get(&(params.chart_type, is_full))
+            && *cached_epoch == epoch
+        {
+            return Ok(CallToolResult::success(vec![ContentBlock::text(
+                text.clone(),
+            )]));
+        }
         match build_enriched_schema(
             params.chart_type,
             params.level.into(),
@@ -1363,6 +1470,10 @@ impl ChartServer {
         ) {
             Ok(payload) => {
                 let text = serde_json::to_string_pretty(&payload).unwrap_or_default();
+                if can_cache {
+                    lock.write()
+                        .insert((params.chart_type, is_full), (epoch, text.clone()));
+                }
                 Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
             }
             Err(msg) => Ok(CallToolResult::error(vec![ContentBlock::text(msg)])),

@@ -15,6 +15,7 @@ use tracing::Level;
 use tracing::info;
 use tracing_subscriber::FmtSubscriber;
 
+mod cache;
 mod config;
 mod controller;
 mod dist;
@@ -24,6 +25,7 @@ mod llms;
 mod maps;
 mod mcp;
 mod middleware;
+mod raster;
 mod short_link;
 mod util;
 
@@ -154,6 +156,7 @@ fn load_fonts(dir: &str) {
     }
     let arr: Vec<&[u8]> = font_buffers.iter().map(|item| item.as_slice()).collect();
     charts_rs::add_fonts(&arr).unwrap();
+    raster::register_fonts(&arr);
 }
 fn main() {
     init_logger();
@@ -182,6 +185,7 @@ fn main() {
         match serde_json::from_str::<charts_rs::Theme>(&value) {
             Ok(theme) => {
                 charts_rs::add_theme(name, theme);
+                cache::bump_runtime_epoch();
             }
             Err(err) => {
                 tracing::error!(error = err.to_string(), "add theme fail");

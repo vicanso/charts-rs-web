@@ -7,10 +7,14 @@ export default defineConfig({
   base: "./",
   build: {
     chunkSizeWarningLimit: 1024 * 1024,
+    modulePreload: {
+      resolveDependencies(_filename, deps) {
+        return deps.filter((dep) => !dep.includes("monaco"));
+      },
+    },
     rollupOptions: {
       output: {
         manualChunks(id) {
-          if (id.includes("monaco-editor")) return "editor";
           if (["antd", "axios", "react", "react-dom"].some(pkg => id.includes(`/node_modules/${pkg}/`))) return "common";
         },
       },

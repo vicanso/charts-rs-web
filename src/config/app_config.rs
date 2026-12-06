@@ -1,12 +1,15 @@
 use config::{Config, File, FileFormat, FileSourceString};
-use once_cell::sync::OnceCell;
 use rust_embed::RustEmbed;
+use std::borrow::Cow;
+use std::sync::OnceLock;
 use std::{collections::HashMap, env};
 use validator::Validate;
 
 #[derive(RustEmbed)]
 #[folder = "configs/"]
 struct Configs;
+
+type SettingsMap = HashMap<String, HashMap<String, String>>;
 
 fn convert_string_to_i32(value: String) -> i32 {
     if let Ok(result) = value.parse::<i32>() {
@@ -15,22 +18,24 @@ fn convert_string_to_i32(value: String) -> i32 {
     0
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct APPConfig {
     // env变量的前缀
-    env_prefix: String,
+    env_prefix: &'static str,
     // 应用配置的前缀
-    prefix: String,
-    // 应用配置信息
-    settings: HashMap<String, HashMap<String, String>>,
+    prefix: Cow<'static, str>,
+    // 应用配置信息（共享只读引用，避免 set_prefix 克隆整张配置表）
+    settings: &'static SettingsMap,
 }
 
 impl APPConfig {
     /// 设置配置key的前缀
-    fn set_prefix(&self, prefix: &str) -> APPConfig {
-        let mut config = self.clone();
-        config.prefix = prefix.to_string();
-        config
+    fn set_prefix(&self, prefix: &'static str) -> APPConfig {
+        APPConfig {
+            env_prefix: self.env_prefix,
+            prefix: Cow::Borrowed(prefix),
+            settings: self.settings,
+        }
     }
     /// 获取配置的key，若有设置前缀则添加前缀
     fn get_key(&self, key: &str) -> String {
@@ -41,17 +46,23 @@ impl APPConfig {
     }
     /// 从配置中获取对应的值(字符串)
     fn get_value(&self, key: &str) -> String {
-        let k = self.get_key(key);
-        let arr: Vec<&str> = k.split('.').collect();
-        if arr.len() != 2 {
-            return "".to_string();
+        if !self.prefix.is_empty() && !key.contains('.') {
+            return self
+                .settings
+                .get(self.prefix.as_ref())
+                .and_then(|value| value.get(key))
+                .cloned()
+                .unwrap_or_default();
         }
-        if let Some(value) = self.settings.get(arr[0])
-            && let Some(v) = value.get(arr[1])
+        let k = self.get_key(key);
+        let mut parts = k.split('.');
+        if let (Some(section), Some(field), None) = (parts.next(), parts.next(), parts.next())
+            && let Some(value) = self.settings.get(section)
+            && let Some(v) = value.get(field)
         {
             return v.clone();
         }
-        "".to_string()
+        String::new()
     }
     /// 从配置中获取对应的值(i32)
     fn get_int_value(&self, key: &str) -> i32 {
@@ -71,6 +82,13 @@ impl APPConfig {
         if let Ok(value) = self.get_value_from_env_first(key).parse::<usize>()
             && value > 0
         {
+            return value;
+        }
+        default_value
+    }
+    /// 从配置中获取对应的值(usize)，优先从env获取，允许为0，解析失败时使用默认值
+    fn get_usize_value_allow_zero(&self, key: &str, default_value: usize) -> usize {
+        if let Ok(value) = self.get_value_from_env_first(key).trim().parse::<usize>() {
             return value;
         }
         default_value
@@ -128,20 +146,23 @@ fn must_new_source(name: &str) -> config::File<FileSourceString, FileFormat> {
 }
 
 fn must_new_config() -> &'static APPConfig {
-    static APP_CONFIG: OnceCell<APPConfig> = OnceCell::new();
+    static SETTINGS: OnceLock<SettingsMap> = OnceLock::new();
+    static APP_CONFIG: OnceLock<APPConfig> = OnceLock::new();
     APP_CONFIG.get_or_init(|| {
         let mode = get_env();
-
-        let settings = Config::builder()
-            .add_source(must_new_source("default.yml"))
-            .add_source(must_new_source(&format!("{mode}.yml")))
-            .build()
-            .unwrap()
-            .try_deserialize::<HashMap<String, HashMap<String, String>>>()
-            .unwrap();
+        let settings = SETTINGS.get_or_init(|| {
+            Config::builder()
+                .add_source(must_new_source("default.yml"))
+                .add_source(must_new_source(&format!("{mode}.yml")))
+                .build()
+                .unwrap()
+                .try_deserialize::<SettingsMap>()
+                .unwrap()
+        });
         APPConfig {
+            env_prefix: "",
+            prefix: Cow::Borrowed(""),
             settings,
-            ..Default::default()
         }
     })
 }
@@ -185,7 +206,7 @@ pub fn must_new_mcp_config() -> McpConfig {
     McpConfig { allowed_hosts }
 }
 
-pub fn must_new_render_limits() -> charts_rs::RenderLimits {
+fn load_render_limits() -> charts_rs::RenderLimits {
     let config = must_new_config().set_prefix("limits");
     let mut limits = charts_rs::RenderLimits::default();
     limits.max_json_bytes = config.get_usize_value_default("maxJsonBytes", limits.max_json_bytes);
@@ -212,6 +233,34 @@ pub fn must_new_render_limits() -> charts_rs::RenderLimits {
         config.get_usize_value_default("maxPlantumlSource", diagram_default);
     limits.max_d2_source = config.get_usize_value_default("maxD2Source", diagram_default);
     limits
+}
+
+pub fn must_new_render_limits() -> charts_rs::RenderLimits {
+    static RENDER_LIMITS: OnceLock<charts_rs::RenderLimits> = OnceLock::new();
+    RENDER_LIMITS.get_or_init(load_render_limits).clone()
+}
+
+pub const DEFAULT_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CacheConfig {
+    pub max_bytes: usize,
+}
+
+fn load_cache_config() -> CacheConfig {
+    if let Ok(raw) = env::var("CACHE_MAX_BYTES")
+        && let Ok(parsed) = raw.trim().parse::<usize>()
+    {
+        return CacheConfig { max_bytes: parsed };
+    }
+    let config = must_new_config().set_prefix("cache");
+    let max_bytes = config.get_usize_value_allow_zero("maxBytes", DEFAULT_CACHE_MAX_BYTES);
+    CacheConfig { max_bytes }
+}
+
+pub fn must_new_cache_config() -> CacheConfig {
+    static CACHE_CONFIG: OnceLock<CacheConfig> = OnceLock::new();
+    *CACHE_CONFIG.get_or_init(load_cache_config)
 }
 
 #[derive(Debug, Clone, Default)]

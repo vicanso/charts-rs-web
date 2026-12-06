@@ -46,6 +46,14 @@ pub trait ShortLinkStore: Send + Sync {
     ) -> StoreFuture<'a, Result<bool, String>>;
 
     fn get<'a>(&'a self, id: &'a str) -> StoreFuture<'a, Result<Option<ShortLinkRecord>, String>>;
+
+    /// Retrieve a shared record handle, avoiding deep-cloning `options` on in-memory stores.
+    fn get_arc<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> StoreFuture<'a, Result<Option<Arc<ShortLinkRecord>>, String>> {
+        Box::pin(async move { Ok(self.get(id).await?.map(Arc::new)) })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,7 +156,7 @@ pub fn resolve_backend_kind(
 }
 
 struct MemoryEntry {
-    record: ShortLinkRecord,
+    record: Arc<ShortLinkRecord>,
     expires_at: Option<Instant>,
 }
 
@@ -216,7 +224,7 @@ impl ShortLinkStore for MemoryStore {
             map.insert(
                 id.to_string(),
                 MemoryEntry {
-                    record: record.clone(),
+                    record: Arc::new(record.clone()),
                     expires_at,
                 },
             );
@@ -225,6 +233,13 @@ impl ShortLinkStore for MemoryStore {
     }
 
     fn get<'a>(&'a self, id: &'a str) -> StoreFuture<'a, Result<Option<ShortLinkRecord>, String>> {
+        Box::pin(async move { Ok(self.get_arc(id).await?.map(|arc| (*arc).clone())) })
+    }
+
+    fn get_arc<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> StoreFuture<'a, Result<Option<Arc<ShortLinkRecord>>, String>> {
         Box::pin(async move {
             let now = Instant::now();
             let expired = {
@@ -288,6 +303,7 @@ pub struct CreatedShortLink {
     pub format: String,
     pub scale: f32,
     pub ttl: Option<u64>,
+    pub created_at: i64,
     pub expires_at: Option<i64>,
 }
 
@@ -433,6 +449,7 @@ impl ShortLinkService {
             format: format.to_string(),
             scale,
             ttl,
+            created_at,
             expires_at,
         })
     }
@@ -444,6 +461,26 @@ impl ShortLinkService {
         let Some(record) = self
             .store
             .get(id)
+            .await
+            .map_err(|msg| HttpError::new_with_category(&msg, "short_link"))?
+        else {
+            return Ok(None);
+        };
+        if let Some(expires_at) = record.expires_at
+            && Utc::now().timestamp() >= expires_at
+        {
+            return Ok(None);
+        }
+        Ok(Some(record))
+    }
+
+    pub async fn get_arc(&self, id: &str) -> HttpResult<Option<Arc<ShortLinkRecord>>> {
+        if !is_valid_id(id) {
+            return Ok(None);
+        }
+        let Some(record) = self
+            .store
+            .get_arc(id)
             .await
             .map_err(|msg| HttpError::new_with_category(&msg, "short_link"))?
         else {
