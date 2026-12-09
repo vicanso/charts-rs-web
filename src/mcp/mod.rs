@@ -31,11 +31,12 @@ use crate::maps;
 fn server_instructions() -> String {
     format!(
         "Pure-Rust charting & diagram SVG/raster renderer (`charts-rs` {}). \
-Workflow: (1) Call `list_chart_types` (or read `charts://` resources) to inspect all {} supported chart types (including `multi` and 8 diagram DSLs: `mermaid`, `dot`, `dbml`, `wavedrom`, `svgbob`, `plantuml`, `c4`, `d2`), 10 deterministic source-format transpilers (`sources`), live themes, loaded fonts, registered GeoJSON maps, and limits. \
-(2) Call `get_chart_schema` (default `essential`) for the chosen `chart_type` to get its JSON Schema with live `theme`/`font_family`/`geo_json` enums, capabilities (`diagram_capabilities`), and curated examples; pass `diagram_type` with `chart_type: \"mermaid\"` to filter the {} canonical Mermaid examples (including Mermaid C4). \
-(3) Call `render_chart` for JSON charts or `validate_diagram` / `render_diagram` for diagram source text, or `convert_source` to transpile SQL DDL / OpenAPI / JSON Schema / GraphQL / Protobuf / Markdown / Cargo / Go / npm lockfiles into Mermaid or DOT. Raster formats default to `scale: 2` (range `1`–`4`) and lossless RGBA PNG (`quality: 0`); `allow_links` defaults to `false` across all diagram languages. \
+{CHART_SELECTION_PRINCIPLE} Prefer dedicated core JSON charts over Mermaid chart adapters whenever structured validation, dual axes, formatters, themes, or `MultiChart` alignment are needed. \
+Workflow: (1) Call `list_chart_types` (or read `charts://selection-guide` and other `charts://` resources) to inspect all {} supported chart types (including `multi` and 8 diagram DSLs: `mermaid`, `dot`, `dbml`, `wavedrom`, `svgbob`, `plantuml`, `c4`, `d2`), 10 deterministic source-format transpilers (`sources`), disambiguation rules, live themes, loaded fonts, registered GeoJSON maps, and limits. \
+(2) Call `get_chart_schema` (default `essential`) for the chosen `chart_type` to get its JSON Schema with live `theme`/`font_family`/`geo_json` enums, `selection_guide`, `disambiguation_rules`, `diagram_capabilities`, and curated examples; pass `diagram_type` with `chart_type: \"mermaid\"` to filter the {} canonical Mermaid examples (including Mermaid C4). \
+(3) Call `render_chart` for JSON charts or `validate_diagram` / `render_diagram` for diagram source text, or `convert_source` to transpile SQL DDL / OpenAPI / JSON Schema / GraphQL / Protobuf / Markdown / Cargo / Go / npm lockfiles into Mermaid or DOT. Self-correction loop: run `validate_chart` / `validate_diagram` -> apply returned `suggestion` / `expected` / `line` fixes -> retry `render_chart` / `render_diagram`. Raster formats default to `scale: 2` (range `1`–`4`) and lossless RGBA PNG (`quality: 0`); `allow_links` defaults to `false` across all diagram languages. \
 Important: If the chart contains Chinese/Japanese/Korean (CJK) text, set `font_family` to a loaded CJK font (e.g. `Noto Sans SC`); otherwise `charts-rs` silently falls back to `Roboto` for text measurement and rasterized PNGs may miss CJK glyphs. \
-For whole-service/HTTP API documentation rather than single-chart rendering, read MCP resources `charts://llms.txt` (concise guide) or `charts://llms-full.txt` (complete reference); prefer `list_chart_types` and `get_chart_schema` for normal rendering to keep context compact.",
+For whole-service/HTTP API documentation rather than single-chart rendering, read MCP resources `charts://llms.txt` (concise guide) or `charts://llms-full.txt` (complete reference); prefer `list_chart_types`, `charts://selection-guide`, and `get_chart_schema` for normal rendering to keep context compact.",
         charts_rs::version(),
         charts_rs::list_chart_types().len(),
         charts_rs::mermaid_capabilities().supported_diagrams.len(),
@@ -376,20 +377,43 @@ struct ConvertSourceParams {
     /// Optional raster pixel scale factor in 1.0..=4.0 when `render` is true (default 2.0; ignored for SVG).
     #[serde(default)]
     scale: Option<f32>,
+    /// Whether SVG output compacts paths and strips insignificant whitespace when `render` is true.
+    #[serde(default)]
+    compact: Option<bool>,
+    /// Whether to apply hand-drawn sketch styling when `render` is true.
+    #[serde(default)]
+    sketch: Option<bool>,
 }
+
+pub(crate) const CHART_SELECTION_PRINCIPLE: &str = "Pick the narrowest chart type whose visual encoding matches the user's question and data shape. Do not default to `bar` or `line` when a specialized chart (`waterfall`, `bullet`, `sankey`, `box_plot`, `gantt`, `stat`, etc.) fits directly.";
+
+pub(crate) const COMMON_ENHANCEMENTS_NOTE: &str = "All charts also support `texts` (annotations/source lines), `mark_points`, `compact` (20-30% smaller SVG), and `sketch` (hand-drawn look); cartesian/parallel charts support `axis_precision` (0-20), and `gauge` supports `value_precision` (0-20).";
 
 #[derive(Serialize)]
 pub(crate) struct SelectionGuideEntry {
-    pub(crate) intent_or_variant: &'static str,
     pub(crate) chart_type: &'static str,
+    pub(crate) category: &'static str,
+    pub(crate) best_used_for: &'static str,
+    pub(crate) prefer_alternatives_when: &'static str,
+    pub(crate) primary_data_keys: &'static [&'static str],
     pub(crate) key_options: &'static [&'static str],
     pub(crate) note: &'static str,
 }
 
+#[derive(Serialize)]
+pub(crate) struct DisambiguationRule {
+    pub(crate) topic: &'static str,
+    pub(crate) chart_types: &'static [&'static str],
+    pub(crate) rule: &'static str,
+}
+
 pub(crate) const CHART_SELECTION_GUIDE: &[SelectionGuideEntry] = &[
     SelectionGuideEntry {
-        intent_or_variant: "Grouped, stacked, 100% stacked, lollipop, bar+line mixin, error bars",
         chart_type: "bar",
+        category: "core",
+        best_used_for: "Discrete category comparison, grouped series, stacked or 100% composition (`stack` / `stack_percent`), bar+line combos (`category: \"line\"`), lollipop (`bar_style: \"lollipop\"`), dumbbell range comparisons (`bar_style: \"dumbbell\"`), and error bars.",
+        prefer_alternatives_when: "Use `horizontal_bar` when category labels are long or ranked; `waterfall` for running cumulative deltas; `histogram` for continuous value binning.",
+        primary_data_keys: &["x_axis_data", "series_list"],
         key_options: &[
             "x_axis_data",
             "series_list",
@@ -402,34 +426,51 @@ pub(crate) const CHART_SELECTION_GUIDE: &[SelectionGuideEntry] = &[
         note: "Set `bar_style: \"lollipop\"` for stems + dots; `category: \"line\"` on a series for bar+line; `stack` for stacked bars.",
     },
     SelectionGuideEntry {
-        intent_or_variant: "Horizontal ranking bars & dumbbell range comparison",
         chart_type: "horizontal_bar",
+        category: "core",
+        best_used_for: "Ranked top-N lists, leaderboards, survey bars, or categories with long labels where horizontal text reads cleanly; also supports `stack`, `stack_percent`, `lollipop`, and `dumbbell`.",
+        prefer_alternatives_when: "Use `bar` for time-ordered buckets or bar+line combos; `bullet` when each metric needs its own scale, target marker, and threshold bands.",
+        primary_data_keys: &["x_axis_data", "series_list"],
         key_options: &[
             "x_axis_data",
             "series_list",
             "bar_style",
+            "stack",
+            "stack_percent",
             "series_label_position",
         ],
         note: "Categories sit along the left axis; set `bar_style: \"dumbbell\"` with 2 series for connected range dots.",
     },
     SelectionGuideEntry {
-        intent_or_variant: "Trend, area fill, step line, confidence band, bump (ranking), slope, time axis",
-        chart_type: "line",
-        key_options: &[
-            "x_axis_data",
-            "x_axis_values",
-            "series_list",
-            "series_fill",
-            "step",
-            "band",
-            "axis_inverse",
-            "end_label",
-        ],
-        note: "Use `x_axis_values` for numeric/date x axes; `end_label: \"both\"` + `end_label_formatter` creates slope charts.",
+        chart_type: "waterfall",
+        category: "core",
+        best_used_for: "Financial/budget bridges, revenue-to-profit breakdowns, and inventory deltas showing how positive and negative steps accumulate from start to subtotal/total (`[val, is_total]`).",
+        prefer_alternatives_when: "Use stacked `bar` when comparing sub-parts of independent totals rather than sequential carry-over.",
+        primary_data_keys: &["x_axis_data", "data"],
+        key_options: &["x_axis_data", "data"],
+        note: "Each entry in `data` is `[value, is_total]` where `is_total: true` draws a running subtotal/total bar.",
     },
     SelectionGuideEntry {
-        intent_or_variant: "Pie, doughnut, half-doughnut, nested rings, Nightingale rose",
+        chart_type: "polar_bar",
+        category: "core",
+        best_used_for: "Cyclical or radial comparisons (hours of day, compass/wind sectors, multi-goal concentric progress rings with `category_axis: \"radius\"` and `round_cap: true`).",
+        prefer_alternatives_when: "Use `bar` when exact linear bar length comparison matters more than cyclical framing; `radar` for polygon profiles across disparate scales.",
+        primary_data_keys: &["x_axis_data", "y_axis_configs", "series_list"],
+        key_options: &[
+            "x_axis_data",
+            "y_axis_configs",
+            "series_list",
+            "category_axis",
+            "round_cap",
+        ],
+        note: "Set `category_axis: \"radius\"` + `round_cap: true` for Apple-Watch-style concentric activity rings.",
+    },
+    SelectionGuideEntry {
         chart_type: "pie",
+        category: "core",
+        best_used_for: "Simple part-to-whole shares (`<= 6` slices), donut rings (`inner_radius > 0`), nested comparison rings (`ring`), and Nightingale rose magnitude slices (`rose_type: true`).",
+        prefer_alternatives_when: "Use `bar` / `horizontal_bar` for >6 categories or tiny share differences; `treemap` / `sunburst` for deep multi-level hierarchies.",
+        primary_data_keys: &["series_list"],
         key_options: &[
             "series_list",
             "rose_type",
@@ -440,26 +481,110 @@ pub(crate) const CHART_SELECTION_GUIDE: &[SelectionGuideEntry] = &[
         note: "Note `rose_type` defaults to `true`; set `rose_type: false` for proportional-angle pie/donut.",
     },
     SelectionGuideEntry {
-        intent_or_variant: "Scatter, bubble, regression fit, density contours, marginal histograms",
-        chart_type: "scatter",
-        key_options: &["series_list", "bubble", "regression", "contour", "marginal"],
-        note: "`series_list[].data` is a flat list of `[x, y, ...]` pairs (or `[x, y, size, ...]` triples when `bubble: true`).",
+        chart_type: "funnel",
+        category: "core",
+        best_used_for: "Monotonic stage-by-stage drop-off and conversion pipelines (impressions -> clicks -> signups -> paid orders, hiring stages).",
+        prefer_alternatives_when: "Use `sankey` if stages branch or split across multiple paths; `bar` if stages do not represent a funnel sequence.",
+        primary_data_keys: &["series_list"],
+        key_options: &["series_list", "series_label_position", "sort"],
+        note: "Each series represents one funnel stage; set `series_label_position: \"inside\"` or `\"right\"`.",
     },
     SelectionGuideEntry {
-        intent_or_variant: "Box plot quartiles & kernel-density violin distribution",
-        chart_type: "box_plot",
-        key_options: &["x_axis_data", "box_series", "violin_series", "box_style"],
-        note: "Use `box_series` (`[min, q1, median, q3, max]`) or `violin_series` / `box_style: \"violin\"` for raw distribution samples.",
+        chart_type: "line",
+        category: "core",
+        best_used_for: "Time-series trends, multi-series comparisons, area fills (`fill: true` / `series_fill`), step functions (`step`), confidence/min-max envelopes (`band`), error bars, and directly labelled before/after slope charts (`end_label`).",
+        prefer_alternatives_when: "Use `bar` for sparse discrete buckets; `gantt` for task start/end durations; `scatter` when x-values are irregular unpaired measurements.",
+        primary_data_keys: &["x_axis_data", "x_axis_values", "series_list"],
+        key_options: &[
+            "x_axis_data",
+            "x_axis_values",
+            "series_list",
+            "series_fill",
+            "step",
+            "band",
+            "axis_inverse",
+            "end_label",
+        ],
+        note: "Use `x_axis_values` for numeric/date x axes (numbers on a time axis are unix seconds); `end_label: \"both\"` + `end_label_formatter` creates slope charts.",
     },
     SelectionGuideEntry {
-        intent_or_variant: "Financial candlestick & OHLC bars",
+        chart_type: "theme_river",
+        category: "core",
+        best_used_for: "Continuous stacked streamgraph showing how category volume and total share shift over ordered time periods (topic trends, traffic mix evolution).",
+        prefer_alternatives_when: "Use `line` or stacked `bar` when exact baseline reading matters more than organic flow shape.",
+        primary_data_keys: &["x_axis_data", "series_list"],
+        key_options: &["x_axis_data", "series_list"],
+        note: "Renders smooth symmetric stacked ribbons across `x_axis_data`.",
+    },
+    SelectionGuideEntry {
+        chart_type: "calendar",
+        category: "core",
+        best_used_for: "Daily activity density over months or a full year (commit heatmaps, SLA incidents, habit/attendance streaks per date).",
+        prefer_alternatives_when: "Use `heatmap` for non-date 2D matrices (e.g., hour x weekday); `timeline` for milestone cards.",
+        primary_data_keys: &["start_date", "end_date", "data"],
+        key_options: &["start_date", "end_date", "data", "cell_size", "cell_gap"],
+        note: "Chart dimensions grow from `cell_size` and `cell_gap` rather than fixed `width`/`height`.",
+    },
+    SelectionGuideEntry {
+        chart_type: "gantt",
+        category: "core",
+        best_used_for: "Project schedules, sprints, and task dependencies along a time (or numeric) axis, with optional `progress` bars, category colors, `now` marker, and point milestones (`end` omitted/equal).",
+        prefer_alternatives_when: "Use `timeline` for narrative release roadmaps or incident postmortems without progress bars; `bar` for non-duration metrics.",
+        primary_data_keys: &["tasks"],
+        key_options: &["tasks", "now"],
+        note: "Omit `end` (or set `end == start`) on a task to draw a diamond milestone marker.",
+    },
+    SelectionGuideEntry {
+        chart_type: "timeline",
+        category: "core",
+        best_used_for: "Narrative roadmaps, quarterly product plans, company history milestones, and incident timelines grouping vertical event cards under horizontal period columns and `section` bands.",
+        prefer_alternatives_when: "Use `gantt` for overlapping task duration bars and completion percentages; `calendar` for per-day density grids.",
+        primary_data_keys: &["periods"],
+        key_options: &["periods", "period_gap", "event_gap"],
+        note: "Each period in `periods` has `label`, `events` (strings), optional `section` grouping, and `color`; height auto-fits when omitted.",
+    },
+    SelectionGuideEntry {
         chart_type: "candlestick",
+        category: "core",
+        best_used_for: "Financial OHLC market prices and volatility intervals over trading periods (`[open, close, lowest, highest]` per period).",
+        prefer_alternatives_when: "Use `line` (`band`) for statistical confidence intervals or single-price series.",
+        primary_data_keys: &["x_axis_data", "series_list"],
         key_options: &["x_axis_data", "series_list", "candlestick_style"],
         note: "`data` packs 4 numbers per category: open, close, lowest, highest.",
     },
     SelectionGuideEntry {
-        intent_or_variant: "Matrix heatmap, stepped color classes, punch card",
+        chart_type: "scatter",
+        category: "core",
+        best_used_for: "Correlation between two numeric axes, 3-variable bubble charts (`bubble: true`), linear/polynomial regression fits (`regression`), marginal distributions (`marginal`), and 2D kernel density contours (`contour`).",
+        prefer_alternatives_when: "Use `histogram` or `box_plot` for 1D distributions per category; `heatmap` when points are already aggregated into a regular grid.",
+        primary_data_keys: &["series_list"],
+        key_options: &["series_list", "bubble", "regression", "contour", "marginal"],
+        note: "`series_list[].data` is a flat list of `[x, y, ...]` pairs (or `[x, y, size, ...]` triples when `bubble: true`).",
+    },
+    SelectionGuideEntry {
+        chart_type: "histogram",
+        category: "core",
+        best_used_for: "Frequency or percentage distribution of a continuous raw sample binned automatically or by `bin_width` (latency distribution, age/score spread, overlaid series).",
+        prefer_alternatives_when: "Use `bar` when data are already grouped into labels; `box_plot` to compare quartiles across many categories side by side.",
+        primary_data_keys: &["series_list"],
+        key_options: &["series_list", "bin_width", "x_axis_title"],
+        note: "Pass raw numeric samples in `series_list[].data`; bins are computed automatically or via `bin_width`.",
+    },
+    SelectionGuideEntry {
+        chart_type: "box_plot",
+        category: "core",
+        best_used_for: "Comparing statistical spread, median, quartiles, and outliers across categories using five-number summaries (`box_series`) or mirrored kernel-density violin plots (`violin_series` / `box_style: \"violin\"`).",
+        prefer_alternatives_when: "Use `histogram` for detailed single-distribution binning; `bar` (`dumbbell`) for simple two-point comparisons.",
+        primary_data_keys: &["x_axis_data", "box_series", "violin_series"],
+        key_options: &["x_axis_data", "box_series", "violin_series", "box_style"],
+        note: "Use `box_series` (`[min, q1, median, q3, max]`) or `violin_series` / `box_style: \"violin\"` for raw distribution samples.",
+    },
+    SelectionGuideEntry {
         chart_type: "heatmap",
+        category: "core",
+        best_used_for: "2D matrix intensity, punch cards, cohort retention tables, correlation matrices, or hour-by-weekday patterns across two categorical axes (`x_axis_data` x `y_axis_data`).",
+        prefer_alternatives_when: "Use `calendar` when one axis is continuous calendar dates; `table` when exact cell text/sparklines matter more than color intensity.",
+        primary_data_keys: &["x_axis_data", "y_axis_data", "series"],
         key_options: &[
             "x_axis_data",
             "y_axis_data",
@@ -470,14 +595,34 @@ pub(crate) const CHART_SELECTION_GUIDE: &[SelectionGuideEntry] = &[
         note: "Data lives in `series.data` (not `series_list`); `symbol: \"circle\"` renders a punch card.",
     },
     SelectionGuideEntry {
-        intent_or_variant: "Dial gauge, segmented threshold gauge, multi-ring progress",
-        chart_type: "gauge",
-        key_options: &["series_list", "thresholds", "multi_ring", "min", "max"],
-        note: "`multi_ring: true` renders concentric progress rings for multiple series.",
+        chart_type: "radar",
+        category: "core",
+        best_used_for: "Comparing 3-8 bounded multivariate attributes per entity (skill profiles, vendor scorecards, model evals across shared `indicators`).",
+        prefer_alternatives_when: "Use `parallel` for >8 dimensions or vastly different unnormalized units; `horizontal_bar` when precise per-metric length comparison is required.",
+        primary_data_keys: &["indicators", "series_list"],
+        key_options: &["indicators", "series_list", "shape"],
+        note: "Set `shape: \"circle\"` for concentric circular web.",
     },
     SelectionGuideEntry {
-        intent_or_variant: "KPI stat cards with deltas & inline sparklines",
+        chart_type: "parallel",
+        category: "core",
+        best_used_for: "High-dimensional multi-attribute comparison across independent axis scales (`price`, `weight`, `latency`, `rating` per item).",
+        prefer_alternatives_when: "Use `radar` for compact closed-polygon profiles on normalized axes; `scatter` for two primary numeric variables.",
+        primary_data_keys: &["x_axis_data", "series_list", "y_axis_configs"],
+        key_options: &[
+            "x_axis_data",
+            "series_list",
+            "y_axis_configs",
+            "axis_precision",
+        ],
+        note: "Supports `y_axis_configs` per dimension and `axis_precision` (`0`-`20`).",
+    },
+    SelectionGuideEntry {
         chart_type: "stat",
+        category: "core",
+        best_used_for: "KPI executive summary cards laid out in a grid showing headline metric values, period-over-period `delta` badges, units, and optional inline `sparkline` trends.",
+        prefer_alternatives_when: "Use `bullet` to benchmark metrics against targets and qualitative zones; `gauge` for a single dial progress indicator.",
+        primary_data_keys: &["items"],
         key_options: &[
             "items",
             "columns",
@@ -485,29 +630,49 @@ pub(crate) const CHART_SELECTION_GUIDE: &[SelectionGuideEntry] = &[
             "value_formatter",
             "delta_formatter",
         ],
-        note: "Each entry in `items` accepts `label`, `value` or `value_text`, `unit`, `delta`, `delta_label`, and `sparkline`.",
+        note: "Each entry in `items` accepts `label`, `value` or `value_text`, `unit`, `delta`, `delta_label`, and `sparkline`; auto-fits height when omitted.",
     },
     SelectionGuideEntry {
-        intent_or_variant: "KPI measure vs target & qualitative ranges",
         chart_type: "bullet",
+        category: "core",
+        best_used_for: "Dense KPI benchmark rows comparing current `value` against a `target` line and poor/fair/good background `ranges`, each row with its own scale.",
+        prefer_alternatives_when: "Use `stat` for card grids with sparklines/deltas; `gauge` when a visual speedometer metaphor is explicitly desired.",
+        primary_data_keys: &["bullets"],
         key_options: &["bullets", "label_show", "range_colors"],
-        note: "Each entry in `bullets` has `name`, `value`, `target`, and `ranges`.",
+        note: "Each entry in `bullets` has `name`, `value`, `target`, and `ranges`; fits multiple KPIs cleanly where one gauge would waste space.",
     },
     SelectionGuideEntry {
-        intent_or_variant: "Horizontal milestone, roadmap, or incident timeline",
-        chart_type: "timeline",
-        key_options: &["periods", "period_gap", "event_gap"],
-        note: "Each period in `periods` has `label`, `events` (strings), optional `section` grouping, and `color`.",
+        chart_type: "gauge",
+        category: "core",
+        best_used_for: "Single-value capacity/SLA attainment dials (`gauge`), multi-segment threshold arcs (`thresholds`), or concentric activity rings (`multi_ring: true`).",
+        prefer_alternatives_when: "Use `bullet` or `stat` when displaying 4+ KPIs cleanly without wasting space.",
+        primary_data_keys: &["series_list", "min", "max"],
+        key_options: &[
+            "series_list",
+            "thresholds",
+            "multi_ring",
+            "min",
+            "max",
+            "value_precision",
+            "value_formatter",
+        ],
+        note: "`multi_ring: true` renders concentric progress rings for multiple series; `value_precision` (`0`-`20`) fixes decimal places (with trailing zeros) on series values.",
     },
     SelectionGuideEntry {
-        intent_or_variant: "Polygon or circular multi-axis radar",
-        chart_type: "radar",
-        key_options: &["indicators", "series_list", "shape"],
-        note: "Set `shape: \"circle\"` for concentric circular web.",
+        chart_type: "table",
+        category: "core",
+        best_used_for: "Structured multi-column reports, financial sheets, styled status cells (`cell_styles`), and inline trend/bar sparklines (`sparklines`).",
+        prefer_alternatives_when: "Use `heatmap` for pure numeric matrices; `stat` for large KPI summary numbers.",
+        primary_data_keys: &["data"],
+        key_options: &["data", "sparkline_type", "text_aligns", "cell_styles"],
+        note: "First row of `data` is the header; any cell set to a `number[]` array renders an inline sparkline.",
     },
     SelectionGuideEntry {
-        intent_or_variant: "Keyword frequency & tag cloud",
         chart_type: "word_cloud",
+        category: "core",
+        best_used_for: "Emphasizing relative keyword, topic, or search-term weights via collision-free deterministic spiral text sizing.",
+        prefer_alternatives_when: "Use `horizontal_bar` when exact frequency ranking and numeric values must be read accurately.",
+        primary_data_keys: &["words"],
         key_options: &[
             "words",
             "min_font_size",
@@ -518,45 +683,99 @@ pub(crate) const CHART_SELECTION_GUIDE: &[SelectionGuideEntry] = &[
         note: "Deterministic Archimedes spiral layout; pass `words: [{\"name\", \"value\"}]`.",
     },
     SelectionGuideEntry {
-        intent_or_variant: "Data table & inline cell sparklines",
-        chart_type: "table",
-        key_options: &["data", "sparkline_type", "text_aligns", "cell_styles"],
-        note: "First row of `data` is the header; any cell set to a `number[]` array renders an inline sparkline.",
+        chart_type: "treemap",
+        category: "core",
+        best_used_for: "Space-filling rectangular comparison of weighted leaf items and nested hierarchical groups (`series_data`), optimizing area readability for budgets, disk usage, or portfolio weights.",
+        prefer_alternatives_when: "Use `sunburst` to emphasize parent-to-child ring depth; `pie` when there is only 1 flat level and `<= 6` slices.",
+        primary_data_keys: &["series_data", "series_list"],
+        key_options: &["series_data", "series_list"],
+        note: "Use nested `series_data` (`{\"name\", \"value\", \"children\"}`) for hierarchical partitions.",
     },
     SelectionGuideEntry {
-        intent_or_variant: "Choropleth map, geo bubble overlay & origin-destination flows",
-        chart_type: "map / lines",
+        chart_type: "sunburst",
+        category: "core",
+        best_used_for: "Multi-level hierarchical composition shown as concentric rings (`inner_radius` -> outer leaves), tracing how sub-branches roll up into parent shares.",
+        prefer_alternatives_when: "Use `treemap` when leaf area precision matters more than explicit depth rings; `tree` for topology without numeric weights.",
+        primary_data_keys: &["series_data"],
+        key_options: &["series_data", "inner_radius"],
+        note: "Each level of `series_data` maps to an outer concentric ring.",
+    },
+    SelectionGuideEntry {
+        chart_type: "tree",
+        category: "core",
+        best_used_for: "Taxonomies, org charts, decision trees, and nested structure topology (`orthogonal` LR/RL/TB/BT or `radial`) without requiring quantitative area sizing.",
+        prefer_alternatives_when: "Use `treemap` / `sunburst` when branch sizes encode quantities; `mermaid` (`mindmap`) for quick text-authored brainstorming maps.",
+        primary_data_keys: &["series_data"],
+        key_options: &["series_data", "layout", "orient"],
+        note: "Supports `layout: \"orthogonal\"` (`orient`: `LR`/`RL`/`TB`/`BT`) or `layout: \"radial\"`.",
+    },
+    SelectionGuideEntry {
+        chart_type: "sankey",
+        category: "core",
+        best_used_for: "Multi-stage conserved flow volumes (energy grids, budget allocation, user funnel branching, cloud cost attribution) from left to right or top to bottom.",
+        prefer_alternatives_when: "Use `chord` for bidirectional/cyclic flows within one closed set of entities; `funnel` for strict linear conversion stages.",
+        primary_data_keys: &["nodes", "links"],
+        key_options: &["nodes", "links", "orient", "link_gradient"],
+        note: "Nodes can be omitted and derived from `links`; supports `orient: \"vertical\"`.",
+    },
+    SelectionGuideEntry {
+        chart_type: "chord",
+        category: "core",
+        best_used_for: "Bidirectional or cyclic interaction volumes among a closed ring of entities (inter-region trade, service-to-service traffic, migration pairs).",
+        prefer_alternatives_when: "Use `sankey` for acyclic multi-stage pipelines; `graph` for sparse general networks without ring proportionality.",
+        primary_data_keys: &["nodes", "links"],
+        key_options: &["nodes", "links", "link_gradient"],
+        note: "Arc lengths show entity volume while ribbons connect bidirectional pairs.",
+    },
+    SelectionGuideEntry {
+        chart_type: "graph",
+        category: "core",
+        best_used_for: "Non-hierarchical entity networks, dependency clusters, and community topology using `force` or `circular` layout with weighted edges and `categories`.",
+        prefer_alternatives_when: "Use `dot` / `mermaid` when deterministic layered hierarchy or labeled orthogonal routing is needed; `tree` for strict single-parent trees.",
+        primary_data_keys: &["nodes", "links", "categories"],
+        key_options: &["nodes", "links", "categories", "layout"],
+        note: "Supports `layout: \"force\"` or `\"circular\"` and colored node `categories`.",
+    },
+    SelectionGuideEntry {
+        chart_type: "map",
+        category: "core",
+        best_used_for: "Geographic choropleth shading by region value and/or geo scatter/bubble markers using built-in registered map names (`register_geo_json`) or inline `geo_json`.",
+        prefer_alternatives_when: "Use `lines` to show origin-destination routes/flights; `bar` / `horizontal_bar` when geography itself carries no insight.",
+        primary_data_keys: &["geo_json", "data", "points"],
         key_options: &[
             "geo_json",
             "data",
             "points",
             "point_label_show",
-            "lines",
+            "thresholds",
             "projection",
         ],
         note: "Pass a registered map name from `charts://maps` as `geo_json`; `points` overlays proportional geo scatter/bubbles.",
     },
     SelectionGuideEntry {
-        intent_or_variant: "Hierarchy (treemap, sunburst, orthogonal/radial tree) & flows (sankey, chord, graph)",
-        chart_type: "treemap / sunburst / tree / sankey / chord / graph",
-        key_options: &["series_data", "nodes", "links", "layout", "orient"],
-        note: "`tree` supports `layout: \"radial\"`; `sankey` supports `orient: \"vertical\"`.",
+        chart_type: "lines",
+        category: "core",
+        best_used_for: "Origin-destination flows, logistics routes, or network arcs (`from` -> `to` weighted by `value`), either on a Cartesian plane or overlaid onto `geo_json` maps.",
+        prefer_alternatives_when: "Use `map` for regional value shading without route lines; `sankey` / `chord` for non-spatial flows.",
+        primary_data_keys: &["lines", "geo_json"],
+        key_options: &["lines", "geo_json", "curveness", "projection"],
+        note: "Supports optional registered map names from `charts://maps` as `geo_json` underlay.",
     },
     SelectionGuideEntry {
-        intent_or_variant: "Stacked, aligned, or multi-column grid composite dashboard",
         chart_type: "multi",
+        category: "core",
+        best_used_for: "Composite dashboards combining heterogeneous child charts in vertical stacks (`gap`), aligned shared-x stacks (`align_plots`), 2D grids (`columns`), or explicit coordinates (`x`, `y`).",
+        prefer_alternatives_when: "Use a single chart directly whenever only one chart is needed.",
+        primary_data_keys: &["child_charts"],
         key_options: &["child_charts", "columns", "align_plots", "gap", "row_gap"],
-        note: "Set `columns` + per-child `col_span` for CSS-grid-like dashboards, or explicit `x`/`y` / `align_plots`.",
+        note: "Set `columns` + per-child `col_span` for CSS-grid-like dashboards, or explicit `x`/`y` / `align_plots`. For CJK text in `multi`, set `font_family` on each child chart.",
     },
     SelectionGuideEntry {
-        intent_or_variant: "Annotations, source line, point markers, y-axis decimals, or hand-drawn sketch look",
-        chart_type: "(any chart)",
-        key_options: &["texts", "mark_points", "axis_precision", "sketch"],
-        note: "`axis_precision` (`0`–`20`) fixes y-axis/parallel decimal places; `sketch: true` or `{\"roughness\", \"seed\"}` adds hand-drawn styling.",
-    },
-    SelectionGuideEntry {
-        intent_or_variant: "Flowchart, sequence, state, class, ER, C4, timeline, kanban, packet, gitGraph, block, architecture",
         chart_type: "mermaid",
+        category: "diagram",
+        best_used_for: "General software & technical docs: 24 canonical diagrams (including Mermaid C4) + 10 aliases (`flowchart`, `sequenceDiagram`, `stateDiagram-v2`, `classDiagram`, `erDiagram`, `mindmap`, `quadrantChart`, `gitGraph`, `block-beta`, `architecture-beta`, `packet-beta`, `kanban`, `C4Context`..`C4Deployment`, plus lightweight chart adapters).",
+        prefer_alternatives_when: "Use core JSON charts (`bar`, `line`, `pie`, `gantt`, `sankey`, `radar`, `treemap`, `timeline`) when you need rich axes, tooltips, formatters, or `MultiChart` precision; use `d2` for deep nested infra containers or `c4` for formal Structurizr C4 views.",
+        primary_data_keys: &["source"],
         key_options: &[
             "source",
             "allow_links",
@@ -565,51 +784,144 @@ pub(crate) const CHART_SELECTION_GUIDE: &[SelectionGuideEntry] = &[
             "font_family",
             "sketch",
         ],
-        note: "Supports 24 canonical diagrams (including Mermaid C4) + 10 aliases, `themeVariables`, and `look: handDrawn`. Prefer `render_diagram(language=\"mermaid\")`.",
+        note: "Supports `themeVariables` and `look: handDrawn`. Prefer `validate_diagram` / `render_diagram(language=\"mermaid\")` (`allow_links` defaults to `false`).",
     },
     SelectionGuideEntry {
-        intent_or_variant: "Graphviz DOT directed (`digraph`) & undirected (`graph`) architecture/network topologies",
-        chart_type: "dot",
-        key_options: &["source", "allow_links", "theme", "font_family", "sketch"],
-        note: "Layered Sugiyama (`digraph` with clusters, `record`/HTML `<table>` ports) & force/circular (`graph`, `layout=neato|fdp|circo`). Prefer `render_diagram(language=\"dot\")`.",
-    },
-    SelectionGuideEntry {
-        intent_or_variant: "C4 software architecture (Structurizr DSL, Mermaid C4, PlantUML C4) at context/container/component/deployment levels",
-        chart_type: "c4",
-        key_options: &["source", "allow_links", "theme", "font_family", "sketch"],
-        note: "Supports Structurizr `workspace`, `C4Context`/`C4Container`/`C4Component`/`C4Dynamic`/`C4Deployment`, and PlantUML C4 stdlib macros (`allow_links` default `false`).",
-    },
-    SelectionGuideEntry {
-        intent_or_variant: "D2 declarative system architecture, nested containers, SQL tables (`sql_table`) & class blocks",
         chart_type: "d2",
+        category: "diagram",
+        best_used_for: "Modern declarative system architecture, nested multi-tier cloud/infrastructure containers, 21 semantic shapes (`cylinder`, `queue`, `cloud`, `person`), and mixed `sql_table` / `class` blocks with automatic styling.",
+        prefer_alternatives_when: "Use `mermaid` when broad Markdown compatibility or sequence/state/gitGraph/kanban diagrams are needed; use `c4` for strict Structurizr C4 semantics.",
+        primary_data_keys: &["source"],
         key_options: &["source", "allow_links", "theme", "font_family", "sketch"],
-        note: "Pure-Rust D2 renderer supporting 21 shapes, crow's-foot arrowheads, dashed strokes, 3D stores, and style classes.",
+        note: "Pure-Rust D2 renderer supporting 21 shapes, crow's-foot arrowheads, dashed strokes, 3D stores, and style classes. Prefer `render_diagram(language=\"d2\")`.",
     },
     SelectionGuideEntry {
-        intent_or_variant: "DBML database entity-relationship schemas (`Table`, `Ref`, `Enum`, `TableGroup`, `Project`)",
+        chart_type: "c4",
+        category: "diagram",
+        best_used_for: "Multi-level C4 software architecture (`SystemContext`, `Container`, `Component`, `Dynamic`, `Deployment`) written in Structurizr DSL, Mermaid C4, or PlantUML C4 stdlib macros with deployment nesting and boundary legends.",
+        prefer_alternatives_when: "Use `d2` or `mermaid` (`flowchart` / `architecture-beta`) for ad-hoc topology sketches without formal C4 element/view hierarchy.",
+        primary_data_keys: &["source"],
+        key_options: &["source", "allow_links", "theme", "font_family", "sketch"],
+        note: "Supports Structurizr `workspace`, `C4Context`..`C4Deployment`, and PlantUML C4 stdlib macros (`allow_links` defaults to `false`).",
+    },
+    SelectionGuideEntry {
+        chart_type: "dot",
+        category: "diagram",
+        best_used_for: "Complex directed graphs (`digraph`), undirected force/circular graphs (`graph` with `layout=neato|fdp|circo`), `rank=same` constraints, clustered dependency graphs, and `record`/`<table>` multi-port struct or hardware blocks.",
+        prefer_alternatives_when: "Use `mermaid` or `d2` for clean software docs without fine-grained Graphviz rank/port control.",
+        primary_data_keys: &["source"],
+        key_options: &["source", "allow_links", "theme", "font_family", "sketch"],
+        note: "Layered Sugiyama (`digraph`) & force/circular (`graph`, `layout=neato|fdp|circo`). Prefer `render_diagram(language=\"dot\")`.",
+    },
+    SelectionGuideEntry {
         chart_type: "dbml",
+        category: "diagram",
+        best_used_for: "Database schema ER diagrams authored directly in DBML (`Table`, `Ref`, `Enum`, `TableGroup`, `Project`) with keys, constraints, cardinality, and column types.",
+        prefer_alternatives_when: "Use `mermaid` (`erDiagram`) for lightweight conceptual ER diagrams; `d2` (`sql_table`) when mixing DB tables with services/queues.",
+        primary_data_keys: &["source"],
         key_options: &["source", "allow_links", "theme", "font_family", "sketch"],
         note: "Parses tables, PK/UK/FK indexes, enums, table groups, and schemas directly into an ER diagram SVG.",
     },
     SelectionGuideEntry {
-        intent_or_variant: "PlantUML sequence, class/object, activity (swimlanes/fork), state, component, mindmap, WBS & Gantt",
         chart_type: "plantuml",
+        category: "diagram",
+        best_used_for: "Existing PlantUML specifications across the supported subset: `sequence`, `class`, modern `activity` (`if/while/fork`), `state`, `component`, `mindmap`, `WBS`, `gantt`, plus PlantUML C4.",
+        prefer_alternatives_when: "Use `mermaid` for greenfield docs unless targeting PlantUML compatibility.",
+        primary_data_keys: &["source"],
         key_options: &["source", "allow_links", "theme", "font_family", "sketch"],
         note: "Supports `@startuml`, `@startmindmap`, `@startwbs`, `@startgantt`, plus C4 stdlib macros (`!include <C4/C4_*>`).",
     },
     SelectionGuideEntry {
-        intent_or_variant: "Hardware digital timing waveforms (`signal`) & register bitfields (`reg`) via WaveJSON",
         chart_type: "wavedrom",
+        category: "diagram",
+        best_used_for: "Hardware engineering digital timing waveforms (`signal`: clocks, buses, edges, node annotations) and bit/register field layouts (`reg`: MSB/LSB lanes, bit ranges).",
+        prefer_alternatives_when: "Do not use for general charts or software sequence diagrams (use `mermaid` `sequenceDiagram` for message timing).",
+        primary_data_keys: &["source"],
         key_options: &["source", "theme", "font_family", "sketch"],
         note: "Accepts WaveDrom WaveJSON (`{ signal: [...] }` or `{ reg: [...] }`, including unquoted JS object keys and single quotes).",
     },
     SelectionGuideEntry {
-        intent_or_variant: "ASCII & Unicode box-and-arrow diagrams (`svgbob` / `bob`)",
         chart_type: "svgbob",
+        category: "diagram",
+        best_used_for: "Turning ASCII or Unicode box-and-arrow diagrams (`+--+`, `--->`, diamonds, cylinders, bridges) directly into clean vector SVG diagrams.",
+        prefer_alternatives_when: "Use structured DSLs (`mermaid`, `d2`, `dot`) when authoring diagrams from scratch rather than preserving an ASCII layout.",
+        primary_data_keys: &["source"],
         key_options: &["source", "theme", "font_family", "sketch"],
         note: "Converts ASCII boxes, Unicode box-drawing characters, intersections, and arrows into smooth crisp SVG paths.",
     },
 ];
+
+pub(crate) const DISAMBIGUATION_RULES: &[DisambiguationRule] = &[
+    DisambiguationRule {
+        topic: "Core JSON charts vs mermaid chart adapters",
+        chart_types: &[
+            "mermaid", "pie", "gantt", "sankey", "radar", "treemap", "timeline", "bar", "line",
+        ],
+        rule: "`mermaid` supports lightweight `pie`, `gantt`, `sankey-beta`, `radar-beta`, `treemap-beta`, `timeline`, and `xychart-beta` syntax for quick Markdown portability. Prefer the dedicated core JSON charts (`pie`, `gantt`, `sankey`, `radar`, `treemap`, `timeline`, `bar`, `line`) whenever structured JSON validation, dual axes, tooltips, formatters, custom margins, themes, or `MultiChart` alignment are needed.",
+    },
+    DisambiguationRule {
+        topic: "KPIs",
+        chart_types: &["stat", "bullet", "gauge"],
+        rule: "Use `stat` for executive card grids with deltas + sparklines; `bullet` for compact target + qualitative-band comparisons across many metrics; `gauge` for dial/progress-ring metaphors (1-3 metrics max).",
+    },
+    DisambiguationRule {
+        topic: "Hierarchies",
+        chart_types: &["treemap", "sunburst", "tree"],
+        rule: "Use `treemap` for area-proportional leaf comparisons; `sunburst` when ring depth matters; `tree` for parent-child link structure without quantitative areas.",
+    },
+    DisambiguationRule {
+        topic: "Flows & networks",
+        chart_types: &["sankey", "chord", "graph", "lines"],
+        rule: "Use `sankey` for left-to-right acyclic staged volumes; `chord` for bidirectional flows between members of one group; `graph` for general undirected/clustered topology; `lines` for spatial (`from` -> `to`) routes.",
+    },
+    DisambiguationRule {
+        topic: "Distributions",
+        chart_types: &["histogram", "box_plot", "scatter"],
+        rule: "Use `histogram` to inspect the shape/bins of a continuous sample; `box_plot` (or `box_style: \"violin\"`) to compare summaries across multiple categories; `scatter` (with `regression`, `marginal`, `contour`) for relationships between two continuous variables.",
+    },
+    DisambiguationRule {
+        topic: "Bars",
+        chart_types: &["bar", "horizontal_bar", "waterfall", "polar_bar"],
+        rule: "Use `horizontal_bar` when category names are long or ranked; `waterfall` when bars represent cumulative running sums; `polar_bar` for radial/cyclical data; `bar` (including `lollipop` / `dumbbell` / `stack_percent`) for standard discrete comparisons.",
+    },
+    DisambiguationRule {
+        topic: "Diagrams",
+        chart_types: &[
+            "mermaid", "d2", "c4", "dot", "dbml", "plantuml", "wavedrom", "svgbob",
+        ],
+        rule: "Prefer `mermaid` as the default diagram language (widest coverage); switch to `d2` for nested infra/cloud containers with `sql_table`, `c4` for Structurizr/C4 architecture views, `dot` for Graphviz rank/port/undirected layout, `dbml` for DBML database schemas, `plantuml` for existing `@startuml` specs, `wavedrom` for hardware waveforms/registers, and `svgbob` for ASCII-art diagrams.",
+    },
+];
+
+fn selection_guide_for(chart_type: &str) -> Option<&'static SelectionGuideEntry> {
+    CHART_SELECTION_GUIDE
+        .iter()
+        .find(|entry| entry.chart_type == chart_type)
+}
+
+fn disambiguation_rules_for(chart_type: &str) -> Vec<&'static DisambiguationRule> {
+    DISAMBIGUATION_RULES
+        .iter()
+        .filter(|rule| rule.chart_types.contains(&chart_type))
+        .collect()
+}
+
+pub(crate) fn diagram_source_limit(
+    lang: charts_rs::DiagramLanguage,
+    limits: &RenderLimits,
+) -> (&'static str, usize) {
+    match lang {
+        charts_rs::DiagramLanguage::Mermaid => ("max_mermaid_source", limits.max_mermaid_source),
+        charts_rs::DiagramLanguage::Dot => ("max_dot_source", limits.max_dot_source),
+        charts_rs::DiagramLanguage::Dbml => ("max_dbml_source", limits.max_dbml_source),
+        charts_rs::DiagramLanguage::WaveDrom => ("max_wavedrom_source", limits.max_wavedrom_source),
+        charts_rs::DiagramLanguage::Svgbob => ("max_svgbob_source", limits.max_svgbob_source),
+        charts_rs::DiagramLanguage::PlantUml => ("max_plantuml_source", limits.max_plantuml_source),
+        charts_rs::DiagramLanguage::C4 => ("max_c4_source", limits.max_c4_source),
+        charts_rs::DiagramLanguage::D2 => ("max_d2_source", limits.max_d2_source),
+        _ => ("max_diagram_source", limits.max_diagram_source),
+    }
+}
 
 pub(crate) fn sorted_themes() -> Vec<String> {
     let mut themes = charts_rs::list_theme_name();
@@ -883,7 +1195,11 @@ fn build_list_chart_types_payload() -> Value {
         "chart_types": charts_rs::chart_catalog(),
         "diagram_languages": diagram_langs,
         "source_formats": source_formats,
+        "selection_principle": CHART_SELECTION_PRINCIPLE,
+        "common_enhancements": COMMON_ENHANCEMENTS_NOTE,
         "selection_and_variant_guide": CHART_SELECTION_GUIDE,
+        "disambiguation_rules": DISAMBIGUATION_RULES,
+        "self_correction_loop": "Call validate_chart (or validate_diagram) -> apply returned suggestion / expected / line fixes -> retry render_chart (or render_diagram).",
         "runtime": {
             "themes": themes,
             "fonts": fonts,
@@ -969,6 +1285,13 @@ fn build_enriched_schema(
     });
 
     if let Some(obj) = payload.as_object_mut() {
+        if let Some(guide) = selection_guide_for(name) {
+            obj.insert("selection_guide".to_string(), json!(guide));
+        }
+        let rules = disambiguation_rules_for(name);
+        if !rules.is_empty() {
+            obj.insert("disambiguation_rules".to_string(), json!(rules));
+        }
         if matches!(name, "map" | "lines") {
             obj.insert("registered_maps".to_string(), json!(registered_maps));
         }
@@ -1243,6 +1566,12 @@ fn static_resources() -> Vec<Resource> {
                 "Supported diagrams, aliases, unsupported diagrams, v11 shapes, init config keys, and limitations.",
             )
             .with_mime_type("application/json"),
+        Resource::new("charts://selection-guide", "selection_guide")
+            .with_title("Chart Selection & Disambiguation Guide")
+            .with_description(
+                "Selection principle, all 32 core chart types + 8 diagram DSLs with alternatives, primary data keys, cross-chart options, and 7 disambiguation rules.",
+            )
+            .with_mime_type("application/json"),
         Resource::new("charts://llms.txt", "llms_txt")
             .with_title("Service LLM Guide (llms.txt)")
             .with_description(
@@ -1285,6 +1614,7 @@ fn static_resource_cache_key(uri: &str) -> Option<&'static str> {
         "charts://diagrams" => Some("charts://diagrams"),
         "charts://sources" => Some("charts://sources"),
         "charts://mermaid/capabilities" => Some("charts://mermaid/capabilities"),
+        "charts://selection-guide" => Some("charts://selection-guide"),
         _ => None,
     }
 }
@@ -1361,6 +1691,23 @@ fn read_resource_value(uri: &str) -> Result<Value, ErrorData> {
                 "allow_links_default": false,
             }))
         }
+        "charts://selection-guide" => {
+            let core_charts: Vec<&SelectionGuideEntry> = CHART_SELECTION_GUIDE
+                .iter()
+                .filter(|entry| entry.category == "core")
+                .collect();
+            let diagram_languages: Vec<&SelectionGuideEntry> = CHART_SELECTION_GUIDE
+                .iter()
+                .filter(|entry| entry.category == "diagram")
+                .collect();
+            Ok(json!({
+                "selection_principle": CHART_SELECTION_PRINCIPLE,
+                "common_enhancements": COMMON_ENHANCEMENTS_NOTE,
+                "core_charts": core_charts,
+                "diagram_languages": diagram_languages,
+                "disambiguation_rules": DISAMBIGUATION_RULES,
+            }))
+        }
         _ if uri.starts_with("charts://examples/mermaid/") => {
             let diagram = &uri["charts://examples/mermaid/".len()..];
             let Some(item) = examples::example_for_mermaid_diagram(diagram) else {
@@ -1409,7 +1756,7 @@ pub struct ChartServer;
 #[tool_router]
 impl ChartServer {
     #[tool(
-        description = "List all 40 supported chart types (31 core charts + `multi` + 8 diagram languages: `mermaid`, `dot`, `dbml`, `wavedrom`, `svgbob`, `plantuml`, `c4`, `d2`), 10 source-format transpilers, selection/variant guides, live themes, loaded fonts, registered GeoJSON maps, and RenderLimits.",
+        description = "List all 40 supported chart types (31 core charts + `multi` + 8 diagram languages: `mermaid`, `dot`, `dbml`, `wavedrom`, `svgbob`, `plantuml`, `c4`, `d2`), 10 source-format transpilers, selection principle, 40-type selection & alternative guide, 7 disambiguation rules, self-correction loop, live themes, loaded fonts, registered GeoJSON maps, and RenderLimits.",
         annotations(
             title = "List chart types",
             read_only_hint = true,
@@ -1435,7 +1782,7 @@ impl ChartServer {
     }
 
     #[tool(
-        description = "Get the Draft 2020-12 JSON Schema (`essential` or `full`), runtime theme/font/map enums, and verified examples for any of the 40 chart types. Includes `diagram_capabilities` for diagram languages and all 24 canonical Mermaid examples (plus `diagram_type` filter) when `chart_type: \"mermaid\"`.",
+        description = "Get the Draft 2020-12 JSON Schema (`essential` or `full`), runtime theme/font/map enums, per-type `selection_guide` / `disambiguation_rules`, and verified examples for any of the 40 chart types. Includes `diagram_capabilities` for diagram languages and all 24 canonical Mermaid examples (plus `diagram_type` filter) when `chart_type: \"mermaid\"`.",
         annotations(
             title = "Get chart schema",
             read_only_hint = true,
@@ -1574,7 +1921,8 @@ impl ChartServer {
             .filter_map(|issue| serde_json::to_value(issue).ok())
             .collect();
         let mut valid = validation.valid;
-        if params.source.len() > limits.max_diagram_source {
+        let (limit_field, max_source_bytes) = diagram_source_limit(lang, &limits);
+        if params.source.len() > max_source_bytes {
             valid = false;
             issues.insert(
                 0,
@@ -1583,14 +1931,12 @@ impl ChartServer {
                     "code": "limit_exceeded",
                     "line": Value::Null,
                     "message": format!(
-                        "{} source ({} bytes) exceeds max_diagram_source ({})",
+                        "{} source ({} bytes) exceeds {limit_field} ({max_source_bytes})",
                         lang.as_str(),
                         params.source.len(),
-                        limits.max_diagram_source
                     ),
                     "suggestion": format!(
-                        "reduce source size to <= {} bytes or increase limits.maxDiagramSource",
-                        limits.max_diagram_source
+                        "reduce source size to <= {max_source_bytes} bytes or increase {limit_field}"
                     ),
                 }),
             );
@@ -1692,7 +2038,7 @@ impl ChartServer {
     }
 
     #[tool(
-        description = "Deterministically transpile 10 structured engineering formats (`sql_ddl`, `markdown_outline`, `json`, `open_api`, `json_schema`, `graphql_sdl`, `protobuf`, `cargo_metadata`, `go_mod_graph`, `package_lock`) into Mermaid or Graphviz DOT source text, optionally rendering to PNG/JPEG/WebP/SVG (`render: true`).",
+        description = "Deterministically transpile 10 structured engineering formats (`sql_ddl`, `markdown_outline`, `json`, `open_api`, `json_schema`, `graphql_sdl`, `protobuf`, `cargo_metadata`, `go_mod_graph`, `package_lock`) into Mermaid or Graphviz DOT source text, optionally rendering to PNG/JPEG/WebP/SVG (`render: true`, with optional `compact` and `sketch`).",
         annotations(
             title = "Convert structured source to diagram",
             read_only_hint = true,
@@ -1753,6 +2099,12 @@ impl ChartServer {
         }
         if let Some(title) = params.title_text {
             options.insert("title_text".to_string(), Value::String(title));
+        }
+        if let Some(compact) = params.compact {
+            options.insert("compact".to_string(), Value::Bool(compact));
+        }
+        if let Some(sketch) = params.sketch {
+            options.insert("sketch".to_string(), Value::Bool(sketch));
         }
 
         let mut res = render_validated_options(
@@ -1916,6 +2268,95 @@ mod tests {
     }
 
     #[test]
+    fn selection_guide_covers_all_chart_types_and_valid_disambiguation_rules() {
+        let mut expected: Vec<&'static str> = charts_rs::list_chart_types().to_vec();
+        expected.sort_unstable();
+
+        let mut actual: Vec<&'static str> = CHART_SELECTION_GUIDE
+            .iter()
+            .map(|entry| entry.chart_type)
+            .collect();
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
+
+        let core_count = CHART_SELECTION_GUIDE
+            .iter()
+            .filter(|entry| entry.category == "core")
+            .count();
+        let diagram_count = CHART_SELECTION_GUIDE
+            .iter()
+            .filter(|entry| entry.category == "diagram")
+            .count();
+        assert_eq!(core_count, 32);
+        assert_eq!(diagram_count, 8);
+
+        for entry in CHART_SELECTION_GUIDE {
+            assert!(!entry.best_used_for.is_empty());
+            assert!(!entry.prefer_alternatives_when.is_empty());
+            assert!(!entry.primary_data_keys.is_empty());
+        }
+
+        assert_eq!(DISAMBIGUATION_RULES.len(), 7);
+        for rule in DISAMBIGUATION_RULES {
+            assert!(!rule.topic.is_empty());
+            assert!(!rule.rule.is_empty());
+            assert!(!rule.chart_types.is_empty());
+            for ty in rule.chart_types {
+                assert!(
+                    expected.contains(ty),
+                    "unknown chart type `{ty}` in disambiguation rule `{}`",
+                    rule.topic
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn diagram_source_limit_maps_every_language_to_its_limit_field() {
+        let mut limits = RenderLimits::default();
+        limits.max_mermaid_source = 101;
+        limits.max_dot_source = 102;
+        limits.max_dbml_source = 103;
+        limits.max_wavedrom_source = 104;
+        limits.max_svgbob_source = 105;
+        limits.max_plantuml_source = 106;
+        limits.max_c4_source = 107;
+        limits.max_d2_source = 108;
+        assert_eq!(
+            diagram_source_limit(charts_rs::DiagramLanguage::Mermaid, &limits),
+            ("max_mermaid_source", 101)
+        );
+        assert_eq!(
+            diagram_source_limit(charts_rs::DiagramLanguage::Dot, &limits),
+            ("max_dot_source", 102)
+        );
+        assert_eq!(
+            diagram_source_limit(charts_rs::DiagramLanguage::Dbml, &limits),
+            ("max_dbml_source", 103)
+        );
+        assert_eq!(
+            diagram_source_limit(charts_rs::DiagramLanguage::WaveDrom, &limits),
+            ("max_wavedrom_source", 104)
+        );
+        assert_eq!(
+            diagram_source_limit(charts_rs::DiagramLanguage::Svgbob, &limits),
+            ("max_svgbob_source", 105)
+        );
+        assert_eq!(
+            diagram_source_limit(charts_rs::DiagramLanguage::PlantUml, &limits),
+            ("max_plantuml_source", 106)
+        );
+        assert_eq!(
+            diagram_source_limit(charts_rs::DiagramLanguage::C4, &limits),
+            ("max_c4_source", 107)
+        );
+        assert_eq!(
+            diagram_source_limit(charts_rs::DiagramLanguage::D2, &limits),
+            ("max_d2_source", 108)
+        );
+    }
+
+    #[test]
     fn list_chart_types_and_schemas_provide_complete_context() {
         let catalog_payload = build_list_chart_types_payload();
         assert_eq!(
@@ -1934,10 +2375,25 @@ mod tests {
             10
         );
         assert!(
-            !catalog_payload["selection_and_variant_guide"]
+            catalog_payload["selection_principle"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+        assert!(catalog_payload["common_enhancements"].is_string());
+        assert!(catalog_payload["self_correction_loop"].is_string());
+        assert_eq!(
+            catalog_payload["selection_and_variant_guide"]
                 .as_array()
                 .unwrap()
-                .is_empty()
+                .len(),
+            40
+        );
+        assert_eq!(
+            catalog_payload["disambiguation_rules"]
+                .as_array()
+                .unwrap()
+                .len(),
+            7
         );
         assert!(
             catalog_payload["runtime"]["themes"]
@@ -1982,10 +2438,22 @@ mod tests {
                 "missing examples for {:?}",
                 new_type
             );
+            assert_eq!(schema["selection_guide"]["chart_type"], new_type.as_str());
             if is_diagram_chart_type(new_type.as_str()) {
                 assert!(schema["diagram_capabilities"].is_object());
             }
         }
+        let gauge_full = build_enriched_schema(ChartType::Gauge, SchemaLevel::Full, None).unwrap();
+        assert_eq!(gauge_full["selection_guide"]["chart_type"], "gauge");
+        assert!(
+            gauge_full["disambiguation_rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["topic"] == "KPIs")
+        );
+        assert!(gauge_full["schema"]["properties"]["value_precision"].is_object());
+
         let dot_schema =
             build_enriched_schema(ChartType::Dot, SchemaLevel::Essential, None).unwrap();
         assert_eq!(dot_schema["dot_capabilities"]["allow_links_default"], false);
@@ -2007,6 +2475,13 @@ mod tests {
 
         let mermaid_all =
             build_enriched_schema(ChartType::Mermaid, SchemaLevel::Essential, None).unwrap();
+        let mermaid_rules = mermaid_all["disambiguation_rules"].as_array().unwrap();
+        assert!(
+            mermaid_rules
+                .iter()
+                .any(|r| r["topic"] == "Core JSON charts vs mermaid chart adapters")
+        );
+        assert!(mermaid_rules.iter().any(|r| r["topic"] == "Diagrams"));
         assert_eq!(
             mermaid_all["examples"].as_array().unwrap().len(),
             examples::all_mermaid_examples().len()
@@ -2373,6 +2848,8 @@ mod tests {
                 title_text: None,
                 format: ImageFormat::Png,
                 scale: None,
+                compact: None,
+                sketch: None,
             }))
             .await
             .unwrap();
@@ -2392,6 +2869,8 @@ mod tests {
                 title_text: None,
                 format: ImageFormat::Png,
                 scale: Some(2.0),
+                compact: None,
+                sketch: None,
             }))
             .await
             .unwrap();
@@ -2404,11 +2883,35 @@ mod tests {
                 .filter_map(|c| c.as_text())
                 .any(|t| t.text.contains("erDiagram"))
         );
+
+        let conv_sketch_svg = server
+            .convert_source(Parameters(ConvertSourceParams {
+                source_format: SourceFormatParam::SqlDdl,
+                input: sql.to_string(),
+                render: Some(true),
+                theme: None,
+                font_family: None,
+                title_text: None,
+                format: ImageFormat::Svg,
+                scale: None,
+                compact: Some(true),
+                sketch: Some(true),
+            }))
+            .await
+            .unwrap();
+        assert_ne!(conv_sketch_svg.is_error, Some(true));
+        assert!(
+            conv_sketch_svg.content[0]
+                .as_text()
+                .unwrap()
+                .text
+                .contains("<svg")
+        );
     }
 
     #[test]
     fn mcp_resources_cover_all_uris_and_return_not_found() {
-        assert_eq!(static_resources().len(), 8);
+        assert_eq!(static_resources().len(), 9);
         assert_eq!(static_resource_templates().len(), 2);
 
         for uri in ["charts://llms.txt", "charts://llms-full.txt"] {
@@ -2425,6 +2928,7 @@ mod tests {
             "charts://diagrams",
             "charts://sources",
             "charts://mermaid/capabilities",
+            "charts://selection-guide",
             "charts://examples/bar",
             "charts://examples/dot",
             "charts://examples/c4",
@@ -2449,6 +2953,20 @@ mod tests {
             let val: Value = serde_json::from_str(&body).unwrap();
             assert!(val.is_object());
         }
+
+        let (guide_body, _) = read_resource_content("charts://selection-guide").unwrap();
+        let guide_val: Value = serde_json::from_str(&guide_body).unwrap();
+        assert!(
+            guide_val["selection_principle"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+        assert_eq!(guide_val["core_charts"].as_array().unwrap().len(), 32);
+        assert_eq!(guide_val["diagram_languages"].as_array().unwrap().len(), 8);
+        assert_eq!(
+            guide_val["disambiguation_rules"].as_array().unwrap().len(),
+            7
+        );
 
         let empty_type = read_resource_content("charts://examples/");
         assert!(empty_type.is_err());

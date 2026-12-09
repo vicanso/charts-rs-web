@@ -30,6 +30,9 @@ impl From<charts_rs::Error> for HttpError {
             charts_rs::Error::Mermaid { .. } => "mermaid",
             charts_rs::Error::Dot { .. } => "dot",
             charts_rs::Error::Diagram { language, .. } => language,
+            charts_rs::Error::Size { .. }
+            | charts_rs::Error::Raw { .. }
+            | charts_rs::Error::Parse { .. } => "charts_encoder",
             _ => "charts",
         };
         HttpError {

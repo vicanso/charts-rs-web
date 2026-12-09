@@ -466,11 +466,12 @@ dependencies = [
 
 [[package]]
 name = "charts-rs"
-version = "2.6.0"
+version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "55ff9a577efcff37d5359584fb666d6b232ccc523bcfe45be1af452b80bf7f07"
+checksum = "aea5a698b0cc7ed71565b01ca6be0ab982017a6cf881e7a9e7178c989baf9456"
 dependencies = [
  "arc-swap",
+ "resvg",
  "serde",
  "serde_json",
  "ttf-parser",
@@ -501,7 +502,6 @@ dependencies = [
  "parking_lot",
  "png",
  "redis",
- "resvg",
  "rmcp",
  "rust-embed",
  "rustls",
@@ -1159,7 +1159,6 @@ checksum = "2660c5e9157bf76d2db1294e4a9feba604ef610819a3b591088d0d8392a3290f"
 dependencies = [
  "fontconfig-parser",
  "log",
- "memmap2",
  "slotmap",
  "tinyvec",
 ]
@@ -1956,15 +1955,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
-name = "memmap2"
-version = "0.9.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b0ca1155a9ecc25aa12e8313a119f32edf0255fea2f44839c4ac0a12b2ac157"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "mimalloc"
 version = "0.1.52"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2710,15 +2700,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77bb4b284cf8a5c8ae721594af53387fb755d2196fddb32b2acfb4fa9251fa0c"
 dependencies = [
  "bytemuck",
- "gif",
- "image-webp",
  "log",
  "pico-args",
  "rgb",
  "svgtypes",
  "tiny-skia",
  "usvg",
- "zune-jpeg",
 ]
 
 [[package]]
@@ -4051,7 +4038,6 @@ checksum = "bdb896f04730b97805bbc3191fc57e4bf03face0f14577dd42e783c4d8c98802"
 dependencies = [
  "base64 0.23.1",
  "data-url",
- "flate2",
  "fontdb",
  "harfrust",
  "imagesize",

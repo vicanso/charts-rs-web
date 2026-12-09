@@ -16,7 +16,7 @@ axum = "0.8.9"
 axum-client-ip = "1.3.1"
 base64 = "0.23.1"
 brotli = "9.0.0"
-charts-rs = { version = "2.6.0", features = ["mermaid", "dot", "dbml", "wavedrom", "svgbob", "plantuml", "c4", "d2", "sources"] }
+charts-rs = { version = "2.6.1", features = ["raster", "mermaid", "dot", "dbml", "wavedrom", "svgbob", "plantuml", "c4", "d2", "sources"] }
 chrono = "0.4.45"
 color_quant = "2.0.0"
 config = { version = "0.15.27", features = ["yaml"] }
@@ -39,7 +39,6 @@ redis = { version = "1.8.3", default-features = false, features = [
     "connection-manager",
     "cluster-async",
 ], optional = true }
-resvg = "0.50.0"
 rmcp = { version = "3.11.0", features = ["transport-streamable-http-server"] }
 rust-embed = { version = "8.14.0", features = ["mime-guess", "compression"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"], optional = true }

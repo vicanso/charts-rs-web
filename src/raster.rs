@@ -1,4 +1,3 @@
-use crate::cache;
 use crate::error::{HttpError, HttpResult};
 use image::codecs::avif::AvifEncoder;
 use image::codecs::jpeg::JpegEncoder;
@@ -6,12 +5,8 @@ use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 #[cfg(test)]
 use image::load;
 use image::{ExtendedColorType, ImageEncoder, ImageFormat};
-use parking_lot::{Mutex, RwLock};
-use resvg::tiny_skia;
-use resvg::usvg::{self, fontdb};
 use snafu::{ResultExt, Snafu};
 use std::io::Cursor;
-use std::sync::{Arc, OnceLock};
 
 pub const DEFAULT_JPEG_QUALITY: u8 = 92;
 pub const DEFAULT_AVIF_QUALITY: u8 = 90;
@@ -40,98 +35,12 @@ impl From<ImageError> for HttpError {
     }
 }
 
-static CUSTOM_FONTS: OnceLock<Mutex<Vec<Arc<Vec<u8>>>>> = OnceLock::new();
-static RASTER_FONTDB: OnceLock<RwLock<Arc<fontdb::Database>>> = OnceLock::new();
-
-fn build_raster_fontdb(custom_fonts: &[Arc<Vec<u8>>]) -> Arc<fontdb::Database> {
-    let mut db = fontdb::Database::new();
-    let default_src: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(charts_rs::DEFAULT_FONT_DATA);
-    db.load_font_source(fontdb::Source::Binary(default_src));
-    for item in custom_fonts {
-        let src: Arc<dyn AsRef<[u8]> + Send + Sync> = item.clone();
-        db.load_font_source(fontdb::Source::Binary(src));
-    }
-    Arc::new(db)
-}
-
-fn raster_fontdb_lock() -> &'static RwLock<Arc<fontdb::Database>> {
-    RASTER_FONTDB.get_or_init(|| RwLock::new(build_raster_fontdb(&[])))
-}
-
-fn get_raster_fontdb() -> Arc<fontdb::Database> {
-    raster_fontdb_lock().read().clone()
-}
-
-/// Register custom font buffers for direct `resvg` rasterization and advance cache epoch.
-pub fn register_fonts(datas: &[&[u8]]) {
-    if datas.is_empty() {
-        return;
-    }
-    let fonts_lock = CUSTOM_FONTS.get_or_init(|| Mutex::new(Vec::new()));
-    let snapshot: Vec<Arc<Vec<u8>>> = {
-        let mut guard = fonts_lock.lock();
-        for data in datas {
-            guard.push(Arc::new((*data).to_vec()));
-        }
-        guard.clone()
-    };
-    let db = build_raster_fontdb(&snapshot);
-    *raster_fontdb_lock().write() = db;
-    cache::bump_runtime_epoch();
-}
-
-pub fn render_svg_to_pixmap(
-    svg: &str,
-    target_w: Option<u32>,
-    target_h: Option<u32>,
-) -> HttpResult<tiny_skia::Pixmap> {
-    let fontdb = get_raster_fontdb();
-    let tree = usvg::Tree::from_str(
-        svg,
-        &usvg::Options {
-            fontdb,
-            ..Default::default()
-        },
-    )
-    .map_err(|err| HttpError::new_with_category(&err.to_string(), "charts_encoder"))?;
-
-    let svg_size = tree.size().to_int_size();
-    let svg_w = svg_size.width();
-    let svg_h = svg_size.height();
-    if svg_w == 0 || svg_h == 0 {
-        return Err(HttpError::new_with_category(
-            &format!("invalid SVG dimensions: {svg_w}x{svg_h}"),
-            "charts_encoder",
-        ));
-    }
-
-    let (out_w, out_h, sx, sy) = match (target_w, target_h) {
-        (Some(w), Some(h)) => (w, h, w as f32 / svg_w as f32, h as f32 / svg_h as f32),
-        (Some(w), None) => {
-            let sx = w as f32 / svg_w as f32;
-            let h = (svg_h as f32 * sx).round() as u32;
-            (w, h, sx, sx)
-        }
-        (None, Some(h)) => {
-            let sy = h as f32 / svg_h as f32;
-            let w = (svg_w as f32 * sy).round() as u32;
-            (w, h, sy, sy)
-        }
-        (None, None) => (svg_w, svg_h, 1.0, 1.0),
-    };
-
-    let mut pixmap = tiny_skia::Pixmap::new(out_w, out_h).ok_or_else(|| {
-        HttpError::new_with_category(
-            &format!("failed to allocate pixmap of size {out_w}x{out_h}"),
-            "charts_encoder",
-        )
-    })?;
-    resvg::render(
-        &tree,
-        tiny_skia::Transform::from_scale(sx, sy),
-        &mut pixmap.as_mut(),
-    );
-    Ok(pixmap)
+fn rgba_expected_len(width: u32, height: u32, actual_len: usize) -> HttpResult<usize> {
+    (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .filter(|&len| actual_len >= len)
+        .ok_or_else(|| HttpError::new_with_category("invalid rgba buffer", "charts_encoder"))
 }
 
 pub fn encode_svg_png(
@@ -139,14 +48,8 @@ pub fn encode_svg_png(
     target_w: Option<u32>,
     target_h: Option<u32>,
 ) -> HttpResult<Vec<u8>> {
-    let pixmap = render_svg_to_pixmap(svg, target_w, target_h)?;
-    let (width, height) = (pixmap.width(), pixmap.height());
-    let data = pixmap.take();
-    let expected_len = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|px| px.checked_mul(4))
-        .filter(|&len| data.len() >= len)
-        .ok_or_else(|| HttpError::new_with_category("invalid pixmap buffer", "charts_encoder"))?;
+    let (width, height, data) = charts_rs::svg_to_rgba(svg, target_w, target_h)?;
+    let expected_len = rgba_expected_len(width, height, data.len())?;
 
     let mut buf = Vec::with_capacity((expected_len / 4).max(16 * 1024));
     PngEncoder::new_with_quality(&mut buf, CompressionType::Fast, FilterType::Sub)
@@ -167,11 +70,9 @@ pub fn encode_svg_webp(
     target_w: Option<u32>,
     target_h: Option<u32>,
 ) -> HttpResult<Vec<u8>> {
-    let pixmap = render_svg_to_pixmap(svg, target_w, target_h)?;
-    let (width, height) = (pixmap.width(), pixmap.height());
-    let data = pixmap.take();
+    let (width, height, data) = charts_rs::svg_to_rgba(svg, target_w, target_h)?;
     let rgba_image = image::RgbaImage::from_raw(width, height, data).ok_or_else(|| {
-        HttpError::new_with_category("invalid pixmap buffer for webp", "charts_encoder")
+        HttpError::new_with_category("invalid rgba buffer for webp", "charts_encoder")
     })?;
     let mut buf = Cursor::new(Vec::new());
     rgba_image
@@ -188,14 +89,8 @@ pub fn encode_svg_jpeg(
     target_h: Option<u32>,
     quality: u8,
 ) -> HttpResult<Vec<u8>> {
-    let pixmap = render_svg_to_pixmap(svg, target_w, target_h)?;
-    let (width, height) = (pixmap.width(), pixmap.height());
-    let data = pixmap.data();
-    let expected_len = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|px| px.checked_mul(4))
-        .filter(|&len| data.len() >= len)
-        .ok_or_else(|| HttpError::new_with_category("invalid pixmap buffer", "charts_encoder"))?;
+    let (width, height, data) = charts_rs::svg_to_rgba(svg, target_w, target_h)?;
+    let expected_len = rgba_expected_len(width, height, data.len())?;
 
     let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
     for px in data[..expected_len].as_chunks::<4>().0 {
@@ -222,14 +117,8 @@ pub fn encode_svg_avif(
     target_h: Option<u32>,
     quality: u8,
 ) -> HttpResult<Vec<u8>> {
-    let pixmap = render_svg_to_pixmap(svg, target_w, target_h)?;
-    let (width, height) = (pixmap.width(), pixmap.height());
-    let data = pixmap.data();
-    let expected_len = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|px| px.checked_mul(4))
-        .filter(|&len| data.len() >= len)
-        .ok_or_else(|| HttpError::new_with_category("invalid pixmap buffer", "charts_encoder"))?;
+    let (width, height, data) = charts_rs::svg_to_rgba(svg, target_w, target_h)?;
+    let expected_len = rgba_expected_len(width, height, data.len())?;
 
     let q = if quality == 0 {
         DEFAULT_AVIF_QUALITY
@@ -365,8 +254,6 @@ pub fn encode_svg_quantized_png(
     target_h: Option<u32>,
     quality: u8,
 ) -> HttpResult<Vec<u8>> {
-    let pixmap = render_svg_to_pixmap(svg, target_w, target_h)?;
-    let (width, height) = (pixmap.width(), pixmap.height());
-    let pixels = pixmap.data();
-    Ok(quantize_rgba_pixels(pixels, width, height, quality)?)
+    let (width, height, pixels) = charts_rs::svg_to_rgba(svg, target_w, target_h)?;
+    Ok(quantize_rgba_pixels(&pixels, width, height, quality)?)
 }

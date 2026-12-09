@@ -44,7 +44,7 @@ curl -sX POST 'http://127.0.0.1:5000/api/charts/short-links?format=png&scale=2' 
 所有图表 JSON 参数在渲染前均会执行严格校验：未知字段（带拼写相近提示）、类型错误、未知枚举或尺寸超限都会直接返回 HTTP `400` JSON `{ "message", "category", "code", "status", "extra" }`，不会静默忽略。
 
 - **`type`**（共 40 类，省略或为空时默认 `"bar"`）：`bar`、`horizontal_bar`、`line`、`pie`、`radar`、`scatter`、`candlestick`、`table`、`heatmap`、`funnel`、`waterfall`、`calendar`、`gauge`（别名 `guage`）、`treemap`、`box_plot`、`sunburst`、`sankey`、`tree`、`graph`、`parallel`、`theme_river`、`histogram`、`polar_bar`、`chord`、`gantt`、`stat`、`timeline`、`word_cloud`、`map`、`lines`、`bullet`、`multi`（别名 `multi_chart`），以及 8 种图语言：`mermaid`、`dot`（`graphviz`）、`c4`（`structurizr`）、`d2`、`dbml`、`plantuml`（`puml`、`plant_uml`）、`wavedrom`（`wave_drom`）、`svgbob`（`bob`）。
-- **`axis_precision`**：可选整数（`0`–`20`），控制 `y_axis_configs` 与 `parallel` 平行坐标轴刻度的小数位数。
+- **`axis_precision` / `value_precision`**：可选整数（`0`–`20`），分别控制 `y_axis_configs` / `parallel` 平行坐标轴刻度（`axis_precision`）以及 `gauge` 仪表盘指标数值（`value_precision`）的小数位数。
 - **`theme`**：支持 10 种内置主题：`light`、`dark`、`ant`、`vintage`、`shine`、`walden`、`westeros`、`chalk`、`grafana`、`shadcn`（以及通过 `CHARTS_THEME_<name>` 注册的自定义主题）。
 - **`scale`**：位图缩放倍率，范围 `1.0`–`4.0`（`svg` 会忽略）。HTTP API 默认 `1.0`，MCP 与 Web 工作台默认 `2.0`，缩放后像素边长仍受 `LIMITS_MAXCANVASSIDE` 限制。
 - **`quality`**：范围 `0`–`100`（默认 `0`）。对 **PNG**：`0` 保持无损 32-bit RGBA PNG，`1`–`100` 使用 NeuQuant 减色（64–256 色、deflate 1–9）；对 **JPEG / AVIF**：`0` 分别使用默认质量 `92` / `90`；**WebP** 为无损编码。
@@ -89,10 +89,10 @@ curl -sX POST 'http://127.0.0.1:5000/api/charts/short-links?format=png&scale=2' 
 
 ## MCP Server（`/mcp`）
 
-服务在 `/mcp` 提供无状态 Streamable HTTP MCP 接口，收敛为 7 个统一工具与 10 个资源/模板：
+服务在 `/mcp` 提供无状态 Streamable HTTP MCP 接口，收敛为 7 个统一工具与 11 个资源/模板：
 
 - **工具（7 个）**：`list_chart_types`、`get_chart_schema`（`essential` / `full`）、`validate_chart`、`render_chart`、`validate_diagram`、`render_diagram`、`convert_source`（MCP 位图输出默认 `png`、`scale: 2`）。
-- **资源与模板（10 个）**：`charts://themes`、`charts://fonts`、`charts://maps`、`charts://diagrams`、`charts://sources`、`charts://mermaid/capabilities`、`charts://llms.txt`、`charts://llms-full.txt`、`charts://examples/{type}`、`charts://examples/mermaid/{diagram}`。
+- **资源与模板（11 个）**：`charts://themes`、`charts://fonts`、`charts://maps`、`charts://diagrams`、`charts://sources`、`charts://mermaid/capabilities`、`charts://selection-guide`、`charts://llms.txt`、`charts://llms-full.txt`、`charts://examples/{type}`、`charts://examples/mermaid/{diagram}`。
 
 在 Claude Code 中或 `.mcp.json` 中接入：
 

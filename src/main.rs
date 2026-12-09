@@ -191,9 +191,8 @@ fn load_fonts(font_path: &str) {
         return;
     }
 
-    let arr: Vec<&[u8]> = font_buffers.iter().map(|item| item.as_slice()).collect();
-    charts_rs::add_fonts(&arr).unwrap();
-    raster::register_fonts(&arr);
+    charts_rs::add_font_buffers(font_buffers).unwrap();
+    cache::bump_runtime_epoch();
 }
 fn main() {
     init_logger();
