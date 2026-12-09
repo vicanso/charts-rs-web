@@ -1,7 +1,10 @@
 use axum::{Router, error_handling::HandleErrorLayer, middleware::from_fn};
 use axum_client_ip::ClientIpSource;
 use glob::glob;
+use mimalloc::MiMalloc;
+use std::collections::{BTreeSet, HashSet};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use std::{env, fs, str::FromStr};
@@ -11,9 +14,11 @@ use tower::ServiceBuilder;
 use tower_http::compression::CompressionLayer;
 use tower_http::compression::predicate::{NotForContentType, Predicate, SizeAbove};
 
-use tracing::Level;
-use tracing::info;
+use tracing::{Level, info, warn};
 use tracing_subscriber::FmtSubscriber;
+
+#[global_allocator]
+static GLOBAL: MiMalloc = MiMalloc;
 
 mod cache;
 mod config;
@@ -130,30 +135,62 @@ async fn run() {
     .unwrap();
 }
 
-fn load_fonts(dir: &str) {
-    let mut font_files = vec![];
+fn collect_font_files(font_path: &str) -> Vec<PathBuf> {
+    let mut font_files = BTreeSet::new();
+    let mut seen_canonical = HashSet::new();
 
-    let file_paths = [
-        format!(r#"{dir}/*.ttf"#),
-        format!(r#"{dir}/*.otf"#),
-        format!(r#"{dir}/**/*.ttf"#),
-        format!(r#"{dir}/**/*.otf"#),
-    ];
-    for file_path in file_paths.iter() {
-        for entry in glob(file_path)
-            .expect("Failed to read glob pattern")
-            .flatten()
-        {
-            font_files.push(entry)
+    for raw_dir in font_path.split(',') {
+        let trimmed = raw_dir.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let dir = trimmed.trim_end_matches(['/', '\\']);
+        let patterns = [
+            format!(r#"{dir}/*.ttf"#),
+            format!(r#"{dir}/*.otf"#),
+            format!(r#"{dir}/**/*.ttf"#),
+            format!(r#"{dir}/**/*.otf"#),
+        ];
+        for pattern in patterns {
+            let entries = match glob(&pattern) {
+                Ok(entries) => entries,
+                Err(err) => {
+                    warn!(pattern, error = %err, "invalid font glob pattern");
+                    continue;
+                }
+            };
+            for entry in entries.flatten() {
+                if !entry.is_file() {
+                    continue;
+                }
+                let canonical = fs::canonicalize(&entry).unwrap_or_else(|_| entry.clone());
+                if seen_canonical.insert(canonical) {
+                    font_files.insert(entry);
+                }
+            }
         }
     }
 
-    let mut font_buffers = vec![];
-    for item in font_files.iter() {
-        if let Ok(buf) = fs::read(item) {
-            font_buffers.push(buf);
+    font_files.into_iter().collect()
+}
+
+fn load_fonts(font_path: &str) {
+    let font_files = collect_font_files(font_path);
+    if font_files.is_empty() {
+        return;
+    }
+
+    let mut font_buffers = Vec::with_capacity(font_files.len());
+    for item in &font_files {
+        match fs::read(item) {
+            Ok(buf) => font_buffers.push(buf),
+            Err(err) => warn!(path = %item.display(), error = %err, "read font file fail"),
         }
     }
+    if font_buffers.is_empty() {
+        return;
+    }
+
     let arr: Vec<&[u8]> = font_buffers.iter().map(|item| item.as_slice()).collect();
     charts_rs::add_fonts(&arr).unwrap();
     raster::register_fonts(&arr);
@@ -162,9 +199,7 @@ fn main() {
     init_logger();
     if let Ok(font_path) = env::var("CHARTS_FONT_PATH") {
         info!(font_path, "loading fonts");
-        for item in font_path.split(',') {
-            load_fonts(item);
-        }
+        load_fonts(&font_path);
     }
     maps::init_builtin_maps();
     if let Ok(map_path) = env::var("CHARTS_MAP_PATH") {
@@ -213,4 +248,59 @@ fn main() {
         .build()
         .unwrap()
         .block_on(run());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::collect_font_files;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn collect_font_files_deduplicates_top_level_and_overlapping_paths() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "charts-rs-web-fonts-{}-{nanos}",
+            std::process::id()
+        ));
+        let _guard = TempDir(root.clone());
+
+        let sub = root.join("sub");
+        let dir_named_otf = root.join("not_a_file.otf");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(&dir_named_otf).unwrap();
+
+        let alpha = root.join("alpha.otf");
+        let beta = root.join("beta.ttf");
+        let nested = sub.join("nested.otf");
+        let ignored = root.join("ignored.txt");
+        fs::write(&alpha, b"otf").unwrap();
+        fs::write(&beta, b"ttf").unwrap();
+        fs::write(&nested, b"nested").unwrap();
+        fs::write(&ignored, b"txt").unwrap();
+
+        let font_path = format!(
+            "{}/, {}, {}, ",
+            root.display(),
+            sub.display(),
+            root.display()
+        );
+        let collected = collect_font_files(&font_path);
+
+        let mut expected = vec![alpha, beta, nested];
+        expected.sort();
+        assert_eq!(collected, expected);
+    }
 }

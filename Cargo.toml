@@ -16,7 +16,7 @@ axum = "0.8.9"
 axum-client-ip = "1.3.1"
 base64 = "0.23.1"
 brotli = "9.0.0"
-charts-rs = { version = "2.6.0", features = ["image-encoder", "mermaid", "dot", "dbml", "wavedrom", "svgbob", "plantuml", "c4", "d2", "sources"] }
+charts-rs = { version = "2.6.0", features = ["mermaid", "dot", "dbml", "wavedrom", "svgbob", "plantuml", "c4", "d2", "sources"] }
 chrono = "0.4.45"
 color_quant = "2.0.0"
 config = { version = "0.15.27", features = ["yaml"] }
@@ -26,6 +26,7 @@ getrandom = "0.4.3"
 hex = "0.4.3"
 http-body-util = "0.1.5"
 image = "0.25.10"
+mimalloc = "0.1.52"
 mime = "0.3.18"
 num_cpus = "1.17.0"
 once_cell = "1.21.4"
