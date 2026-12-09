@@ -86,13 +86,6 @@ impl APPConfig {
         }
         default_value
     }
-    /// 从配置中获取对应的值(usize)，优先从env获取，允许为0，解析失败时使用默认值
-    fn get_usize_value_allow_zero(&self, key: &str, default_value: usize) -> usize {
-        if let Ok(value) = self.get_value_from_env_first(key).trim().parse::<usize>() {
-            return value;
-        }
-        default_value
-    }
     /// 从配置中获取对应的值(u64)，优先从env获取，解析失败或为0时使用默认值
     fn get_u64_value_default(&self, key: &str, default_value: u64) -> u64 {
         if let Ok(value) = self.get_value_from_env_first(key).parse::<u64>()
@@ -238,29 +231,6 @@ fn load_render_limits() -> charts_rs::RenderLimits {
 pub fn must_new_render_limits() -> charts_rs::RenderLimits {
     static RENDER_LIMITS: OnceLock<charts_rs::RenderLimits> = OnceLock::new();
     RENDER_LIMITS.get_or_init(load_render_limits).clone()
-}
-
-pub const DEFAULT_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct CacheConfig {
-    pub max_bytes: usize,
-}
-
-fn load_cache_config() -> CacheConfig {
-    if let Ok(raw) = env::var("CACHE_MAX_BYTES")
-        && let Ok(parsed) = raw.trim().parse::<usize>()
-    {
-        return CacheConfig { max_bytes: parsed };
-    }
-    let config = must_new_config().set_prefix("cache");
-    let max_bytes = config.get_usize_value_allow_zero("maxBytes", DEFAULT_CACHE_MAX_BYTES);
-    CacheConfig { max_bytes }
-}
-
-pub fn must_new_cache_config() -> CacheConfig {
-    static CACHE_CONFIG: OnceLock<CacheConfig> = OnceLock::new();
-    *CACHE_CONFIG.get_or_init(load_cache_config)
 }
 
 #[derive(Debug, Clone, Default)]

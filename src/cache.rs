@@ -4,14 +4,10 @@ use axum::response::{IntoResponse, Response};
 use brotli::CompressorWriter;
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, VecDeque};
 use std::io::Write;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::config::must_new_cache_config;
 use crate::controller::FormatType;
 
 static RUNTIME_EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -97,180 +93,10 @@ pub fn short_link_key(id: &str, created_at: i64, format: FormatType, scale: f32)
     hasher.finalize().into()
 }
 
-/// Content-addressed key for normalized JSON options (used by MCP tools and short-link creation).
-pub fn value_render_key(
-    canonical_type: &str,
-    options_json: &[u8],
-    format: FormatType,
-    quality: u8,
-    scale: f32,
-) -> RenderKey {
-    let mut hasher = Sha256::new();
-    hasher.update(b"charts-rs-web:value:v1");
-    hasher.update(runtime_epoch().to_le_bytes());
-    hasher.update(current_utc_year().to_le_bytes());
-    hasher.update([format_code(format), quality]);
-    hasher.update(canonical_scale_bits(format, scale).to_le_bytes());
-    hasher.update((canonical_type.len() as u64).to_le_bytes());
-    hasher.update(canonical_type.as_bytes());
-    hasher.update(options_json);
-    hasher.finalize().into()
-}
-
 /// Build an ETag quoted hex header value from a digest slice (truncated to 16 hex chars).
 pub fn etag_from_digest(digest: &[u8]) -> HeaderValue {
     let tag = format!("\"{}\"", &hex::encode(digest)[..16.min(digest.len() * 2)]);
     HeaderValue::from_str(&tag).unwrap_or_else(|_| HeaderValue::from_static("\"0\""))
-}
-
-const CACHE_SHARDS: usize = 64;
-
-struct CacheEntry {
-    data: Bytes,
-    referenced: bool,
-}
-
-struct RenderShard {
-    budget_bytes: usize,
-    max_entry_bytes: usize,
-    used_bytes: usize,
-    entries: HashMap<RenderKey, CacheEntry>,
-    ring: VecDeque<RenderKey>,
-}
-
-impl RenderShard {
-    fn new(budget_bytes: usize) -> Self {
-        Self {
-            budget_bytes,
-            max_entry_bytes: budget_bytes / 2,
-            used_bytes: 0,
-            entries: HashMap::new(),
-            ring: VecDeque::new(),
-        }
-    }
-
-    fn get(&mut self, key: &RenderKey) -> Option<Bytes> {
-        let entry = self.entries.get_mut(key)?;
-        entry.referenced = true;
-        Some(entry.data.clone())
-    }
-
-    fn evict_until(&mut self, max_used: usize) {
-        while self.used_bytes > max_used {
-            let Some(candidate) = self.ring.pop_front() else {
-                break;
-            };
-            let should_evict = match self.entries.get_mut(&candidate) {
-                Some(entry) if entry.referenced => {
-                    entry.referenced = false;
-                    self.ring.push_back(candidate);
-                    false
-                }
-                Some(_) => true,
-                None => false,
-            };
-            if should_evict && let Some(removed) = self.entries.remove(&candidate) {
-                self.used_bytes = self.used_bytes.saturating_sub(removed.data.len());
-            }
-        }
-    }
-
-    fn insert(&mut self, key: RenderKey, data: Bytes) {
-        let new_len = data.len();
-        if self.budget_bytes == 0 || new_len > self.max_entry_bytes {
-            return;
-        }
-        if self.entries.contains_key(&key) {
-            let old_len = self
-                .entries
-                .get(&key)
-                .map(|entry| entry.data.len())
-                .unwrap_or(0);
-            if old_len + self.budget_bytes < new_len {
-                return;
-            }
-            if let Some(entry) = self.entries.get_mut(&key) {
-                entry.data = data;
-                entry.referenced = true;
-            }
-            self.used_bytes = self.used_bytes.saturating_sub(old_len) + new_len;
-            self.evict_until(self.budget_bytes);
-            return;
-        }
-        self.evict_until(self.budget_bytes.saturating_sub(new_len));
-        self.used_bytes += new_len;
-        self.entries.insert(
-            key,
-            CacheEntry {
-                data,
-                referenced: false,
-            },
-        );
-        self.ring.push_back(key);
-    }
-}
-
-/// Concurrent 64-shard CLOCK cache bounded strictly by total cached byte size.
-pub struct RenderCache {
-    enabled: bool,
-    shards: Box<[Mutex<RenderShard>]>,
-}
-
-impl RenderCache {
-    pub fn with_max_bytes(max_bytes: usize) -> Self {
-        if max_bytes == 0 {
-            let shards: Vec<Mutex<RenderShard>> = (0..CACHE_SHARDS)
-                .map(|_| Mutex::new(RenderShard::new(0)))
-                .collect();
-            return Self {
-                enabled: false,
-                shards: shards.into_boxed_slice(),
-            };
-        }
-        let per_shard = (max_bytes / CACHE_SHARDS).max(64 * 1024);
-        let shards: Vec<Mutex<RenderShard>> = (0..CACHE_SHARDS)
-            .map(|_| Mutex::new(RenderShard::new(per_shard)))
-            .collect();
-        Self {
-            enabled: true,
-            shards: shards.into_boxed_slice(),
-        }
-    }
-
-    #[inline]
-    pub fn is_enabled(&self) -> bool {
-        self.enabled
-    }
-
-    #[inline]
-    fn shard_index(key: &RenderKey) -> usize {
-        let low = u64::from_le_bytes([
-            key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7],
-        ]);
-        (low as usize) & (CACHE_SHARDS - 1)
-    }
-
-    pub fn get(&self, key: &RenderKey) -> Option<Bytes> {
-        if !self.enabled {
-            return None;
-        }
-        self.shards[Self::shard_index(key)].lock().get(key)
-    }
-
-    pub fn insert(&self, key: RenderKey, data: Bytes) {
-        if !self.enabled {
-            return;
-        }
-        self.shards[Self::shard_index(&key)]
-            .lock()
-            .insert(key, data);
-    }
-}
-
-/// Return the process-wide byte-bounded render cache configured from `CACHE_MAX_BYTES`.
-pub fn render_cache() -> &'static RenderCache {
-    static CACHE: OnceLock<RenderCache> = OnceLock::new();
-    CACHE.get_or_init(|| RenderCache::with_max_bytes(must_new_cache_config().max_bytes))
 }
 
 /// Check HTTP `If-None-Match` against a precomputed strong ETag header value.
@@ -488,22 +314,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn render_cache_respects_budget_eviction_and_zero_disable() {
-        let disabled = RenderCache::with_max_bytes(0);
-        let key = raw_request_key(FormatType::Svg, None, b"sample");
-        disabled.insert(key, Bytes::from_static(b"<svg/>"));
-        assert!(disabled.get(&key).is_none());
+    fn render_keys_and_etags_are_deterministic_and_svg_ignores_scale() {
+        let svg_a = raw_request_key(FormatType::Svg, None, b"sample");
+        let svg_b = raw_request_key(FormatType::Svg, Some(2.0), b"sample");
+        assert_eq!(etag_from_digest(&svg_a), etag_from_digest(&svg_b));
 
-        // Minimum shard budget clamps to 64 KiB when enabled.
-        let cache = RenderCache::with_max_bytes(64 * 1024 * CACHE_SHARDS);
-        let k1 = raw_request_key(FormatType::Png, Some(1.0), b"one");
-        let k2 = raw_request_key(FormatType::Png, Some(2.0), b"two");
-        let payload1 = Bytes::from(vec![b'a'; 20 * 1024]);
-        let payload2 = Bytes::from(vec![b'b'; 20 * 1024]);
-        cache.insert(k1, payload1.clone());
-        cache.insert(k2, payload2.clone());
-        assert_eq!(cache.get(&k1).as_ref(), Some(&payload1));
-        assert_eq!(cache.get(&k2).as_ref(), Some(&payload2));
+        let png_1x = raw_request_key(FormatType::Png, Some(1.0), b"sample");
+        let png_2x = raw_request_key(FormatType::Png, Some(2.0), b"sample");
+        assert_ne!(etag_from_digest(&png_1x), etag_from_digest(&png_2x));
+
+        let link_svg_1x = short_link_key("abc123", 1_700_000_000, FormatType::Svg, 1.0);
+        let link_svg_2x = short_link_key("abc123", 1_700_000_000, FormatType::Svg, 2.0);
+        assert_eq!(
+            etag_from_digest(&link_svg_1x),
+            etag_from_digest(&link_svg_2x)
+        );
+
+        let link_png_1x = short_link_key("abc123", 1_700_000_000, FormatType::Png, 1.0);
+        let link_png_2x = short_link_key("abc123", 1_700_000_000, FormatType::Png, 2.0);
+        assert_ne!(
+            etag_from_digest(&link_png_1x),
+            etag_from_digest(&link_png_2x)
+        );
     }
 
     #[test]

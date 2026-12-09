@@ -1452,28 +1452,8 @@ async fn render_validated_options_with_warnings(
         .map(|v| v.min(100) as u8)
         .unwrap_or(0);
 
-    let cache = cache::render_cache();
-    let (cache_key, json_for_render) = if cache.is_enabled() {
-        let json_bytes = serde_json::to_vec(&options).unwrap_or_default();
-        let key = cache::value_render_key(chart_type, &json_bytes, format, quality, scale);
-        if let Some(cached) = cache.get(&key) {
-            return Ok(CallToolResult::success(format_render_success_blocks(
-                chart_type, format, &cached, &warnings,
-            )));
-        }
-        (Some(key), String::from_utf8(json_bytes).ok())
-    } else {
-        (None, None)
-    };
-
-    let data = if matches!(format, FormatType::Svg)
-        && cache_key.is_some()
-        && json_for_render
-            .as_ref()
-            .is_some_and(|json_str| json_str.len() <= 16 * 1024)
-    {
-        let json_str = json_for_render.as_deref().unwrap_or_default();
-        let svg = charts_rs::render_chart_from_json_with_limits(chart_type, json_str, &limits)
+    let data = if matches!(format, FormatType::Svg) {
+        let svg = charts_rs::render_chart_from_value_with_limits(chart_type, &options, &limits)
             .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
         match encode_svg_owned(svg, format, quality, scale, &limits) {
             Ok(bytes) => bytes,
@@ -1481,15 +1461,8 @@ async fn render_validated_options_with_warnings(
         }
     } else {
         let rendered = tokio::task::spawn_blocking(move || {
-            let svg = match json_for_render {
-                Some(json_str) => {
-                    charts_rs::render_chart_from_json_with_limits(chart_type, &json_str, &limits)
-                }
-                None => {
-                    charts_rs::render_chart_from_value_with_limits(chart_type, &options, &limits)
-                }
-            }
-            .map_err(|e| e.to_string())?;
+            let svg = charts_rs::render_chart_from_value_with_limits(chart_type, &options, &limits)
+                .map_err(|e| e.to_string())?;
             encode_svg_owned(svg, format, quality, scale, &limits).map_err(|e| e.message)
         })
         .await;
@@ -1504,10 +1477,6 @@ async fn render_validated_options_with_warnings(
             }
         }
     };
-
-    if let Some(key) = cache_key {
-        cache.insert(key, data.clone());
-    }
 
     Ok(CallToolResult::success(format_render_success_blocks(
         chart_type, format, &data, &warnings,

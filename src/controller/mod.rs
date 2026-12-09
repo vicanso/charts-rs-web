@@ -77,7 +77,7 @@ struct ThumbsQuery {
     theme: Option<String>,
 }
 
-async fn preview(Query(params): Query<PrevieParams>) -> HttpResult<Response> {
+async fn preview(headers: HeaderMap, Query(params): Query<PrevieParams>) -> HttpResult<Response> {
     let format = match params
         .format
         .as_deref()
@@ -91,7 +91,31 @@ async fn preview(Query(params): Query<PrevieParams>) -> HttpResult<Response> {
         "jpeg" => FormatType::Jpeg,
         _ => FormatType::Svg,
     };
-    render(Bytes::from(params.opts.into_bytes()), format, params.scale).await
+    maps::init_builtin_maps();
+    let raw_bytes = Bytes::from(params.opts.into_bytes());
+    validate_render_input(&raw_bytes, params.scale)?;
+    let etag = cache::etag_from_digest(&cache::raw_request_key(format, params.scale, &raw_bytes));
+    let cache_control = HeaderValue::from_static("public, max-age=3600, s-maxage=86400");
+    if cache::matches_if_none_match(&headers, &etag) {
+        return Ok((
+            StatusCode::NOT_MODIFIED,
+            [(header::ETAG, etag), (header::CACHE_CONTROL, cache_control)],
+        )
+            .into_response());
+    }
+    let data = render_bytes(raw_bytes, format, params.scale).await?;
+    Ok((
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static(format.mime()),
+            ),
+            (header::CACHE_CONTROL, cache_control),
+            (header::ETAG, etag),
+        ],
+        data,
+    )
+        .into_response())
 }
 
 /// 读取http body
@@ -658,11 +682,7 @@ struct ChartEnvelope<'a> {
     scale: Option<serde_json::Value>,
 }
 
-async fn render(
-    params: Bytes,
-    format: FormatType,
-    query_scale: Option<f32>,
-) -> HttpResult<Response> {
+fn validate_render_input(params: &[u8], query_scale: Option<f32>) -> HttpResult<RenderLimits> {
     let limits = must_new_render_limits();
     if params.len() > limits.max_json_bytes {
         return Err(HttpError {
@@ -679,22 +699,31 @@ async fn render(
     if let Some(q) = query_scale {
         validate_scale(q)?;
     }
-    let cache = cache::render_cache();
-    let content_type = HeaderValue::from_static(format.mime());
-    if cache.is_enabled() {
-        let key = cache::raw_request_key(format, query_scale, &params);
-        if let Some(cached) = cache.get(&key) {
-            return Ok(([(header::CONTENT_TYPE, content_type)], cached).into_response());
-        }
-    }
+    Ok(limits)
+}
 
-    let data = if matches!(format, FormatType::Svg) && params.len() <= 16 * 1024 {
-        render_chart_with_scale(&params, format, query_scale)?
+async fn render_bytes(
+    params: Bytes,
+    format: FormatType,
+    query_scale: Option<f32>,
+) -> HttpResult<Bytes> {
+    validate_render_input(&params, query_scale)?;
+    if matches!(format, FormatType::Svg) && params.len() <= 16 * 1024 {
+        render_chart_with_scale(&params, format, query_scale)
     } else {
         tokio::task::spawn_blocking(move || render_chart_with_scale(&params, format, query_scale))
             .await
-            .map_err(|err| HttpError::new_with_category(&err.to_string(), "render_task"))??
-    };
+            .map_err(|err| HttpError::new_with_category(&err.to_string(), "render_task"))?
+    }
+}
+
+async fn render(
+    params: Bytes,
+    format: FormatType,
+    query_scale: Option<f32>,
+) -> HttpResult<Response> {
+    let content_type = HeaderValue::from_static(format.mime());
+    let data = render_bytes(params, format, query_scale).await?;
     Ok(([(header::CONTENT_TYPE, content_type)], data).into_response())
 }
 
@@ -709,36 +738,10 @@ pub fn render_chart_with_scale(
     format: FormatType,
     query_scale: Option<f32>,
 ) -> HttpResult<Bytes> {
-    let limits = must_new_render_limits();
-    if params.len() > limits.max_json_bytes {
-        return Err(HttpError {
-            message: format!(
-                "JSON payload ({} bytes) exceeds max_json_bytes ({})",
-                params.len(),
-                limits.max_json_bytes
-            ),
-            category: "charts".to_string(),
-            code: "limit_exceeded".to_string(),
-            ..Default::default()
-        });
-    }
-    if let Some(q) = query_scale {
-        validate_scale(q)?;
-    }
-
-    let cache = cache::render_cache();
-    let cache_key = if cache.is_enabled() {
-        let key = cache::raw_request_key(format, query_scale, params);
-        if let Some(cached) = cache.get(&key) {
-            return Ok(cached);
-        }
-        Some(key)
-    } else {
-        None
-    };
+    let limits = validate_render_input(params, query_scale)?;
 
     let json = std::string::String::from_utf8_lossy(params);
-    let data = match serde_json::from_str::<ChartEnvelope<'_>>(&json) {
+    match serde_json::from_str::<ChartEnvelope<'_>>(&json) {
         Ok(envelope)
             if envelope
                 .scale
@@ -756,7 +759,7 @@ pub fn render_chart_with_scale(
                 .unwrap_or(0);
             maps::init_builtin_maps();
             let svg = charts_rs::render_chart_from_json_with_limits(canonical, &json, &limits)?;
-            encode_svg_owned(svg, format, quality, scale, &limits)?
+            encode_svg_owned(svg, format, quality, scale, &limits)
         }
         _ => {
             let mut value: serde_json::Value = serde_json::from_str(&json)?;
@@ -772,14 +775,9 @@ pub fn render_chart_with_scale(
                 .and_then(|item| item.as_u64())
                 .map(|q| q.min(100) as u8)
                 .unwrap_or(0);
-            render_chart_value(&chart_type, &value, format, quality, scale, &limits)?
+            render_chart_value(&chart_type, &value, format, quality, scale, &limits)
         }
-    };
-
-    if let Some(key) = cache_key {
-        cache.insert(key, data.clone());
     }
-    Ok(data)
 }
 
 async fn chart_svg(Query(query): Query<ScaleQuery>, req: Request<Body>) -> HttpResult<Response> {
@@ -1062,7 +1060,7 @@ async fn create_short_link(
         .unwrap_or_default()
         .to_string();
     let value_for_render = value.clone();
-    let pre_rendered_svg = tokio::task::spawn_blocking(move || -> HttpResult<Option<Bytes>> {
+    tokio::task::spawn_blocking(move || -> HttpResult<()> {
         maps::init_builtin_maps();
         let canonical = normalize_chart_type(&chart_type);
         let issues =
@@ -1085,9 +1083,8 @@ async fn create_short_link(
             charts_rs::render_chart_from_value_with_limits(canonical, &value_for_render, &limits)?;
         if !matches!(format, FormatType::Svg) {
             resolve_scaled_dimensions(&svg, scale, &limits)?;
-            return Ok(None);
         }
-        Ok(Some(Bytes::from(svg)))
+        Ok(())
     })
     .await
     .map_err(|err| HttpError::new_with_category(&err.to_string(), "render_task"))??;
@@ -1095,10 +1092,6 @@ async fn create_short_link(
     let created = short_links
         .create(format.as_str(), scale, value, query.ttl)
         .await?;
-    if let Some(svg_bytes) = pre_rendered_svg {
-        let key = cache::short_link_key(&created.id, created.created_at, FormatType::Svg, scale);
-        cache::render_cache().insert(key, svg_bytes);
-    }
     let url = build_short_link_url(short_links.base_url(), &headers, &created.path);
 
     Ok(Json(CreateShortLinkResponse {
@@ -1162,13 +1155,16 @@ async fn preview_short_link(
         Some(s) => validate_scale(s)?,
         None => record.scale,
     };
-    let remaining_ttl = record
-        .expires_at
-        .map(|exp| (exp - Utc::now().timestamp()).clamp(1, 300))
-        .unwrap_or(300);
-    let cache_control = HeaderValue::from_str(&format!("public, max-age={remaining_ttl}"))
-        .unwrap_or_else(|_| HeaderValue::from_static("public, max-age=60"));
+    let cache_control = match record.expires_at {
+        None => HeaderValue::from_static("public, max-age=86400, s-maxage=604800, immutable"),
+        Some(exp) => {
+            let remaining_ttl = (exp - Utc::now().timestamp()).clamp(1, 86_400);
+            HeaderValue::from_str(&format!("public, max-age={remaining_ttl}"))
+                .unwrap_or_else(|_| HeaderValue::from_static("public, max-age=60"))
+        }
+    };
 
+    maps::init_builtin_maps();
     let cache_key = cache::short_link_key(id, record.created_at, format, scale);
     let etag = cache::etag_from_digest(&cache_key);
     if cache::matches_if_none_match(&headers, &etag) {
@@ -1179,34 +1175,27 @@ async fn preview_short_link(
             .into_response());
     }
 
-    let cache = cache::render_cache();
-    let data = if let Some(cached) = cache.get(&cache_key) {
-        cached
+    let render_fn = move || {
+        let limits = must_new_render_limits();
+        let chart_type = record
+            .options
+            .get("type")
+            .and_then(|item| item.as_str())
+            .unwrap_or_default();
+        let quality: u8 = record
+            .options
+            .get("quality")
+            .and_then(|item| item.as_u64())
+            .map(|q| q.min(100) as u8)
+            .unwrap_or(0);
+        render_chart_value(chart_type, &record.options, format, quality, scale, &limits)
+    };
+    let data = if matches!(format, FormatType::Svg) {
+        render_fn()?
     } else {
-        let render_fn = move || {
-            let limits = must_new_render_limits();
-            let chart_type = record
-                .options
-                .get("type")
-                .and_then(|item| item.as_str())
-                .unwrap_or_default();
-            let quality: u8 = record
-                .options
-                .get("quality")
-                .and_then(|item| item.as_u64())
-                .map(|q| q.min(100) as u8)
-                .unwrap_or(0);
-            render_chart_value(chart_type, &record.options, format, quality, scale, &limits)
-        };
-        let rendered = if matches!(format, FormatType::Svg) {
-            render_fn()?
-        } else {
-            tokio::task::spawn_blocking(render_fn)
-                .await
-                .map_err(|err| HttpError::new_with_category(&err.to_string(), "render_task"))??
-        };
-        cache.insert(cache_key, rendered.clone());
-        rendered
+        tokio::task::spawn_blocking(render_fn)
+            .await
+            .map_err(|err| HttpError::new_with_category(&err.to_string(), "render_task"))??
     };
 
     Ok((
@@ -1683,7 +1672,7 @@ mod tests {
         assert_eq!(svg_res.status(), StatusCode::OK);
         assert_eq!(
             svg_res.headers().get(header::CACHE_CONTROL).unwrap(),
-            "public, max-age=300"
+            "public, max-age=86400, s-maxage=604800, immutable"
         );
     }
 
@@ -2411,6 +2400,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(hit1.status(), StatusCode::OK);
+        assert_eq!(
+            hit1.headers().get(header::CACHE_CONTROL).unwrap(),
+            "public, max-age=1"
+        );
         let etag = hit1.headers().get(header::ETAG).unwrap().clone();
         let bytes1 = hit1.into_body().collect().await.unwrap().to_bytes();
         assert!(bytes1.starts_with(b"<svg"));
@@ -2449,8 +2442,69 @@ mod tests {
         Some((w, h))
     }
 
+    #[tokio::test]
+    async fn get_preview_sets_cache_control_and_handles_etag_304() {
+        use crate::config::ShortLinkConfig;
+        use crate::short_link::{MemoryStore, ShortLinkStore};
+        use tower::ServiceExt;
+
+        let store: Arc<dyn ShortLinkStore> = Arc::new(MemoryStore::new(8));
+        let svc = Arc::new(ShortLinkService::new(store, ShortLinkConfig::default()));
+        let app = new_router_with_short_links(svc);
+
+        let opts = r#"{"type":"bar","width":80,"height":48,"x_axis_data":["a","b"],"series_list":[{"name":"A","data":[1,3]}]}"#;
+        let uri = format!("/api/charts?opts={}&format=svg", urlencoding::encode(opts));
+
+        let res = app
+            .clone()
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers().get(header::CACHE_CONTROL).unwrap(),
+            "public, max-age=3600, s-maxage=86400"
+        );
+        let etag = res.headers().get(header::ETAG).unwrap().clone();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        assert!(bytes.starts_with(b"<svg"));
+
+        let res_304 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&uri)
+                    .header(header::IF_NONE_MATCH, etag.clone())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_304.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(res_304.headers().get(header::ETAG).unwrap(), &etag);
+        assert_eq!(
+            res_304.headers().get(header::CACHE_CONTROL).unwrap(),
+            "public, max-age=3600, s-maxage=86400"
+        );
+
+        let bad_scale_uri = format!(
+            "/api/charts?opts={}&format=png&scale=5",
+            urlencoding::encode(opts)
+        );
+        let bad_res = app
+            .oneshot(
+                Request::builder()
+                    .uri(&bad_scale_uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_res.status(), StatusCode::BAD_REQUEST);
+    }
+
     #[test]
-    fn direct_resvg_avif_webp_and_render_cache_consistency() {
+    fn direct_resvg_avif_webp_determinism() {
         let payload = br#"{"type":"bar","width":96,"height":64,"x_axis_data":["a","b"],"series_list":[{"name":"A","data":[2,5]}]}"#;
 
         let avif_1x =
@@ -2468,7 +2522,7 @@ mod tests {
         let img_webp = load(Cursor::new(&webp_2x), ImageFormat::WebP).expect("decode webp 2x");
         assert_eq!((img_webp.width(), img_webp.height()), (192, 128));
 
-        // Second identical calls hit render cache and match byte-for-byte.
+        // Repeated identical calls produce identical output bytes.
         let svg_a = render_chart_with_scale(payload, FormatType::Svg, None).expect("svg a");
         let svg_b = render_chart_with_scale(payload, FormatType::Svg, Some(2.0)).expect("svg b");
         assert_eq!(svg_a, svg_b);
