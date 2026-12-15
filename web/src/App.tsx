@@ -247,6 +247,7 @@ type GlyphKind =
   | "stat"
   | "timeline"
   | "wordcloud"
+  | "venn"
   | "table"
   | "multi";
 
@@ -704,6 +705,14 @@ function ChartGlyph({ kind, size = 16 }: { kind: GlyphKind; size?: number }) {
       return (
         <svg {...common}>
           <path d="M3.5 8h11M5 5h6M4.5 11h8M7 14h4" />
+        </svg>
+      );
+    case "venn":
+      return (
+        <svg {...common}>
+          <circle cx="6.8" cy="10.2" r="4" />
+          <circle cx="11.2" cy="10.2" r="4" />
+          <circle cx="9" cy="6.6" r="4" strokeOpacity="0.65" />
         </svg>
       );
     case "table":

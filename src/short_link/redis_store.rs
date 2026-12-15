@@ -178,7 +178,7 @@ impl ShortLinkStore for RedisStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
+    use jiff::Timestamp;
     use serde_json::json;
     use std::io::ErrorKind;
     use std::net::TcpListener;
@@ -288,7 +288,7 @@ mod tests {
         assert_eq!(store.backend_name(), "redis");
         assert!(store.supports_ttl());
 
-        let now = Utc::now().timestamp();
+        let now = Timestamp::now().as_second();
         let rec1 = ShortLinkRecord {
             format: "png".to_string(),
             scale: 2.0,

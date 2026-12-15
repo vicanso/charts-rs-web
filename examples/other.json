@@ -1353,6 +1353,33 @@
     }
   },
   {
+    "id": "vennChart",
+    "chart_type": "venn",
+    "label_zh": "韦恩图",
+    "label_en": "Venn diagram",
+    "short": "Venn",
+    "hint_zh": "集合交集与面积占比",
+    "hint_en": "Set intersections & proportional areas",
+    "glyph": "venn",
+    "options": {
+      "type": "venn",
+      "title_text": "Active Users by Platform (K)",
+      "sub_title_text": "Area-proportional 3-set overlap",
+      "proportional": true,
+      "label_show": true,
+      "fill_opacity": 0.35,
+      "data": [
+        {"sets": ["Web"], "value": 45},
+        {"sets": ["Mobile"], "value": 36},
+        {"sets": ["CLI"], "value": 24},
+        {"sets": ["Web", "Mobile"], "value": 14},
+        {"sets": ["Web", "CLI"], "value": 9},
+        {"sets": ["Mobile", "CLI"], "value": 6},
+        {"sets": ["Web", "Mobile", "CLI"], "value": 3}
+      ]
+    }
+  },
+  {
     "id": "multiGrid",
     "chart_type": "multi",
     "label_zh": "网格多图看板",

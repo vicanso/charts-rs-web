@@ -4,7 +4,7 @@ use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::Utc;
+use jiff::Timestamp;
 use http_body_util::BodyExt;
 use parking_lot::RwLock;
 use serde::Deserialize;
@@ -1158,7 +1158,7 @@ async fn preview_short_link(
     let cache_control = match record.expires_at {
         None => HeaderValue::from_static("public, max-age=86400, s-maxage=604800, immutable"),
         Some(exp) => {
-            let remaining_ttl = (exp - Utc::now().timestamp()).clamp(1, 86_400);
+            let remaining_ttl = (exp - Timestamp::now().as_second()).clamp(1, 86_400);
             HeaderValue::from_str(&format!("public, max-age={remaining_ttl}"))
                 .unwrap_or_else(|_| HeaderValue::from_static("public, max-age=60"))
         }

@@ -1,8 +1,9 @@
-#[cfg(feature = "mysql-store")]
-use chrono::NaiveDateTime;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde_json::Value;
 use std::time::Duration;
+use time::OffsetDateTime;
+#[cfg(feature = "mysql-store")]
+use time::PrimitiveDateTime;
 
 use crate::config::DatabaseConfig;
 use crate::short_link::{ShortLinkRecord, ShortLinkStore, SqlDialect, StoreFuture};
@@ -184,8 +185,10 @@ impl ShortLinkStore for SqlxStore {
         _ttl: Option<Duration>,
     ) -> StoreFuture<'a, Result<bool, String>> {
         Box::pin(async move {
-            let created_dt: DateTime<Utc> =
-                DateTime::from_timestamp(record.created_at, 0).unwrap_or_else(Utc::now);
+            let created_ts =
+                Timestamp::from_second(record.created_at).unwrap_or_else(|_| Timestamp::now());
+            let created_dt = OffsetDateTime::from_unix_timestamp(created_ts.as_second())
+                .unwrap_or(OffsetDateTime::UNIX_EPOCH);
 
             match &self.pool {
                 #[cfg(feature = "postgres-store")]
@@ -214,7 +217,7 @@ impl ShortLinkStore for SqlxStore {
                          VALUES (?, ?, ?, ?, ?)",
                         self.table_name
                     );
-                    let created_naive: NaiveDateTime = created_dt.naive_utc();
+                    let created_naive = PrimitiveDateTime::new(created_dt.date(), created_dt.time());
                     match sqlx::query(AssertSqlSafe(sql))
                         .bind(id)
                         .bind(&record.format)
@@ -247,7 +250,7 @@ impl ShortLinkStore for SqlxStore {
                          LIMIT 1",
                         self.table_name
                     );
-                    let row: Option<(String, f32, Json<Value>, DateTime<Utc>)> =
+                    let row: Option<(String, f32, Json<Value>, OffsetDateTime)> =
                         sqlx::query_as(AssertSqlSafe(sql))
                             .bind(id)
                             .fetch_optional(pool)
@@ -258,7 +261,7 @@ impl ShortLinkStore for SqlxStore {
                             format,
                             scale,
                             options: options.0,
-                            created_at: created_at.timestamp(),
+                            created_at: created_at.unix_timestamp(),
                             expires_at: None,
                         }),
                     )
@@ -272,7 +275,7 @@ impl ShortLinkStore for SqlxStore {
                          LIMIT 1",
                         self.table_name
                     );
-                    let row: Option<(String, f32, Json<Value>, NaiveDateTime)> =
+                    let row: Option<(String, f32, Json<Value>, PrimitiveDateTime)> =
                         sqlx::query_as(AssertSqlSafe(sql))
                             .bind(id)
                             .fetch_optional(pool)
@@ -283,7 +286,7 @@ impl ShortLinkStore for SqlxStore {
                             format,
                             scale,
                             options: options.0,
-                            created_at: created_at.and_utc().timestamp(),
+                            created_at: created_at.assume_utc().unix_timestamp(),
                             expires_at: None,
                         }),
                     )

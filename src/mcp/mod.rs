@@ -97,6 +97,7 @@ enum ChartType {
     Timeline,
     Tree,
     Treemap,
+    Venn,
     Waterfall,
     #[serde(alias = "wave_drom")]
     Wavedrom,
@@ -143,6 +144,7 @@ impl ChartType {
             ChartType::Timeline => "timeline",
             ChartType::Tree => "tree",
             ChartType::Treemap => "treemap",
+            ChartType::Venn => "venn",
             ChartType::Waterfall => "waterfall",
             ChartType::Wavedrom => "wavedrom",
             ChartType::WordCloud => "word_cloud",
@@ -272,12 +274,12 @@ impl From<SourceFormatParam> for charts_rs::SourceFormat {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct GetChartSchemaParams {
-    /// Chart type name (e.g. "bar", "line", "pie", "stat", "timeline", "word_cloud", "map", "multi", "mermaid", "dot", "c4", "d2", "dbml", "plantuml", "wavedrom", "svgbob").
+    /// Chart type name (e.g. "bar", "line", "pie", "stat", "timeline", "venn", "word_cloud", "map", "multi", "mermaid", "dot", "c4", "d2", "dbml", "plantuml", "wavedrom", "svgbob").
     chart_type: ChartType,
     /// Schema detail level: "essential" (compact, default) or "full" (all styling keys).
     #[serde(default)]
     level: SchemaLevelParam,
-    /// Optional Mermaid diagram keyword (e.g. "sequenceDiagram", "erDiagram", "gitGraph", "C4Container") to filter returned Mermaid examples when chart_type is "mermaid".
+    /// Optional Mermaid diagram keyword (e.g. "sequenceDiagram", "erDiagram", "gitGraph", "journey", "requirementDiagram", "C4Container") to filter returned Mermaid examples when chart_type is "mermaid".
     #[serde(default)]
     diagram_type: Option<String>,
 }
@@ -324,6 +326,9 @@ struct RenderDiagramParams {
     /// Optional theme name (e.g. "light", "dark", "grafana", "shadcn").
     #[serde(default)]
     theme: Option<String>,
+    /// Optional dark-mode theme name for adaptive `@media (prefers-color-scheme: dark)` SVGs (e.g. "dark", "grafana").
+    #[serde(default)]
+    dark_theme: Option<String>,
     /// Optional font family from loaded server fonts (set a CJK font like "Noto Sans SC" when text contains CJK characters).
     #[serde(default)]
     font_family: Option<String>,
@@ -342,6 +347,12 @@ struct RenderDiagramParams {
     /// Whether to apply hand-drawn sketch styling.
     #[serde(default)]
     sketch: Option<bool>,
+    /// Whether to outline SVG `<text>` elements into vector `<path>` glyphs for font-independent rendering.
+    #[serde(default)]
+    text_as_paths: Option<bool>,
+    /// Whether to enable CSS entrance animations in SVG output.
+    #[serde(default)]
+    animation: Option<bool>,
     /// Whether click/URL directives emit SVG `<a href>` links. Defaults to `false` for untrusted input safety.
     #[serde(default)]
     allow_links: Option<bool>,
@@ -387,7 +398,7 @@ struct ConvertSourceParams {
 
 pub(crate) const CHART_SELECTION_PRINCIPLE: &str = "Pick the narrowest chart type whose visual encoding matches the user's question and data shape. Do not default to `bar` or `line` when a specialized chart (`waterfall`, `bullet`, `sankey`, `box_plot`, `gantt`, `stat`, etc.) fits directly.";
 
-pub(crate) const COMMON_ENHANCEMENTS_NOTE: &str = "All charts also support `texts` (annotations/source lines), `mark_points`, `compact` (20-30% smaller SVG), and `sketch` (hand-drawn look); cartesian/parallel charts support `axis_precision` (0-20), and `gauge` supports `value_precision` (0-20).";
+pub(crate) const COMMON_ENHANCEMENTS_NOTE: &str = "All charts support inline `theme` objects (`string | { extends?, ... }`), adaptive `dark_theme` (`@media (prefers-color-scheme: dark)`), `text_as_paths`, `animation` (`bool | { duration_ms?, stagger_ms?, easing? }`), `tooltip_show`, `texts` (annotations/source lines), `mark_points`, `compact` (20-30% smaller SVG), and `sketch` (hand-drawn look); cartesian/parallel charts support `axis_precision` (0-20), and `gauge` supports `value_precision` (0-20).";
 
 #[derive(Serialize)]
 pub(crate) struct SelectionGuideEntry {
@@ -573,11 +584,17 @@ pub(crate) const CHART_SELECTION_GUIDE: &[SelectionGuideEntry] = &[
     SelectionGuideEntry {
         chart_type: "box_plot",
         category: "core",
-        best_used_for: "Comparing statistical spread, median, quartiles, and outliers across categories using five-number summaries (`box_series`) or mirrored kernel-density violin plots (`violin_series` / `box_style: \"violin\"`).",
+        best_used_for: "Comparing statistical spread, median, quartiles, and outliers across categories using five-number summaries (`box_series`), mirrored kernel-density violin plots (`violin_series` / `box_style: \"violin\"`), or overlapping ridgeline density plots (`box_style: \"ridgeline\"`, `ridgeline_overlap`).",
         prefer_alternatives_when: "Use `histogram` for detailed single-distribution binning; `bar` (`dumbbell`) for simple two-point comparisons.",
         primary_data_keys: &["x_axis_data", "box_series", "violin_series"],
-        key_options: &["x_axis_data", "box_series", "violin_series", "box_style"],
-        note: "Use `box_series` (`[min, q1, median, q3, max]`) or `violin_series` / `box_style: \"violin\"` for raw distribution samples.",
+        key_options: &[
+            "x_axis_data",
+            "box_series",
+            "violin_series",
+            "box_style",
+            "ridgeline_overlap",
+        ],
+        note: "Use `box_series` (`[min, q1, median, q3, max]`) for box plots, or `violin_series` with `box_style: \"violin\"` or `box_style: \"ridgeline\"` (`ridgeline_overlap` in `0.0..=1.0`, default `0.5`).",
     },
     SelectionGuideEntry {
         chart_type: "heatmap",
@@ -694,11 +711,34 @@ pub(crate) const CHART_SELECTION_GUIDE: &[SelectionGuideEntry] = &[
     SelectionGuideEntry {
         chart_type: "sunburst",
         category: "core",
-        best_used_for: "Multi-level hierarchical composition shown as concentric rings (`inner_radius` -> outer leaves), tracing how sub-branches roll up into parent shares.",
-        prefer_alternatives_when: "Use `treemap` when leaf area precision matters more than explicit depth rings; `tree` for topology without numeric weights.",
-        primary_data_keys: &["series_data"],
-        key_options: &["series_data", "inner_radius"],
-        note: "Each level of `series_data` maps to an outer concentric ring.",
+        best_used_for: "Multi-level hierarchical composition shown as concentric rings (`layout: \"sunburst\"`), rectangular icicle partitions (`layout: \"icicle\"`, `icicle_orient: \"top_down\" | \"bottom_up\"`), or CPU/memory flame graphs from folded call stacks (`folded`).",
+        prefer_alternatives_when: "Use `treemap` when leaf area precision matters more than explicit depth levels; `tree` for topology without numeric weights.",
+        primary_data_keys: &["series_data", "folded"],
+        key_options: &[
+            "series_data",
+            "folded",
+            "layout",
+            "icicle_orient",
+            "min_frame_width",
+            "inner_radius",
+        ],
+        note: "Use `series_data` for concentric rings or icicles, or `layout: \"icicle\"` + `icicle_orient: \"bottom_up\"` + `folded` (`frame1;frame2 count` lines, mutually exclusive with `series_data`) for flame graphs.",
+    },
+    SelectionGuideEntry {
+        chart_type: "venn",
+        category: "core",
+        best_used_for: "1–3 set area-proportional or equal-radius Venn diagrams showing set sizes and pairwise or 3-way intersections (`venn.js` `sets` + `value` format).",
+        prefer_alternatives_when: "Use `bar` or `heatmap` when comparing more than 3 overlapping sets (validation rejects >3 distinct sets) or when exact multi-category counts matter more than circle area.",
+        primary_data_keys: &["data"],
+        key_options: &[
+            "data",
+            "proportional",
+            "label_show",
+            "fill_opacity",
+            "stroke_width",
+            "value_formatter",
+        ],
+        note: "Accepts 1–3 distinct sets in `data: [{\"sets\": [...], \"value\": n}]`; set `proportional: false` for equal-radius circles.",
     },
     SelectionGuideEntry {
         chart_type: "tree",
@@ -773,7 +813,7 @@ pub(crate) const CHART_SELECTION_GUIDE: &[SelectionGuideEntry] = &[
     SelectionGuideEntry {
         chart_type: "mermaid",
         category: "diagram",
-        best_used_for: "General software & technical docs: 24 canonical diagrams (including Mermaid C4) + 10 aliases (`flowchart`, `sequenceDiagram`, `stateDiagram-v2`, `classDiagram`, `erDiagram`, `mindmap`, `quadrantChart`, `gitGraph`, `block-beta`, `architecture-beta`, `packet-beta`, `kanban`, `C4Context`..`C4Deployment`, plus lightweight chart adapters).",
+        best_used_for: "General software & technical docs: 26 canonical diagrams (including `journey`, `requirementDiagram`, and Mermaid C4) + 10 aliases (`flowchart`, `sequenceDiagram`, `stateDiagram-v2`, `classDiagram`, `erDiagram`, `mindmap`, `quadrantChart`, `gitGraph`, `journey`, `requirementDiagram`, `block-beta`, `architecture-beta`, `packet-beta`, `kanban`, `C4Context`..`C4Deployment`, plus lightweight chart adapters).",
         prefer_alternatives_when: "Use core JSON charts (`bar`, `line`, `pie`, `gantt`, `sankey`, `radar`, `treemap`, `timeline`) when you need rich axes, tooltips, formatters, or `MultiChart` precision; use `d2` for deep nested infra containers or `c4` for formal Structurizr C4 views.",
         primary_data_keys: &["source"],
         key_options: &[
@@ -867,7 +907,12 @@ pub(crate) const DISAMBIGUATION_RULES: &[DisambiguationRule] = &[
     DisambiguationRule {
         topic: "Hierarchies",
         chart_types: &["treemap", "sunburst", "tree"],
-        rule: "Use `treemap` for area-proportional leaf comparisons; `sunburst` when ring depth matters; `tree` for parent-child link structure without quantitative areas.",
+        rule: "Use `treemap` for area-proportional leaf comparisons; `sunburst` when ring depth matters (or `layout: \"icicle\"` / `icicle_orient: \"bottom_up\"` + `folded` for icicle and flame graphs); `tree` for parent-child link structure without quantitative areas.",
+    },
+    DisambiguationRule {
+        topic: "Set overlaps vs part-to-whole",
+        chart_types: &["venn", "pie", "treemap", "heatmap"],
+        rule: "Use `venn` when 1–3 sets overlap and shared intersections matter; use `pie` (`<= 6` slices) or `treemap` for mutually exclusive part-to-whole shares; use `heatmap` or `bar` when more than 3 sets intersect.",
     },
     DisambiguationRule {
         topic: "Flows & networks",
@@ -877,7 +922,7 @@ pub(crate) const DISAMBIGUATION_RULES: &[DisambiguationRule] = &[
     DisambiguationRule {
         topic: "Distributions",
         chart_types: &["histogram", "box_plot", "scatter"],
-        rule: "Use `histogram` to inspect the shape/bins of a continuous sample; `box_plot` (or `box_style: \"violin\"`) to compare summaries across multiple categories; `scatter` (with `regression`, `marginal`, `contour`) for relationships between two continuous variables.",
+        rule: "Use `histogram` to inspect the shape/bins of a continuous sample; `box_plot` (or `box_style: \"violin\"` / `box_style: \"ridgeline\"`) to compare summaries or kernel densities across multiple categories; `scatter` (with `regression`, `marginal`, `contour`) for relationships between two continuous variables.",
     },
     DisambiguationRule {
         topic: "Bars",
@@ -977,6 +1022,21 @@ fn collect_explicit_fonts(value: &Value, path: &str, out: &mut Vec<(String, Stri
             };
             out.push((p, font.to_string()));
         }
+        if let Some(font) = obj
+            .get("theme")
+            .and_then(|v| v.as_object())
+            .and_then(|t| t.get("font_family"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let p = if path.is_empty() {
+                "theme.font_family".to_string()
+            } else {
+                format!("{path}.theme.font_family")
+            };
+            out.push((p, font.to_string()));
+        }
         if let Some(children) = obj.get("child_charts").and_then(|v| v.as_array()) {
             for (idx, child) in children.iter().enumerate() {
                 let child_path = if path.is_empty() {
@@ -1006,7 +1066,15 @@ fn has_non_default_cjk_risk(value: &Value, loaded: &[String]) -> bool {
         .get("font_family")
         .and_then(|v| v.as_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            obj.get("theme")
+                .and_then(|v| v.as_object())
+                .and_then(|t| t.get("font_family"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
     match font {
         None => true,
         Some(name) => {
@@ -1084,6 +1152,34 @@ pub(crate) fn cjk_font_hint(fonts: &[String]) -> String {
     }
 }
 
+fn patch_theme_schema_prop(prop: &mut Map<String, Value>, themes: &[String]) {
+    if let Some(one_of) = prop.get_mut("oneOf").and_then(|v| v.as_array_mut()) {
+        for branch in one_of {
+            let Some(branch_obj) = branch.as_object_mut() else {
+                continue;
+            };
+            match branch_obj.get("type").and_then(|v| v.as_str()) {
+                Some("string") => {
+                    branch_obj.insert("enum".to_string(), json!(themes));
+                }
+                Some("object") => {
+                    if let Some(extends_prop) = branch_obj
+                        .get_mut("properties")
+                        .and_then(|v| v.as_object_mut())
+                        .and_then(|p| p.get_mut("extends"))
+                        .and_then(|v| v.as_object_mut())
+                    {
+                        extends_prop.insert("enum".to_string(), json!(themes));
+                    }
+                }
+                _ => {}
+            }
+        }
+    } else {
+        prop.insert("enum".to_string(), json!(themes));
+    }
+}
+
 fn patch_schema_with_runtime(
     schema: &mut Value,
     chart_type: &str,
@@ -1096,7 +1192,10 @@ fn patch_schema_with_runtime(
     };
 
     if let Some(theme_prop) = props.get_mut("theme").and_then(|v| v.as_object_mut()) {
-        theme_prop.insert("enum".to_string(), json!(themes));
+        patch_theme_schema_prop(theme_prop, themes);
+    }
+    if let Some(dark_theme_prop) = props.get_mut("dark_theme").and_then(|v| v.as_object_mut()) {
+        patch_theme_schema_prop(dark_theme_prop, themes);
     }
 
     if let Some(font_prop) = props.get_mut("font_family").and_then(|v| v.as_object_mut()) {
@@ -1230,6 +1329,11 @@ fn build_list_chart_types_payload() -> Value {
                 "max_plantuml_source": limits.max_plantuml_source,
                 "max_c4_source": limits.max_c4_source,
                 "max_d2_source": limits.max_d2_source,
+                "max_nodes": limits.max_nodes,
+                "max_edges": limits.max_edges,
+                "max_nesting_depth": limits.max_nesting_depth,
+                "max_layout_work": limits.max_layout_work,
+                "max_svg_bytes": limits.max_svg_bytes,
             }
         }
     })
@@ -1538,7 +1642,7 @@ fn static_resources() -> Vec<Resource> {
         Resource::new("charts://selection-guide", "selection_guide")
             .with_title("Chart Selection & Disambiguation Guide")
             .with_description(
-                "Selection principle, all 32 core chart types + 8 diagram DSLs with alternatives, primary data keys, cross-chart options, and 7 disambiguation rules.",
+                "Selection principle, all 33 core chart types + 8 diagram DSLs with alternatives, primary data keys, cross-chart options, and 8 disambiguation rules.",
             )
             .with_mime_type("application/json"),
         Resource::new("charts://llms.txt", "llms_txt")
@@ -1550,7 +1654,7 @@ fn static_resources() -> Vec<Resource> {
         Resource::new("charts://llms-full.txt", "llms_full_txt")
             .with_title("Full Service & Chart Reference (llms-full.txt)")
             .with_description(
-                "Complete Markdown manual with full JSON option tables for all 40 chart types and all curated examples (mirrors GET /llms-full.txt).",
+                "Complete Markdown manual with full JSON option tables for all 41 chart types and all curated examples (mirrors GET /llms-full.txt).",
             )
             .with_mime_type("text/markdown"),
     ]
@@ -1725,7 +1829,7 @@ pub struct ChartServer;
 #[tool_router]
 impl ChartServer {
     #[tool(
-        description = "List all 40 supported chart types (31 core charts + `multi` + 8 diagram languages: `mermaid`, `dot`, `dbml`, `wavedrom`, `svgbob`, `plantuml`, `c4`, `d2`), 10 source-format transpilers, selection principle, 40-type selection & alternative guide, 7 disambiguation rules, self-correction loop, live themes, loaded fonts, registered GeoJSON maps, and RenderLimits.",
+        description = "List all 41 supported chart types (32 core charts + `multi` + 8 diagram languages: `mermaid`, `dot`, `dbml`, `wavedrom`, `svgbob`, `plantuml`, `c4`, `d2`), 10 source-format transpilers, selection principle, 41-type selection & alternative guide, 8 disambiguation rules, self-correction loop, live themes, loaded fonts, registered GeoJSON maps, and RenderLimits.",
         annotations(
             title = "List chart types",
             read_only_hint = true,
@@ -1751,7 +1855,7 @@ impl ChartServer {
     }
 
     #[tool(
-        description = "Get the Draft 2020-12 JSON Schema (`essential` or `full`), runtime theme/font/map enums, per-type `selection_guide` / `disambiguation_rules`, and verified examples for any of the 40 chart types. Includes `diagram_capabilities` for diagram languages and all 24 canonical Mermaid examples (plus `diagram_type` filter) when `chart_type: \"mermaid\"`.",
+        description = "Get the Draft 2020-12 JSON Schema (`essential` or `full`), runtime theme/dark_theme/font/map enums, per-type `selection_guide` / `disambiguation_rules`, and verified examples for any of the 41 chart types. Includes `diagram_capabilities` for diagram languages and all 26 canonical Mermaid examples (plus `diagram_type` filter) when `chart_type: \"mermaid\"`.",
         annotations(
             title = "Get chart schema",
             read_only_hint = true,
@@ -1977,6 +2081,9 @@ impl ChartServer {
         if let Some(theme) = params.theme {
             options.insert("theme".to_string(), Value::String(theme));
         }
+        if let Some(dark_theme) = params.dark_theme {
+            options.insert("dark_theme".to_string(), Value::String(dark_theme));
+        }
         if let Some(font) = params.font_family {
             options.insert("font_family".to_string(), Value::String(font));
         }
@@ -1994,6 +2101,12 @@ impl ChartServer {
         }
         if let Some(sketch) = params.sketch {
             options.insert("sketch".to_string(), Value::Bool(sketch));
+        }
+        if let Some(text_as_paths) = params.text_as_paths {
+            options.insert("text_as_paths".to_string(), Value::Bool(text_as_paths));
+        }
+        if let Some(animation) = params.animation {
+            options.insert("animation".to_string(), Value::Bool(animation));
         }
         render_validated_options_with_warnings(
             lang.as_str(),
@@ -2206,6 +2319,7 @@ mod tests {
             ChartType::Timeline,
             ChartType::Tree,
             ChartType::Treemap,
+            ChartType::Venn,
             ChartType::Waterfall,
             ChartType::Wavedrom,
             ChartType::WordCloud,
@@ -2256,7 +2370,7 @@ mod tests {
             .iter()
             .filter(|entry| entry.category == "diagram")
             .count();
-        assert_eq!(core_count, 32);
+        assert_eq!(core_count, 33);
         assert_eq!(diagram_count, 8);
 
         for entry in CHART_SELECTION_GUIDE {
@@ -2265,7 +2379,7 @@ mod tests {
             assert!(!entry.primary_data_keys.is_empty());
         }
 
-        assert_eq!(DISAMBIGUATION_RULES.len(), 7);
+        assert_eq!(DISAMBIGUATION_RULES.len(), 8);
         for rule in DISAMBIGUATION_RULES {
             assert!(!rule.topic.is_empty());
             assert!(!rule.rule.is_empty());
@@ -2355,14 +2469,14 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .len(),
-            40
+            41
         );
         assert_eq!(
             catalog_payload["disambiguation_rules"]
                 .as_array()
                 .unwrap()
                 .len(),
-            7
+            8
         );
         assert!(
             catalog_payload["runtime"]["themes"]
@@ -2384,6 +2498,18 @@ mod tests {
                 .unwrap()
                 > 0
         );
+        assert!(
+            catalog_payload["runtime"]["limits"]["max_nodes"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        assert!(
+            catalog_payload["runtime"]["limits"]["max_svg_bytes"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
         assert_eq!(
             catalog_payload["runtime"]["dot"]["allow_links_default"],
             false
@@ -2399,6 +2525,7 @@ mod tests {
             ChartType::Svgbob,
             ChartType::Stat,
             ChartType::Timeline,
+            ChartType::Venn,
             ChartType::WordCloud,
         ] {
             let schema = build_enriched_schema(new_type, SchemaLevel::Essential, None).unwrap();
@@ -2431,7 +2558,11 @@ mod tests {
             build_enriched_schema(ChartType::Bar, SchemaLevel::Essential, None).unwrap();
         let bar_full = build_enriched_schema(ChartType::Bar, SchemaLevel::Full, None).unwrap();
         assert!(bar_essential["schema"].to_string().len() < bar_full["schema"].to_string().len());
-        assert!(bar_essential["schema"]["properties"]["theme"]["enum"].is_array());
+        assert!(bar_essential["schema"]["properties"]["theme"]["oneOf"][0]["enum"].is_array());
+        assert!(bar_essential["schema"]["properties"]["theme"]["enum"].is_null());
+        assert!(bar_full["schema"]["properties"]["theme"]["oneOf"][1]["properties"]["extends"]["enum"].is_array());
+        assert!(bar_full["schema"]["properties"]["dark_theme"]["oneOf"][0]["enum"].is_array());
+        assert!(bar_full["schema"]["properties"]["dark_theme"]["oneOf"][1]["properties"]["extends"]["enum"].is_array());
         assert!(bar_essential["schema"]["properties"]["font_family"]["enum"].is_array());
         assert!(bar_full["schema"]["properties"]["font_family"]["enum"].is_array());
         assert!(!bar_essential["examples"].as_array().unwrap().is_empty());
@@ -2510,6 +2641,24 @@ mod tests {
                 .unwrap();
         assert_eq!(mermaid_packet["requested_diagram_type"], "packet-beta");
         assert_eq!(mermaid_packet["examples"][0]["diagram_type"], "packet-beta");
+
+        let mermaid_journey =
+            build_enriched_schema(ChartType::Mermaid, SchemaLevel::Essential, Some("journey"))
+                .unwrap();
+        assert_eq!(mermaid_journey["examples"].as_array().unwrap().len(), 1);
+        assert_eq!(mermaid_journey["examples"][0]["diagram_type"], "journey");
+
+        let mermaid_req = build_enriched_schema(
+            ChartType::Mermaid,
+            SchemaLevel::Essential,
+            Some("requirementDiagram"),
+        )
+        .unwrap();
+        assert_eq!(mermaid_req["examples"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            mermaid_req["examples"][0]["diagram_type"],
+            "requirementDiagram"
+        );
     }
 
     #[test]
@@ -2628,12 +2777,15 @@ mod tests {
                 language: DiagramLanguageParam::Mermaid,
                 source: linked_src.to_string(),
                 theme: None,
+                dark_theme: None,
                 font_family: None,
                 width: None,
                 height: None,
                 title_text: None,
                 compact: None,
                 sketch: None,
+                text_as_paths: None,
+                animation: None,
                 allow_links: None,
                 format: ImageFormat::Svg,
                 scale: None,
@@ -2668,12 +2820,15 @@ mod tests {
                 language: DiagramLanguageParam::Mermaid,
                 source: linked_src.to_string(),
                 theme: None,
+                dark_theme: None,
                 font_family: None,
                 width: None,
                 height: None,
                 title_text: None,
                 compact: None,
                 sketch: None,
+                text_as_paths: None,
+                animation: None,
                 allow_links: Some(true),
                 format: ImageFormat::Svg,
                 scale: None,
@@ -2697,12 +2852,15 @@ mod tests {
                     language: lang,
                     source: src.to_string(),
                     theme: None,
+                    dark_theme: None,
                     font_family: None,
                     width: None,
                     height: None,
                     title_text: None,
                     compact: None,
                     sketch: None,
+                    text_as_paths: None,
+                    animation: None,
                     allow_links: None,
                     format: ImageFormat::Png,
                     scale: Some(2.0),
@@ -2717,7 +2875,7 @@ mod tests {
         let bad_mermaid = server
             .validate_diagram(Parameters(ValidateDiagramParams {
                 language: DiagramLanguageParam::Mermaid,
-                source: "journey\n  title My working day".to_string(),
+                source: "zenuml\n  Alice->Bob: Hello".to_string(),
                 font_family: None,
             }))
             .await
@@ -2759,12 +2917,15 @@ mod tests {
                 language: DiagramLanguageParam::Dot,
                 source: dot_linked_src.to_string(),
                 theme: None,
+                dark_theme: None,
                 font_family: None,
                 width: None,
                 height: None,
                 title_text: None,
                 compact: None,
                 sketch: None,
+                text_as_paths: None,
+                animation: None,
                 allow_links: None,
                 format: ImageFormat::Svg,
                 scale: None,
@@ -2785,12 +2946,15 @@ mod tests {
                 language: DiagramLanguageParam::Dot,
                 source: dot_linked_src.to_string(),
                 theme: None,
+                dark_theme: None,
                 font_family: None,
                 width: None,
                 height: None,
                 title_text: None,
                 compact: None,
                 sketch: None,
+                text_as_paths: None,
+                animation: None,
                 allow_links: Some(true),
                 format: ImageFormat::Svg,
                 scale: None,
@@ -2908,11 +3072,14 @@ mod tests {
             "charts://examples/svgbob",
             "charts://examples/stat",
             "charts://examples/timeline",
+            "charts://examples/venn",
             "charts://examples/word_cloud",
             "charts://examples/multi_chart",
             "charts://examples/mermaid/flowchart",
             "charts://examples/mermaid/graph",
             "charts://examples/mermaid/gitGraph",
+            "charts://examples/mermaid/journey",
+            "charts://examples/mermaid/requirementDiagram",
             "charts://examples/mermaid/packet",
             "charts://examples/mermaid/C4Container",
         ] {
@@ -2930,20 +3097,100 @@ mod tests {
                 .as_str()
                 .is_some_and(|s| !s.is_empty())
         );
-        assert_eq!(guide_val["core_charts"].as_array().unwrap().len(), 32);
+        assert_eq!(guide_val["core_charts"].as_array().unwrap().len(), 33);
         assert_eq!(guide_val["diagram_languages"].as_array().unwrap().len(), 8);
         assert_eq!(
             guide_val["disambiguation_rules"].as_array().unwrap().len(),
-            7
+            8
         );
 
         let empty_type = read_resource_content("charts://examples/");
         assert!(empty_type.is_err());
         let missing = read_resource_content("charts://examples/nonexistent");
         assert!(missing.is_err());
-        let missing_diag = read_resource_content("charts://examples/mermaid/journey");
+        let missing_diag = read_resource_content("charts://examples/mermaid/zenuml");
         assert!(missing_diag.is_err());
         let unknown = read_resource_content("charts://unknown");
         assert!(unknown.is_err());
+    }
+
+    #[tokio::test]
+    async fn mcp_tools_support_charts_rs_2_7_features() {
+        let server = ChartServer;
+
+        // 1. Venn diagram renders cleanly and rejects >3 distinct sets
+        let venn_opts = serde_json::from_str::<Map<String, Value>>(
+            r#"{"title_text":"Overlap","dark_theme":"dark","text_as_paths":true,"animation":true,"data":[{"sets":["A"],"value":30},{"sets":["B"],"value":25},{"sets":["A","B"],"value":10}]}"#,
+        )
+        .unwrap();
+        let venn_res = server
+            .render_chart(Parameters(RenderChartParams {
+                chart_type: ChartType::Venn,
+                options: venn_opts,
+                format: ImageFormat::Svg,
+                scale: None,
+            }))
+            .await
+            .unwrap();
+        assert_ne!(venn_res.is_error, Some(true));
+        let venn_svg = venn_res.content[0].as_text().unwrap().text.as_str();
+        assert!(venn_svg.starts_with("<svg"));
+        assert!(venn_svg.contains("prefers-color-scheme: dark"));
+
+        let venn_too_many = serde_json::from_str::<Map<String, Value>>(
+            r#"{"data":[{"sets":["A"],"value":10},{"sets":["B"],"value":10},{"sets":["C"],"value":10},{"sets":["D"],"value":10}]}"#,
+        )
+        .unwrap();
+        let venn_val = server
+            .validate_chart(Parameters(ValidateChartParams {
+                chart_type: ChartType::Venn,
+                options: venn_too_many,
+            }))
+            .await
+            .unwrap();
+        let venn_val_json: Value =
+            serde_json::from_str(venn_val.content[0].as_text().unwrap().text.as_str()).unwrap();
+        assert_eq!(venn_val_json["valid"], false);
+        assert_eq!(venn_val_json["issues"][0]["code"], "out_of_range");
+
+        // 2. Inline theme object with font_family triggers unknown-font warning cleanly
+        let inline_theme_bad_font = json!({
+            "theme": {"extends": "light", "font_family": "MissingInlineFont"},
+            "x_axis_data": ["A"],
+            "series_list": [{"name": "S", "data": [1]}]
+        });
+        let warnings = collect_font_warnings(&inline_theme_bad_font);
+        assert!(warnings.iter().any(|w| w.contains("theme.font_family")));
+
+        // 3. Mermaid journey & requirementDiagram render via render_diagram with 2.7 options
+        for src in [
+            "journey\n  title Onboarding\n  section Start\n    Install: 5: Dev",
+            "requirementDiagram\n  requirement r1 {\n    id: 1\n    text: Fast\n    risk: low\n    verifymethod: test\n  }",
+        ] {
+            let res = server
+                .render_diagram(Parameters(RenderDiagramParams {
+                    language: DiagramLanguageParam::Mermaid,
+                    source: src.to_string(),
+                    theme: Some("light".to_string()),
+                    dark_theme: Some("dark".to_string()),
+                    font_family: None,
+                    width: None,
+                    height: None,
+                    title_text: None,
+                    compact: Some(true),
+                    sketch: None,
+                    text_as_paths: Some(true),
+                    animation: Some(true),
+                    allow_links: None,
+                    format: ImageFormat::Svg,
+                    scale: None,
+                }))
+                .await
+                .unwrap();
+            assert_ne!(res.is_error, Some(true));
+            let svg = res.content[0].as_text().unwrap().text.as_str();
+            assert!(svg.starts_with("<svg"));
+            assert!(svg.contains("prefers-color-scheme: dark"));
+        }
     }
 }

@@ -106,14 +106,14 @@ const zh = {
 
   mcpTitle: "MCP 接入",
   mcpLead:
-    "通过 MCP（Streamable HTTP）让 LLM 直接调用本服务生成 40 类图表（含 8 种纯 Rust 图语言与 24 种 Mermaid 图），以及 10 种工程源格式转译，可返回 PNG、JPEG、WebP 图片或 SVG 文本。",
+    "通过 MCP（Streamable HTTP）让 LLM 直接调用本服务生成 41 类图表（含 8 种纯 Rust 图语言与 26 种 Mermaid 图），以及 10 种工程源格式转译，可返回 PNG、JPEG、WebP 图片或 SVG 文本。",
   mcpEndpoint: "服务地址",
   mcpEndpointCopied: "MCP 地址已复制",
   mcpTools: "工具（Tools）",
   mcpToolList:
-    "列出 40 种图表类型、8 种图语言、10 种源格式转译器、变体选图指南、主题、已加载字体与已注册地图。",
+    "列出 41 种图表类型、8 种图语言、10 种源格式转译器、变体选图指南、主题、已加载字体与已注册地图。",
   mcpToolSchema:
-    "获取指定图表的 JSON Schema（essential/full）、图语言能力（diagram_capabilities）与验证示例（Mermaid 含全部 24 种规范图，含 C4）。",
+    "获取指定图表的 JSON Schema（essential/full）、图语言能力（diagram_capabilities）与验证示例（Mermaid 含全部 26 种规范图，含 C4）。",
   mcpToolValidate:
     "按 Schema、RenderLimits 与图语言语法预校验 JSON 参数，一次返回最多 50 条结构化错误及字体提示。",
   mcpToolRender:
@@ -237,14 +237,14 @@ const en: Record<MessageKey, string> = {
 
   mcpTitle: "Connect over MCP",
   mcpLead:
-    "Let an LLM render 40 chart types (including 8 pure-Rust diagram DSLs and 24 Mermaid diagrams) and transpile 10 source formats over MCP (Streamable HTTP). Returns PNG, JPEG, WebP images or SVG text.",
+    "Let an LLM render 41 chart types (including 8 pure-Rust diagram DSLs and 26 Mermaid diagrams) and transpile 10 source formats over MCP (Streamable HTTP). Returns PNG, JPEG, WebP images or SVG text.",
   mcpEndpoint: "Endpoint",
   mcpEndpointCopied: "Endpoint copied",
   mcpTools: "Tools",
   mcpToolList:
-    "Lists all 40 chart types, 8 diagram languages, 10 source transpilers, variant guide, themes, loaded fonts, and registered maps.",
+    "Lists all 41 chart types, 8 diagram languages, 10 source transpilers, variant guide, themes, loaded fonts, and registered maps.",
   mcpToolSchema:
-    "Returns Draft 2020-12 JSON Schema (essential/full), diagram_capabilities, live enums, and verified examples (including all 24 Mermaid diagrams & C4).",
+    "Returns Draft 2020-12 JSON Schema (essential/full), diagram_capabilities, live enums, and verified examples (including all 26 Mermaid diagrams & C4).",
   mcpToolValidate:
     "Validates JSON options, RenderLimits, and diagram syntax, returning up to 50 structured issues and CJK/font warnings.",
   mcpToolRender:

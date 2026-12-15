@@ -417,5 +417,36 @@
       "type": "mermaid",
       "source": "C4Deployment\n  Deployment_Node(edge, \"CDN\", \"Cloudflare\") {\n    Container(assets, \"Static Assets\", \"HTML/JS\")\n  }\n  Deployment_Node(vpc, \"AWS VPC\", \"eu-west-1\") {\n    Deployment_Node(ecs, \"ECS Fargate\", \"Docker\") {\n      Container(api, \"API Task\", \"Rust\")\n    }\n    ContainerDb(rds, \"Aurora\", \"PostgreSQL\")\n  }\n  Rel(assets, api, \"Calls\", \"HTTPS\")\n  Rel(api, rds, \"Connects\", \"TLS\")"
     }
+  },
+  {
+    "id": "mermaidJourney",
+    "chart_type": "mermaid",
+    "diagram_type": "journey",
+    "label_zh": "用户旅程图",
+    "label_en": "User journey",
+    "short": "Jrny",
+    "hint_zh": "阶段体验与满意度评分",
+    "hint_en": "Stages, actors & satisfaction scores",
+    "glyph": "mermaid",
+    "options": {
+      "type": "mermaid",
+      "source": "journey\n  title New Developer Onboarding\n  section Discovery\n    Read quickstart docs: 5: Developer\n    Install CLI binary: 4: Developer\n  section First Chart\n    Run sample JSON render: 5: Developer\n    Configure CJK font: 3: Developer, Ops\n  section Production\n    Enable MCP endpoint: 5: Developer, Ops\n    Set RenderLimits & cache: 4: Ops"
+    }
+  },
+  {
+    "id": "mermaidRequirement",
+    "chart_type": "mermaid",
+    "diagram_type": "requirementDiagram",
+    "label_zh": "需求图 (SysML)",
+    "label_en": "Requirement diagram",
+    "short": "Req",
+    "hint_zh": "SysML 需求追踪与验证关系",
+    "hint_en": "SysML requirements & traceability",
+    "glyph": "mermaid",
+    "options": {
+      "type": "mermaid",
+      "title_text": "Chart Renderer Requirements",
+      "source": "requirementDiagram\n  requirement render_safety {\n    id: REQ-01\n    text: Enforce deterministic memory and SVG size bounds\n    risk: high\n    verifymethod: test\n  }\n  functionalRequirement schema_check {\n    id: REQ-02\n    text: Validate chart JSON before layout execution\n    risk: medium\n    verifymethod: inspection\n  }\n  performanceRequirement fast_svg {\n    id: REQ-03\n    text: Render standard charts in under 10ms\n    risk: low\n    verifymethod: demonstration\n  }\n  element limit_guard {\n    type: rust_module\n    docref: src/limits.rs\n  }\n  element schema_validator {\n    type: rust_module\n    docref: src/schema.rs\n  }\n  limit_guard - satisfies -> render_safety\n  schema_validator - satisfies -> schema_check\n  schema_check <- derives - render_safety\n  limit_guard - verifies -> fast_svg"
+    }
   }
 ]

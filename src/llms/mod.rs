@@ -183,7 +183,7 @@ pub fn render_llms_txt() -> String {
         Notes:\n\
         - Set `\"type\"` in the JSON payload (empty/omitted defaults to `\"bar\"`; aliases `\"multi_chart\"` -> `\"multi\"`, `\"guage\"` -> `\"gauge\"`, `\"graphviz\"` -> `\"dot\"`, `\"puml\"`/`\"plant_uml\"` -> `\"plantuml\"`, `\"structurizr\"` -> `\"c4\"`, `\"bob\"` -> `\"svgbob\"`, `\"wave_drom\"` -> `\"wavedrom\"` are accepted; unknown `\"type\"` returns HTTP 400 JSON `{{\"message\", \"category\", \"code\", \"status\"}}`).\n\
         - Raster `scale` supports `1.0`–`4.0` (e.g. `1.5`, `2`, `3`); scaled pixel dimensions are bounded by `max_canvas_side`.\n\
-        - Set `\"compact\": true` to emit 20–30% smaller SVGs, and `\"sketch\": true` (or `{{\"roughness\", \"seed\", \"font_family\"}}`) for hand-drawn sketch styling.\n\n\
+        - Set `\"compact\": true` to emit 20–30% smaller SVGs, `\"sketch\": true` (or `{{\"roughness\", \"seed\", \"font_family\"}}`) for hand-drawn sketch styling, `\"text_as_paths\": true` to outline text into `<path>` glyphs, `\"animation\": true` (or `{{\"duration_ms\", \"stagger_ms\", \"easing\"}}`) for CSS entrance animations, `\"tooltip_show\": true` for interactive SVG tooltips, inline `\"theme\"` objects (`{{\"extends\", ...}}`), and `\"dark_theme\"` (theme name or color override object) for adaptive `@media (prefers-color-scheme: dark)` SVGs.\n\n\
         ```bash\n\
         curl -sX POST 'http://127.0.0.1:5000/api/charts/png?scale=2' \\\n\
           -H 'Content-Type: application/json' \\\n\
@@ -202,18 +202,19 @@ pub fn render_llms_txt() -> String {
         "## MCP Server (`/mcp`)\n\n\
         Stateless Streamable HTTP MCP endpoint (`/mcp`) exposing 7 tools and 11 resources/templates:\n\n\
         ### Tools (7)\n\
-        - `list_chart_types`: Returns `chart_catalog()`, `diagram_languages`, `source_formats`, `selection_principle`, 40-type `selection_and_variant_guide`, `disambiguation_rules`, `self_correction_loop`, live themes, loaded fonts (with CJK hint), registered maps, Mermaid capabilities, and `RenderLimits`.\n\
-        - `get_chart_schema(chart_type, level?, diagram_type?)`: Returns Draft 2020-12 JSON Schema (`essential` default, or `full`) with live `theme`/`font_family`/`geo_json` enums, `selection_guide`, `disambiguation_rules`, `diagram_capabilities` (for diagram types), and curated examples; when `chart_type=\"mermaid\"`, includes all {} canonical diagram examples (including Mermaid C4).\n\
+        - `list_chart_types`: Returns `chart_catalog()`, `diagram_languages`, `source_formats`, `selection_principle`, {}-type `selection_and_variant_guide`, `disambiguation_rules`, `self_correction_loop`, live themes, loaded fonts (with CJK hint), registered maps, Mermaid capabilities, and `RenderLimits`.\n\
+        - `get_chart_schema(chart_type, level?, diagram_type?)`: Returns Draft 2020-12 JSON Schema (`essential` default, or `full`) with live `theme`/`dark_theme`/`font_family`/`geo_json` enums, `selection_guide`, `disambiguation_rules`, `diagram_capabilities` (for diagram types), and curated examples; when `chart_type=\"mermaid\"`, includes all {} canonical diagram examples (including `journey`, `requirementDiagram`, and Mermaid C4).\n\
         - `validate_chart(chart_type, options)`: Validates against schema, `RenderLimits`, and diagram syntax without rendering; returns up to 50 structured `ValidationIssue` entries + font/CJK warnings.\n\
         - `render_chart(chart_type, options, format?, scale?)`: Pre-validates and renders (`png` default, `jpeg`, `webp`, `svg`; raster `scale` defaults to `2`, range `1`–`4`). Defaults `allow_links: false` across all 8 diagram languages.\n\
         - `validate_diagram(language, source, font_family?)`: Explicitly validates diagram source under one of the 8 diagram languages (`mermaid`, `dot`, `dbml`, `wavedrom`, `svgbob`, `plantuml`, `c4`, `d2`) with line numbers, `language_mismatch` suggestions, non-fatal warnings, and per-language `RenderLimits`.\n\
-        - `render_diagram(language, source, theme?, font_family?, width?, height?, title_text?, compact?, sketch?, allow_links?, format?, scale?)`: Renders diagram source explicitly under the chosen language (`allow_links` defaults to `false`; raster `scale` defaults to `2`, range `1`–`4`).\n\
+        - `render_diagram(language, source, theme?, dark_theme?, font_family?, width?, height?, title_text?, compact?, sketch?, text_as_paths?, animation?, allow_links?, format?, scale?)`: Renders diagram source explicitly under the chosen language (`allow_links` defaults to `false`; raster `scale` defaults to `2`, range `1`–`4`).\n\
         - `convert_source(source_format, input, render?, theme?, font_family?, title_text?, format?, scale?, compact?, sketch?)`: Deterministically transpiles 10 structured source formats (`sql_ddl`, `open_api`, `json_schema`, `graphql_sdl`, `protobuf`, `markdown_outline`, `json`, `cargo_metadata`, `go_mod_graph`, `package_lock`) into Mermaid or Graphviz DOT source, optionally rendering in one step.\n\n\
         ### MCP Resources (9 static + 2 templates)\n\
         - `charts://themes`, `charts://fonts`, `charts://maps`, `charts://diagrams`, `charts://sources`, `charts://mermaid/capabilities`, `charts://selection-guide`\n\
         - `charts://llms.txt`, `charts://llms-full.txt`\n\
         - Templates: `charts://examples/{{type}}`, `charts://examples/mermaid/{{diagram}}`\n\n\
         Workflow tip: When calling MCP to render a chart, prefer `list_chart_types` (or `charts://selection-guide`) -> `get_chart_schema(essential)` -> `render_chart` (or `validate_diagram`/`render_diagram` for diagram DSLs) to keep context compact; read `charts://llms.txt` or `charts://llms-full.txt` when full HTTP/service documentation is needed.\n\n",
+        catalog.len(),
         caps.supported_diagrams.len()
     );
 
@@ -249,13 +250,18 @@ pub fn render_llms_txt() -> String {
     }
     let _ = writeln!(
         out,
-        "- **Active `RenderLimits`**: `max_json_bytes={}`, `max_canvas_side={}`, `max_data_points={}`, `max_diagram_source={}`, `max_mermaid_source={}`, `max_dot_source={}`\n",
+        "- **Active `RenderLimits`**: `max_json_bytes={}`, `max_canvas_side={}`, `max_data_points={}`, `max_diagram_source={}`, `max_mermaid_source={}`, `max_dot_source={}`, `max_nodes={}`, `max_edges={}`, `max_nesting_depth={}`, `max_layout_work={}`, `max_svg_bytes={}`\n",
         limits.max_json_bytes,
         limits.max_canvas_side,
         limits.max_data_points,
         limits.max_diagram_source,
         limits.max_mermaid_source,
-        limits.max_dot_source
+        limits.max_dot_source,
+        limits.max_nodes,
+        limits.max_edges,
+        limits.max_nesting_depth,
+        limits.max_layout_work,
+        limits.max_svg_bytes
     );
 
     out.push_str("## Chart Selection & Variant Guide\n\n");
@@ -616,6 +622,8 @@ mod tests {
         }
         assert!(txt.contains("max_dot_source"));
         assert!(txt.contains("max_diagram_source"));
+        assert!(txt.contains("max_nodes"));
+        assert!(txt.contains("max_svg_bytes"));
         assert!(txt.contains("charts://diagrams"));
         assert!(txt.contains("charts://sources"));
         assert!(txt.contains("charts://selection-guide"));
@@ -627,8 +635,12 @@ mod tests {
         assert!(txt.contains("## Source-Format Transpilers"));
         assert!(txt.contains("## Graphviz DOT Specification"));
         assert!(txt.contains("journey"));
+        assert!(txt.contains("requirementDiagram"));
+        assert!(txt.contains("zenuml"));
         assert!(txt.contains("gitGraph"));
         assert!(txt.contains("C4Container"));
+        assert!(txt.contains("dark_theme"));
+        assert!(txt.contains("text_as_paths"));
     }
 
     #[test]
@@ -648,6 +660,7 @@ mod tests {
         assert!(full.contains("### `svgbob`"));
         assert!(full.contains("### `stat`"));
         assert!(full.contains("### `timeline`"));
+        assert!(full.contains("### `venn`"));
         assert!(full.contains("### `word_cloud`"));
         assert!(full.contains("### `table`"));
         assert!(full.contains("### `multi`"));

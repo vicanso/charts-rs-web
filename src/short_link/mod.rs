@@ -1,4 +1,4 @@
-use chrono::Utc;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -410,7 +410,7 @@ impl ShortLinkService {
         ttl_secs: Option<u64>,
     ) -> HttpResult<CreatedShortLink> {
         let ttl = self.resolve_ttl(ttl_secs)?;
-        let created_at = Utc::now().timestamp();
+        let created_at = Timestamp::now().as_second();
         let expires_at = ttl.map(|t| created_at + t as i64);
         let record = ShortLinkRecord {
             format: format.to_string(),
@@ -467,7 +467,7 @@ impl ShortLinkService {
             return Ok(None);
         };
         if let Some(expires_at) = record.expires_at
-            && Utc::now().timestamp() >= expires_at
+            && Timestamp::now().as_second() >= expires_at
         {
             return Ok(None);
         }
@@ -487,7 +487,7 @@ impl ShortLinkService {
             return Ok(None);
         };
         if let Some(expires_at) = record.expires_at
-            && Utc::now().timestamp() >= expires_at
+            && Timestamp::now().as_second() >= expires_at
         {
             return Ok(None);
         }
@@ -506,7 +506,7 @@ mod tests {
             format: format.to_string(),
             scale: 1.0,
             options: json!({"type": "bar"}),
-            created_at: Utc::now().timestamp(),
+            created_at: Timestamp::now().as_second(),
             expires_at,
         }
     }

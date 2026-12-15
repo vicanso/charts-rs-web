@@ -16,7 +16,7 @@
 | `GET /s/{id}[.{ext}]?format=<...>&scale=<1..4>` | 读取短链配置并渲染输出；支持通过 `.svg` / `.png` / `.jpeg` / `.jpg` / `.webp` / `.avif` 后缀覆盖输出格式，无法识别的后缀自动回退为短链缓存的参数格式（同样支持 `?format=&scale=` 覆盖，Query 参数优先级更高；不存在或已过期返回 `404`）。 |
 | `GET /api/charts/short-links/{id}` | 获取短链保存的原始 JSON 配置与元信息（供工作台 `/?s={id}` 自动回填；SQL 永久存储下 `expires_at` 为 `null`）。 |
 | `GET /api/basic-info` | 返回已加载字体 `families`、内置主题 `themes`、已注册地图 `maps`、支持类型 `chart_types`、版本号以及 `diagram_languages` / `source_formats`。 |
-| `GET /api/examples` | 返回后端统一示例库（114 个已验证示例：70 个图表变体 + 27 个 Mermaid + 17 个架构与 DSL 图表）。 |
+| `GET /api/examples` | 返回后端统一示例库（119 个已验证示例：73 个图表变体 + 29 个 Mermaid + 17 个架构与 DSL 图表）。 |
 | `GET /api/sources/formats` | 返回全部 10 种确定性工程源格式转译器说明与最小示例。 |
 | `POST /api/sources/convert` | 将 `sql_ddl`、`open_api`、`json_schema`、`graphql_sdl`、`protobuf`、`markdown_outline`、`json`、`cargo_metadata`、`go_mod_graph`、`package_lock` 确定性转译为 Mermaid 或 DOT；支持 JSON 请求体 `{"format", "input"}` 或 `?format=<slug>` 传原始文本（适合 OpenAPI 等本身为 JSON 的输入），传 `render=<svg\|png\|...>` 可直接返回渲染图像。 |
 | `GET /api/fonts/default` | 返回内嵌 `Roboto` 字体文件，用于保证浏览器 SVG 文本与服务端排版一致。 |
@@ -43,24 +43,28 @@ curl -sX POST 'http://127.0.0.1:5000/api/charts/short-links?format=png&scale=2' 
 
 所有图表 JSON 参数在渲染前均会执行严格校验：未知字段（带拼写相近提示）、类型错误、未知枚举或尺寸超限都会直接返回 HTTP `400` JSON `{ "message", "category", "code", "status", "extra" }`，不会静默忽略。
 
-- **`type`**（共 40 类，省略或为空时默认 `"bar"`）：`bar`、`horizontal_bar`、`line`、`pie`、`radar`、`scatter`、`candlestick`、`table`、`heatmap`、`funnel`、`waterfall`、`calendar`、`gauge`（别名 `guage`）、`treemap`、`box_plot`、`sunburst`、`sankey`、`tree`、`graph`、`parallel`、`theme_river`、`histogram`、`polar_bar`、`chord`、`gantt`、`stat`、`timeline`、`word_cloud`、`map`、`lines`、`bullet`、`multi`（别名 `multi_chart`），以及 8 种图语言：`mermaid`、`dot`（`graphviz`）、`c4`（`structurizr`）、`d2`、`dbml`、`plantuml`（`puml`、`plant_uml`）、`wavedrom`（`wave_drom`）、`svgbob`（`bob`）。
+- **`type`**（共 41 类，省略或为空时默认 `"bar"`）：`bar`、`horizontal_bar`、`line`、`pie`、`radar`、`scatter`、`candlestick`、`table`、`heatmap`、`funnel`、`waterfall`、`calendar`、`gauge`（别名 `guage`）、`treemap`、`box_plot`（箱线 / 小提琴 / 山脊图）、`sunburst`（旭日 / 冰柱 / 火焰图）、`sankey`、`tree`、`graph`、`parallel`、`theme_river`、`histogram`、`polar_bar`、`chord`、`gantt`、`stat`、`timeline`、`word_cloud`、`map`、`lines`、`bullet`、`venn`、`multi`（别名 `multi_chart`），以及 8 种图语言：`mermaid`、`dot`（`graphviz`）、`c4`（`structurizr`）、`d2`、`dbml`、`plantuml`（`puml`、`plant_uml`）、`wavedrom`（`wave_drom`）、`svgbob`（`bob`）。
 - **`axis_precision` / `value_precision`**：可选整数（`0`–`20`），分别控制 `y_axis_configs` / `parallel` 平行坐标轴刻度（`axis_precision`）以及 `gauge` 仪表盘指标数值（`value_precision`）的小数位数。
-- **`theme`**：支持 10 种内置主题：`light`、`dark`、`ant`、`vintage`、`shine`、`walden`、`westeros`、`chalk`、`grafana`、`shadcn`（以及通过 `CHARTS_THEME_<name>` 注册的自定义主题）。
+- **`theme`**：支持 10 种内置主题：`light`、`dark`、`ant`、`vintage`、`shine`、`walden`、`westeros`、`chalk`、`grafana`、`shadcn`（以及通过 `CHARTS_THEME_<name>` 注册的自定义主题），也支持直接传入内联主题覆盖对象（`{ "extends"?: "<name>", ... }`）。
+- **`dark_theme`**：可选内置主题名或内联主题对象，在 SVG 中嵌入 `@media (prefers-color-scheme: dark)` 规则实现浅/深色自适应。
 - **`scale`**：位图缩放倍率，范围 `1.0`–`4.0`（`svg` 会忽略）。HTTP API 默认 `1.0`，MCP 与 Web 工作台默认 `2.0`，缩放后像素边长仍受 `LIMITS_MAXCANVASSIDE` 限制。
 - **`quality`**：范围 `0`–`100`（默认 `0`）。对 **PNG**：`0` 保持无损 32-bit RGBA PNG，`1`–`100` 使用 NeuQuant 减色（64–256 色、deflate 1–9）；对 **JPEG / AVIF**：`0` 分别使用默认质量 `92` / `90`；**WebP** 为无损编码。
 - **`compact`**：设为 `true` 时压缩 SVG（去空白、相对路径、合并网格线，画面不变体积缩小约 20–30%；位图输出会先压缩 SVG 再栅格化）。
 - **`sketch`**：设为 `true` 或 `{"roughness", "seed", "font_family"}` 时为任意图表开启手绘草图渲染风格。
+- **`animation`**：设为 `true` 或 `{"duration_ms", "stagger_ms", "easing"}` 可为全部 41 类图表（32 种核心图表、`multi` 与 8 种图语言）开启 SVG 入场动画。
+- **`text_as_paths`**：设为 `true` 时将 SVG 文本转为矢量 `<path>` 轮廓，脱离客户端字体依赖保持一致显示。
+- **`tooltip_show`**：设为 `true` 时嵌入交互式 SVG 悬停提示（tooltip）。
 - **`font_family`**：默认 `Roboto`。未注册字体会静默回退到 `Roboto` 测量文字宽度；包含中文等 CJK 字符时，请显式指定已加载的中文字体（如 `"Noto Sans SC"`）。
 - **`geo_json`**：`map` 与 `lines` 支持直接传入 GeoJSON 对象或预注册地图名（内置 `"demo"`，或通过 `CHARTS_MAP_PATH` 加载）。
 - **`texts`**：在图表任意位置叠加文字、来源标注或水印（`reserve: true` 时预留边距空间）。
 
-全部 34 类图表的图库与完整字段表，请访问运行中服务的 `GET /llms-full.txt`，或查阅主仓 [`charts-rs/docs/gallery.md`](https://github.com/vicanso/charts-rs/blob/main/docs/gallery.md) 与 [`charts-rs/docs/json-zh.md`](https://github.com/vicanso/charts-rs/blob/main/docs/json-zh.md)。
+全部 41 类图表的图库与完整字段表，请访问运行中服务的 `GET /llms-full.txt`，或查阅主仓 [`charts-rs/docs/gallery.md`](https://github.com/vicanso/charts-rs/blob/main/docs/gallery.md) 与 [`charts-rs/docs/json-zh.md`](https://github.com/vicanso/charts-rs/blob/main/docs/json-zh.md)。
 
 ## Mermaid 图表支持
 
-`type: "mermaid"` 无需 Puppeteer 或 Chromium，纯 Rust 支持 **24 种规范图** 与 **10 个别名**：
+`type: "mermaid"` 无需 Puppeteer 或 Chromium，纯 Rust 支持 **26 种规范图** 与 **10 个别名**：
 
-- **规范图**：`flowchart`、`sequenceDiagram`、`stateDiagram-v2`、`classDiagram`、`erDiagram`、`mindmap`、`quadrantChart`、`pie`、`gantt`、`sankey-beta`、`xychart-beta`、`radar-beta`、`treemap-beta`、`timeline`、`packet-beta`、`kanban`、`gitGraph`、`block-beta`、`architecture-beta`、`C4Context`、`C4Container`、`C4Component`、`C4Dynamic`、`C4Deployment`
+- **规范图**：`flowchart`、`sequenceDiagram`、`stateDiagram-v2`、`classDiagram`、`erDiagram`、`mindmap`、`quadrantChart`、`pie`、`gantt`、`sankey-beta`、`xychart-beta`、`radar-beta`、`treemap-beta`、`timeline`、`packet-beta`、`kanban`、`gitGraph`、`block-beta`、`architecture-beta`、`journey`、`requirementDiagram`、`C4Context`、`C4Container`、`C4Component`、`C4Dynamic`、`C4Deployment`
 - **别名**：`graph` → `flowchart`、`stateDiagram` → `stateDiagram-v2`、`classDiagram-v2` → `classDiagram`、`sankey` → `sankey-beta`、`xychart` → `xychart-beta`、`radar` → `radar-beta`、`treemap` → `treemap-beta`、`packet` → `packet-beta`、`block` → `block-beta`、`architecture` → `architecture-beta`
 - **主题变量与手绘**：支持 frontmatter `theme: base` + `themeVariables`（或 JSON `"theme_variables"` 覆盖）以及手绘模式 `look: handDrawn` / `handDrawnSeed`（或 JSON `"sketch"`）。
 - **超链接安全策略（`allow_links`）**：HTTP 接口默认 `true`（仅放行 `http://`、`https://`、`mailto:` 与相对路径，拦截 `javascript:`/`data:`）；MCP 工具 `render_diagram` 与 `render_chart("mermaid")` 为安全起见默认 `false`。
@@ -89,9 +93,9 @@ curl -sX POST 'http://127.0.0.1:5000/api/charts/short-links?format=png&scale=2' 
 
 ## MCP Server（`/mcp`）
 
-服务在 `/mcp` 提供无状态 Streamable HTTP MCP 接口，收敛为 7 个统一工具与 11 个资源/模板：
+服务在 `/mcp` 提供无状态 Streamable HTTP MCP 接口，覆盖 41 类图表与 8 种图语言，收敛为 7 个统一工具与 11 个资源/模板：
 
-- **工具（7 个）**：`list_chart_types`、`get_chart_schema`（`essential` / `full`）、`validate_chart`、`render_chart`、`validate_diagram`、`render_diagram`、`convert_source`（MCP 位图输出默认 `png`、`scale: 2`）。
+- **工具（7 个）**：`list_chart_types`、`get_chart_schema`（`essential` / `full`）、`validate_chart`、`render_chart`、`validate_diagram`、`render_diagram`（亦支持 `dark_theme`、`text_as_paths` 与 `animation`）、`convert_source`（MCP 位图输出默认 `png`、`scale: 2`）。
 - **资源与模板（11 个）**：`charts://themes`、`charts://fonts`、`charts://maps`、`charts://diagrams`、`charts://sources`、`charts://mermaid/capabilities`、`charts://selection-guide`、`charts://llms.txt`、`charts://llms-full.txt`、`charts://examples/{type}`、`charts://examples/mermaid/{diagram}`。
 
 在 Claude Code 中或 `.mcp.json` 中接入：

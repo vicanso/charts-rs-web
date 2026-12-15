@@ -548,6 +548,26 @@
     }
   },
   {
+    "id": "sunburstFlameGraph",
+    "chart_type": "sunburst",
+    "label_zh": "火焰图 / 冰柱图",
+    "label_en": "Flame / Icicle graph",
+    "short": "Flame",
+    "hint_zh": "折叠调用栈与矩形层级",
+    "hint_en": "Folded stacks & icicle hierarchy",
+    "glyph": "sunburst",
+    "options": {
+      "type": "sunburst",
+      "layout": "icicle",
+      "icicle_orient": "bottom_up",
+      "width": 720,
+      "height": 420,
+      "title_text": "Request Handler CPU Profile",
+      "sub_title_text": "Bottom-up flame graph from folded call stacks",
+      "folded": "main;http::serve;router::dispatch;auth::verify_jwt 120\nmain;http::serve;router::dispatch;handler::render_chart;schema::validate 180\nmain;http::serve;router::dispatch;handler::render_chart;layout::solve 340\nmain;http::serve;router::dispatch;handler::render_chart;svg::emit 210\nmain;http::serve;router::dispatch;handler::render_chart;resvg::rasterize;tiny_skia::fill 460\nmain;http::serve;router::dispatch;handler::render_chart;resvg::rasterize;png::encode 190\nmain;http::serve;middleware::compress;brotli::compress 150\nmain;http::serve;middleware::metrics 45"
+    }
+  },
+  {
     "id": "polarBarChart",
     "chart_type": "polar_bar",
     "label_zh": "极坐标柱状图",

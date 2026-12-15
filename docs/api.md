@@ -16,7 +16,7 @@
 | `GET /s/{id}[.{ext}]?format=<...>&scale=<1..4>` | Render a stored short link; an optional extension (`.svg`, `.png`, `.jpeg`, `.jpg`, `.webp`, `.avif`) overrides the output format, while unrecognized suffixes fall back to the stored format (`?format`/`?scale` query overrides take precedence; returns `404` if missing or expired). |
 | `GET /api/charts/short-links/{id}` | Retrieve stored metadata and raw `options` JSON (used by the Workbench `/?s={id}` reload flow; `expires_at` is `null` for SQL stores). |
 | `GET /api/basic-info` | Return `families`, `themes`, `maps`, `chart_types`, `version`, `diagram_languages`, and `source_formats`. |
-| `GET /api/examples` | Return the unified Gallery catalog (114 verified examples: 70 chart variants + 27 Mermaid + 17 Diagram DSLs). |
+| `GET /api/examples` | Return the unified Gallery catalog (119 verified examples: 73 chart variants + 29 Mermaid + 17 Diagram DSLs). |
 | `GET /api/sources/formats` | List all 10 deterministic source-format transpilers with descriptions and minimal valid inputs. |
 | `POST /api/sources/convert` | Transpile structured input (`sql_ddl`, `open_api`, `json_schema`, `graphql_sdl`, `protobuf`, `markdown_outline`, `json`, `cargo_metadata`, `go_mod_graph`, `package_lock`) to Mermaid or DOT; pass `?format=<slug>` for raw input bodies, or JSON `{"format", "input"}`. Add `render=<svg\|png\|...>` to render directly. |
 | `GET /api/fonts/default` | Serve embedded `Roboto` TTF font for browser SVG text consistency. |
@@ -43,13 +43,17 @@ curl -sX POST 'http://127.0.0.1:5000/api/charts/short-links?format=png&scale=2' 
 
 Every chart payload is strictly validated before rendering: unknown keys (with typo hints), mismatched types, invalid enum values, or out-of-bounds dimensions return HTTP `400` JSON `{ "message", "category", "code", "status", "extra" }` instead of being silently ignored.
 
-- **`type`** (40 supported types, defaults to `"bar"`): `bar`, `horizontal_bar`, `line`, `pie`, `radar`, `scatter`, `candlestick`, `table`, `heatmap`, `funnel`, `waterfall`, `calendar`, `gauge` (alias `guage`), `treemap`, `box_plot`, `sunburst`, `sankey`, `tree`, `graph`, `parallel`, `theme_river`, `histogram`, `polar_bar`, `chord`, `gantt`, `stat`, `timeline`, `word_cloud`, `map`, `lines`, `bullet`, `multi` (alias `multi_chart`), and 8 diagram DSLs: `mermaid`, `dot` (`graphviz`), `c4` (`structurizr`), `d2`, `dbml`, `plantuml` (`puml`, `plant_uml`), `wavedrom` (`wave_drom`), `svgbob` (`bob`).
+- **`type`** (41 supported types, defaults to `"bar"`): `bar`, `horizontal_bar`, `line`, `pie`, `radar`, `scatter`, `candlestick`, `table`, `heatmap`, `funnel`, `waterfall`, `calendar`, `gauge` (alias `guage`), `treemap`, `box_plot` (box / violin / ridgeline), `sunburst` (sunburst / icicle / flame graph), `sankey`, `tree`, `graph`, `parallel`, `theme_river`, `histogram`, `polar_bar`, `chord`, `gantt`, `stat`, `timeline`, `word_cloud`, `map`, `lines`, `bullet`, `venn`, `multi` (alias `multi_chart`), and 8 diagram DSLs: `mermaid`, `dot` (`graphviz`), `c4` (`structurizr`), `d2`, `dbml`, `plantuml` (`puml`, `plant_uml`), `wavedrom` (`wave_drom`), `svgbob` (`bob`).
 - **`axis_precision` / `value_precision`**: Optional integers (`0`–`20`) controlling fixed decimal places for `y_axis_configs` / `parallel` axis labels (`axis_precision`) and `gauge` series values (`value_precision`).
-- **`theme`**: `light`, `dark`, `ant`, `vintage`, `shine`, `walden`, `westeros`, `chalk`, `grafana`, `shadcn` (plus custom themes registered via `CHARTS_THEME_<name>`).
+- **`theme`**: `light`, `dark`, `ant`, `vintage`, `shine`, `walden`, `westeros`, `chalk`, `grafana`, `shadcn` (plus custom themes registered via `CHARTS_THEME_<name>`), or an inline theme override object (`{ "extends"?: "<name>", ... }`).
+- **`dark_theme`**: Optional built-in theme name or inline theme object; embeds `@media (prefers-color-scheme: dark)` rules for adaptive light/dark SVGs.
 - **`scale`**: Raster pixel scale factor in `1.0`–`4.0` (ignored for SVG). HTTP API defaults to `1.0`; MCP & Web Workbench default to `2.0`. Scaled edges are bounded by `LIMITS_MAXCANVASSIDE`.
 - **`quality`**: `0`–`100` (default `0`). For **PNG**, `0` keeps lossless 32-bit RGBA PNG while `1`–`100` applies NeuQuant palette quantization (64–256 colors, deflate 1–9). For **JPEG** / **AVIF**, `0` uses `92` / `90`. **WebP** is lossless.
 - **`compact`**: Set `true` to strip whitespace, convert paths to relative coordinates, and merge grid lines (typically 20–30% smaller SVGs; raster endpoints compress SVG before rasterizing).
 - **`sketch`**: Set `true` or `{"roughness", "seed", "font_family"}` to apply hand-drawn sketch styling to shapes, strokes, and charts.
+- **`animation`**: Set `true` or `{"duration_ms", "stagger_ms", "easing"}` to enable CSS entrance animations in SVG across all 41 chart types (32 core charts, `multi`, and 8 diagram DSLs).
+- **`text_as_paths`**: Set `true` to outline SVG text into vector `<path>` glyphs so rendering does not depend on viewer fonts.
+- **`tooltip_show`**: Set `true` to embed interactive SVG hover tooltips.
 - **`font_family`**: Defaults to `Roboto`. Unregistered font names fall back to `Roboto` for text measurement; for CJK text, specify a loaded CJK font such as `"Noto Sans SC"`.
 - **`geo_json`**: Pass either a GeoJSON object or a registered map name (built-in `"demo"`, or loaded via `CHARTS_MAP_PATH`) for `map` and `lines`.
 - **`texts`**: Overlay annotations, source captions, or watermarks (`reserve: true` allocates margin space).
@@ -58,9 +62,9 @@ For the full chart gallery (including Graphviz DOT) and complete per-field JSON 
 
 ## Mermaid Diagrams
 
-`type: "mermaid"` renders **24 canonical diagram types** and **10 aliases** directly in Rust without Puppeteer or Chromium:
+`type: "mermaid"` renders **26 canonical diagram types** and **10 aliases** directly in Rust without Puppeteer or Chromium:
 
-- **Canonical**: `flowchart`, `sequenceDiagram`, `stateDiagram-v2`, `classDiagram`, `erDiagram`, `mindmap`, `quadrantChart`, `pie`, `gantt`, `sankey-beta`, `xychart-beta`, `radar-beta`, `treemap-beta`, `timeline`, `packet-beta`, `kanban`, `gitGraph`, `block-beta`, `architecture-beta`, `C4Context`, `C4Container`, `C4Component`, `C4Dynamic`, `C4Deployment`
+- **Canonical**: `flowchart`, `sequenceDiagram`, `stateDiagram-v2`, `classDiagram`, `erDiagram`, `mindmap`, `quadrantChart`, `pie`, `gantt`, `sankey-beta`, `xychart-beta`, `radar-beta`, `treemap-beta`, `timeline`, `packet-beta`, `kanban`, `gitGraph`, `block-beta`, `architecture-beta`, `journey`, `requirementDiagram`, `C4Context`, `C4Container`, `C4Component`, `C4Dynamic`, `C4Deployment`
 - **Aliases**: `graph` → `flowchart`, `stateDiagram` → `stateDiagram-v2`, `classDiagram-v2` → `classDiagram`, `sankey` → `sankey-beta`, `xychart` → `xychart-beta`, `radar` → `radar-beta`, `treemap` → `treemap-beta`, `packet` → `packet-beta`, `block` → `block-beta`, `architecture` → `architecture-beta`
 - **Styling & Sketch**: Supports frontmatter `theme: base` + `themeVariables` (and JSON `"theme_variables"` overrides) as well as hand-drawn `look: handDrawn` / `handDrawnSeed` (or JSON `"sketch"`).
 - **Link safety (`allow_links`)**: Defaults to `true` on HTTP API (allowing `http://`, `https://`, `mailto:`, and relative URLs while blocking `javascript:`/`data:`), and defaults to `false` in MCP `render_diagram` / `render_chart("mermaid")`.
@@ -89,9 +93,9 @@ In addition to `mermaid` and Graphviz `dot`, `charts-rs` natively renders 6 new 
 
 ## MCP Server (`/mcp`)
 
-The stateless Streamable HTTP MCP endpoint (`/mcp`) lets AI assistants inspect live capabilities, validate options, transpile structured inputs, and render any of the 40 chart types / 8 diagram languages:
+The stateless Streamable HTTP MCP endpoint (`/mcp`) lets AI assistants inspect live capabilities, validate options, transpile structured inputs, and render any of the 41 chart types / 8 diagram languages:
 
-- **Tools (7)**: `list_chart_types`, `get_chart_schema` (`essential` / `full`), `validate_chart`, `render_chart`, `validate_diagram`, `render_diagram`, `convert_source` (MCP raster output defaults to `png` at `scale: 2`).
+- **Tools (7)**: `list_chart_types`, `get_chart_schema` (`essential` / `full`), `validate_chart`, `render_chart`, `validate_diagram`, `render_diagram` (also accepts `dark_theme`, `text_as_paths`, and `animation`), `convert_source` (MCP raster output defaults to `png` at `scale: 2`).
 - **Resources & Templates (11)**: `charts://themes`, `charts://fonts`, `charts://maps`, `charts://diagrams`, `charts://sources`, `charts://mermaid/capabilities`, `charts://selection-guide`, `charts://llms.txt`, `charts://llms-full.txt`, `charts://examples/{type}`, `charts://examples/mermaid/{diagram}`.
 
 Connect with Claude Code or `.mcp.json`:
