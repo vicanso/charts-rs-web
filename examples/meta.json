@@ -12,7 +12,9 @@
     "statCard",
     "wordCloud",
     "vennChart",
-    "mapChart"
+    "mapChart",
+    "sourceGoModGraph",
+    "sourceSqlDdl"
   ],
   "categories": [
     {
@@ -56,6 +58,12 @@
       "title_zh": "架构与 DSL 图表",
       "title_en": "Diagrams & DSL",
       "file": "diagrams.json"
+    },
+    {
+      "key": "sources",
+      "title_zh": "工程源格式",
+      "title_en": "Source formats",
+      "file": "sources.json"
     },
     {
       "key": "other",

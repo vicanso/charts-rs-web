@@ -20,7 +20,7 @@
 
 - **Zero browser runtime**: Pure-Rust SVG generation and raster encoding (`SVG`, `PNG`, `JPEG`, `WebP`, `AVIF`) with HiDPI `scale` (`1`–`4`) and quality controls.
 - **41 chart types + 8 diagram DSLs + 10 source transpilers**: Covers bar/lollipop/dumbbell, line/slope, pie, scatter, candlestick, violin/box/ridgeline plot, heatmap, radar, stat, timeline, bullet, word cloud, venn, sankey, chord, treemap, sunburst/icicle/flame graph, gantt, GeoJSON map/bubble/flows, inline-sparkline tables, `MultiChart` grid/composites, sketch mode, adaptive `dark_theme`, `text_as_paths`, SVG `animation`, 26 canonical Mermaid engines (including Mermaid C4, `journey`, and `requirementDiagram`), Graphviz DOT (`digraph`/`graph`), C4 (Structurizr/Mermaid/PlantUML), D2, DBML, PlantUML, WaveDrom, svgbob, plus deterministic transpilers for SQL DDL, OpenAPI, JSON Schema, GraphQL SDL, Protobuf, Markdown, JSON, Cargo, Go, and npm lockfiles.
-- **Interactive Web Workbench & Gallery**: Embedded React + Monaco workspace with 119 curated examples (73 chart variants + 29 Mermaid + 17 diagram DSLs), dual source & `JSON` editor modes across all 8 diagram DSLs, a one-click source-format importer/transpiler, light/dark sync, and short-link sharing (`/s/{id}` and `/?s={id}`).
+- **Interactive Web Workbench & Gallery**: Embedded React + Monaco workspace with 129 curated examples (73 chart variants + 29 Mermaid + 17 diagram DSLs + 10 source formats), dual source & `JSON` editor modes across all 8 diagram DSLs and 10 source formats, a one-click source-format importer/transpiler, light/dark sync, and short-link sharing (`/s/{id}` and `/?s={id}`).
 - **Stateless MCP Server (`/mcp`) & LLM Docs (`/llms.txt`, `/llms-full.txt`)**: Streamable HTTP MCP converged to 7 unified tools (`list_chart_types`, `get_chart_schema`, `validate_chart`, `render_chart`, `validate_diagram`, `render_diagram`, `convert_source`) and 11 `charts://` resources/templates, with Draft 2020-12 JSON Schemas and multi-issue pre-validation.
 - **Pluggable Short-Link Storage**: Bounded in-memory TTL store by default, or switch to **Redis** (standalone, TLS, Cluster) with TTL, or **PostgreSQL / MySQL** via pure-Rust **SQLx** for permanent storage.
 
@@ -55,6 +55,12 @@ curl -sX POST http://127.0.0.1:5000/api/charts/svg \
   -H 'Content-Type: application/json' \
   -d '{"type":"d2","source":"direction: right\nweb -> api: HTTPS\napi -> db: SQL"}' \
   -o arch.svg
+
+# Render `go mod graph` dependencies directly via `/api/charts/svg` (all 10 source formats also support `/api/charts/*` and `/api/charts/short-links`)
+curl -sX POST http://127.0.0.1:5000/api/charts/svg \
+  -H 'Content-Type: application/json' \
+  -d '{"type":"go_mod_graph","source":"example.com/app github.com/gin-gonic/gin@v1.10.0"}' \
+  -o gomod.svg
 
 # Transpile SQL DDL directly into a Mermaid ER diagram SVG
 curl -sX POST 'http://127.0.0.1:5000/api/sources/convert?format=sql_ddl&render=svg' \

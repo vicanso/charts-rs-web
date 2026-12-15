@@ -182,6 +182,7 @@ pub fn render_llms_txt() -> String {
         - `GET /llms-full.txt`: Complete single-file reference with full JSON option tables and all {total_examples} examples.\n\n\
         Notes:\n\
         - Set `\"type\"` in the JSON payload (empty/omitted defaults to `\"bar\"`; aliases `\"multi_chart\"` -> `\"multi\"`, `\"guage\"` -> `\"gauge\"`, `\"graphviz\"` -> `\"dot\"`, `\"puml\"`/`\"plant_uml\"` -> `\"plantuml\"`, `\"structurizr\"` -> `\"c4\"`, `\"bob\"` -> `\"svgbob\"`, `\"wave_drom\"` -> `\"wavedrom\"` are accepted; unknown `\"type\"` returns HTTP 400 JSON `{{\"message\", \"category\", \"code\", \"status\"}}`).\n\
+        - All 10 `sources` slugs (`sql_ddl`, `markdown_outline`, `json`, `open_api`, `json_schema`, `graphql_sdl`, `protobuf`, `cargo_metadata`, `go_mod_graph`, `package_lock`, plus aliases like `\"gomod\"`) or `{{\"type\": \"source\", \"format\": \"<slug>\", \"source\"|\"input\": ...}}` are also accepted directly by `/api/charts/{{svg,png,jpeg,webp,avif}}`, `GET /api/charts`, and `/api/charts/short-links`.\n\
         - Raster `scale` supports `1.0`–`4.0` (e.g. `1.5`, `2`, `3`); scaled pixel dimensions are bounded by `max_canvas_side`.\n\
         - Set `\"compact\": true` to emit 20–30% smaller SVGs, `\"sketch\": true` (or `{{\"roughness\", \"seed\", \"font_family\"}}`) for hand-drawn sketch styling, `\"text_as_paths\": true` to outline text into `<path>` glyphs, `\"animation\": true` (or `{{\"duration_ms\", \"stagger_ms\", \"easing\"}}`) for CSS entrance animations, `\"tooltip_show\": true` for interactive SVG tooltips, inline `\"theme\"` objects (`{{\"extends\", ...}}`), and `\"dark_theme\"` (theme name or color override object) for adaptive `@media (prefers-color-scheme: dark)` SVGs.\n\n\
         ```bash\n\
@@ -191,6 +192,9 @@ pub fn render_llms_txt() -> String {
         curl -sX POST http://127.0.0.1:5000/api/charts/svg \\\n\
           -H 'Content-Type: application/json' \\\n\
           -d '{{\"type\":\"d2\",\"source\":\"direction: right\\nweb -> api: HTTPS\\napi -> db: SQL\"}}' -o arch.svg\n\n\
+        curl -sX POST http://127.0.0.1:5000/api/charts/svg \\\n\
+          -H 'Content-Type: application/json' \\\n\
+          -d '{{\"type\":\"go_mod_graph\",\"source\":\"example.com/app github.com/gin-gonic/gin@v1.10.0\"}}' -o gomod.svg\n\n\
         curl -sX POST 'http://127.0.0.1:5000/api/sources/convert?format=sql_ddl&render=svg' \\\n\
           --data-binary 'CREATE TABLE users (id INT PRIMARY KEY);' -o er.svg\n\
         ```\n\n",
@@ -408,6 +412,9 @@ pub fn render_llms_txt() -> String {
         );
     }
     out.push('\n');
+    out.push_str(
+        "All 10 formats can be transpiled via `POST /api/sources/convert` / MCP `convert_source`, or rendered directly via `/api/charts/{svg,png,jpeg,webp,avif}`, `GET /api/charts`, and `/api/charts/short-links` using `\"type\": \"<source_format>\"` (or `\"type\": \"source\", \"format\": \"<source_format>\"`) with `\"source\"` (or `\"input\"`).\n\n",
+    );
 
     out.push_str("## Mermaid Specification\n\n");
     let _ = writeln!(
@@ -628,6 +635,7 @@ mod tests {
         assert!(txt.contains("charts://sources"));
         assert!(txt.contains("charts://selection-guide"));
         assert!(txt.contains("/api/sources/convert"));
+        assert!(txt.contains(r#""type": "source""#));
         assert!(txt.contains("### Core Data Charts & Composition"));
         assert!(txt.contains("### Diagram Languages"));
         assert!(txt.contains("### Disambiguation Rules"));

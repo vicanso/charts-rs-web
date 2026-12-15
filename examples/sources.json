@@ -1,0 +1,152 @@
+[
+  {
+    "id": "sourceGoModGraph",
+    "chart_type": "go_mod_graph",
+    "label_zh": "Go 模块依赖",
+    "label_en": "Go mod graph",
+    "short": "GoMod",
+    "hint_zh": "go mod graph 依赖图转 DOT",
+    "hint_en": "go mod graph edges to Graphviz DOT",
+    "glyph": "source",
+    "options": {
+      "type": "go_mod_graph",
+      "title_text": "Go Module Dependency Graph",
+      "source": "example.com/charts-gateway example.com/render-client@v1.4.0\nexample.com/charts-gateway github.com/gin-gonic/gin@v1.10.0\nexample.com/charts-gateway golang.org/x/sync@v0.10.0\nexample.com/render-client@v1.4.0 golang.org/x/net@v0.34.0\ngithub.com/gin-gonic/gin@v1.10.0 golang.org/x/net@v0.34.0\ngithub.com/gin-gonic/gin@v1.10.0 google.golang.org/protobuf@v1.36.2"
+    }
+  },
+  {
+    "id": "sourceSqlDdl",
+    "chart_type": "sql_ddl",
+    "label_zh": "SQL DDL 表关系",
+    "label_en": "SQL DDL ER",
+    "short": "SQLDDL",
+    "hint_zh": "CREATE TABLE 外键转 Mermaid ER",
+    "hint_en": "CREATE TABLE foreign keys to Mermaid ER",
+    "glyph": "dbml",
+    "options": {
+      "type": "sql_ddl",
+      "title_text": "Workspace SQL Schema",
+      "source": "CREATE TABLE workspaces (\n    id BIGINT PRIMARY KEY,\n    slug VARCHAR(64) NOT NULL UNIQUE,\n    plan VARCHAR(32) NOT NULL\n);\n\nCREATE TABLE api_keys (\n    id BIGINT PRIMARY KEY,\n    workspace_id BIGINT NOT NULL REFERENCES workspaces(id),\n    prefix VARCHAR(16) NOT NULL,\n    expires_at TIMESTAMP\n);\n\nCREATE TABLE render_jobs (\n    id BIGINT PRIMARY KEY,\n    workspace_id BIGINT NOT NULL REFERENCES workspaces(id),\n    api_key_id BIGINT REFERENCES api_keys(id),\n    chart_type VARCHAR(32) NOT NULL,\n    status VARCHAR(16) NOT NULL\n);"
+    }
+  },
+  {
+    "id": "sourceOpenApi",
+    "chart_type": "open_api",
+    "label_zh": "OpenAPI 数据模型",
+    "label_en": "OpenAPI schemas",
+    "short": "OpenAPI",
+    "hint_zh": "OpenAPI 3.0 Schema 转类图",
+    "hint_en": "OpenAPI 3.0 schemas to Mermaid class",
+    "glyph": "source",
+    "options": {
+      "type": "open_api",
+      "title_text": "Hosted Charts OpenAPI Schemas",
+      "source": "{\n  \"openapi\": \"3.0.3\",\n  \"info\": {\n    \"title\": \"Hosted Charts API\",\n    \"version\": \"2.7.0\"\n  },\n  \"components\": {\n    \"schemas\": {\n      \"RenderRequest\": {\n        \"type\": \"object\",\n        \"required\": [\"chart_type\", \"options\"],\n        \"properties\": {\n          \"chart_type\": {\"type\": \"string\"},\n          \"format\": {\"$ref\": \"#/components/schemas/OutputFormat\"},\n          \"limits\": {\"$ref\": \"#/components/schemas/LimitsProfile\"}\n        }\n      },\n      \"RenderResponse\": {\n        \"type\": \"object\",\n        \"required\": [\"etag\", \"content_type\"],\n        \"properties\": {\n          \"etag\": {\"type\": \"string\"},\n          \"content_type\": {\"type\": \"string\"},\n          \"issues\": {\"type\": \"array\", \"items\": {\"$ref\": \"#/components/schemas/DiagnosticIssue\"}}\n        }\n      },\n      \"DiagnosticIssue\": {\n        \"type\": \"object\",\n        \"required\": [\"code\", \"message\"],\n        \"properties\": {\n          \"code\": {\"type\": \"string\"},\n          \"feature\": {\"type\": \"string\"},\n          \"message\": {\"type\": \"string\"}\n        }\n      },\n      \"LimitsProfile\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"max_nodes\": {\"type\": \"integer\"},\n          \"max_edges\": {\"type\": \"integer\"}\n        }\n      },\n      \"OutputFormat\": {\n        \"type\": \"string\",\n        \"enum\": [\"svg\", \"png\", \"webp\", \"avif\"]\n      }\n    }\n  }\n}"
+    }
+  },
+  {
+    "id": "sourceJsonSchema",
+    "chart_type": "json_schema",
+    "label_zh": "JSON Schema 类图",
+    "label_en": "JSON Schema",
+    "short": "JSchema",
+    "hint_zh": "$defs 与 $ref 引用关系转类图",
+    "hint_en": "$defs and $ref relations to Mermaid class",
+    "glyph": "source",
+    "options": {
+      "type": "json_schema",
+      "title_text": "RenderPreset JSON Schema",
+      "source": "{\n  \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n  \"title\": \"RenderPreset\",\n  \"type\": \"object\",\n  \"required\": [\"id\", \"viewport\", \"palette\"],\n  \"properties\": {\n    \"id\": {\"type\": \"string\"},\n    \"viewport\": {\"$ref\": \"#/$defs/Viewport\"},\n    \"palette\": {\"$ref\": \"#/$defs/Palette\"},\n    \"raster\": {\"$ref\": \"#/$defs/RasterBudget\"}\n  },\n  \"$defs\": {\n    \"Viewport\": {\n      \"type\": \"object\",\n      \"required\": [\"width\", \"height\"],\n      \"properties\": {\n        \"width\": {\"type\": \"number\"},\n        \"height\": {\"type\": \"number\"}\n      }\n    },\n    \"Palette\": {\n      \"type\": \"object\",\n      \"required\": [\"background\", \"colors\"],\n      \"properties\": {\n        \"background\": {\"type\": \"string\"},\n        \"colors\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}\n      }\n    },\n    \"RasterBudget\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"scale\": {\"type\": \"number\"},\n        \"max_pixels\": {\"type\": \"integer\"}\n      }\n    }\n  }\n}"
+    }
+  },
+  {
+    "id": "sourceGraphqlSdl",
+    "chart_type": "graphql_sdl",
+    "label_zh": "GraphQL SDL 模型",
+    "label_en": "GraphQL SDL",
+    "short": "GraphQL",
+    "hint_zh": "GraphQL 类型与接口转类图",
+    "hint_en": "GraphQL types & interfaces to Mermaid class",
+    "glyph": "source",
+    "options": {
+      "type": "graphql_sdl",
+      "title_text": "Render API GraphQL SDL",
+      "source": "enum DiagramEngine {\n  MERMAID\n  DOT\n  DBML\n  WAVEDROM\n  SVGBOB\n  PLANTUML\n  C4\n  D2\n}\n\ninterface Node {\n  id: ID!\n}\n\ntype RenderQuota implements Node {\n  id: ID!\n  maxNodes: Int!\n  maxEdges: Int!\n}\n\ntype RenderJob implements Node {\n  id: ID!\n  engine: DiagramEngine!\n  quota: RenderQuota!\n  svgBytes: Int!\n}\n\ninput RenderInput {\n  engine: DiagramEngine!\n  source: String!\n}\n\ntype Query {\n  job(id: ID!): RenderJob\n}\n\ntype Mutation {\n  render(input: RenderInput!): RenderJob!\n}"
+    }
+  },
+  {
+    "id": "sourceProtobuf",
+    "chart_type": "protobuf",
+    "label_zh": "Protobuf 消息定义",
+    "label_en": "Protobuf schema",
+    "short": "Proto",
+    "hint_zh": "proto3 消息、枚举与 RPC 服务",
+    "hint_en": "proto3 messages, enums & RPC service",
+    "glyph": "source",
+    "options": {
+      "type": "protobuf",
+      "title_text": "charts.v1 Protobuf Schema",
+      "source": "syntax = \"proto3\";\npackage charts.v1;\n\nenum Format {\n  FORMAT_UNSPECIFIED = 0;\n  FORMAT_SVG = 1;\n  FORMAT_PNG = 2;\n  FORMAT_WEBP = 3;\n}\n\nmessage LimitsConfig {\n  uint32 max_nodes = 1;\n  uint32 max_edges = 2;\n  uint64 max_layout_work = 3;\n}\n\nmessage RenderRequest {\n  string language = 1;\n  string source = 2;\n  Format format = 3;\n  LimitsConfig limits = 4;\n}\n\nmessage RenderReply {\n  bytes payload = 1;\n  string fingerprint = 2;\n}\n\nservice Renderer {\n  rpc Render(RenderRequest) returns (RenderReply);\n}"
+    }
+  },
+  {
+    "id": "sourceMarkdownOutline",
+    "chart_type": "markdown_outline",
+    "label_zh": "Markdown 大纲导图",
+    "label_en": "Markdown outline",
+    "short": "MDMap",
+    "hint_zh": "标题与列表大纲转 Mermaid 导图",
+    "hint_en": "Headings & lists to Mermaid mindmap",
+    "glyph": "mermaid",
+    "options": {
+      "type": "markdown_outline",
+      "title_text": "Hosted Rendering Architecture",
+      "source": "# Hosted Rendering Architecture\n## Edge Ingress\n- TLS termination\n- Rate limiter\n- ETag & CDN cache lookup\n## Worker Pool\n- Dedicated spawn_blocking threads\n- Thread-local RenderLimits\n- Raster pixel budget guard\n### Supported Languages\n- Mermaid (26 diagram types)\n- Graphviz DOT & D2\n- PlantUML, C4, DBML, WaveDrom, svgbob\n## Observability\n- Stable error_codes()\n- Bounded feature_tags() telemetry"
+    }
+  },
+  {
+    "id": "sourceJsonHierarchy",
+    "chart_type": "json",
+    "label_zh": "JSON 层级导图",
+    "label_en": "JSON hierarchy",
+    "short": "JSONTree",
+    "hint_zh": "任意 JSON 结构转层级思维导图",
+    "hint_en": "Arbitrary JSON tree to Mermaid mindmap",
+    "glyph": "source",
+    "options": {
+      "type": "json",
+      "title_text": "charts-rs-api Config Tree",
+      "source": "{\n  \"service\": \"charts-rs-api\",\n  \"runtime\": {\n    \"edition\": \"2024\",\n    \"worker_pool\": \"spawn_blocking\",\n    \"deterministic\": true\n  },\n  \"limits\": {\n    \"max_nodes\": 2000,\n    \"max_edges\": 8000,\n    \"max_layout_work\": 2000000,\n    \"max_pixels\": 16777216\n  },\n  \"features\": {\n    \"diagrams\": [\"mermaid\", \"dot\", \"dbml\", \"wavedrom\", \"svgbob\", \"plantuml\", \"c4\", \"d2\"],\n    \"encoders\": [\"png\", \"jpeg\", \"webp\", \"avif\"]\n  }\n}"
+    }
+  },
+  {
+    "id": "sourceCargoMetadata",
+    "chart_type": "cargo_metadata",
+    "label_zh": "Cargo 依赖图",
+    "label_en": "Cargo metadata",
+    "short": "Cargo",
+    "hint_zh": "cargo metadata 工作区依赖图",
+    "hint_en": "cargo metadata workspace dependencies",
+    "glyph": "dot",
+    "options": {
+      "type": "cargo_metadata",
+      "title_text": "Cargo Workspace Dependencies",
+      "source": "{\n  \"packages\": [\n    {\"name\": \"charts-web\", \"version\": \"2.7.0\", \"id\": \"ws#charts-web@2.7.0\"},\n    {\"name\": \"charts-rs\", \"version\": \"2.7.0\", \"id\": \"ws#charts-rs@2.7.0\"},\n    {\"name\": \"axum\", \"version\": \"0.8.1\", \"id\": \"reg#axum@0.8.1\"},\n    {\"name\": \"serde_json\", \"version\": \"1.0.154\", \"id\": \"reg#serde_json@1.0.154\"},\n    {\"name\": \"resvg\", \"version\": \"0.50.0\", \"id\": \"reg#resvg@0.50.0\"},\n    {\"name\": \"ttf-parser\", \"version\": \"0.25.1\", \"id\": \"reg#ttf-parser@0.25.1\"},\n    {\"name\": \"tokio\", \"version\": \"1.44.0\", \"id\": \"reg#tokio@1.44.0\"}\n  ],\n  \"workspace_members\": [\"ws#charts-web@2.7.0\", \"ws#charts-rs@2.7.0\"],\n  \"resolve\": {\n    \"nodes\": [\n      {\n        \"id\": \"ws#charts-web@2.7.0\",\n        \"dependencies\": [\"ws#charts-rs@2.7.0\", \"reg#axum@0.8.1\", \"reg#tokio@1.44.0\"]\n      },\n      {\n        \"id\": \"ws#charts-rs@2.7.0\",\n        \"dependencies\": [\"reg#serde_json@1.0.154\", \"reg#resvg@0.50.0\", \"reg#ttf-parser@0.25.1\"]\n      }\n    ]\n  }\n}"
+    }
+  },
+  {
+    "id": "sourcePackageLock",
+    "chart_type": "package_lock",
+    "label_zh": "npm 依赖图",
+    "label_en": "npm package-lock",
+    "short": "NpmLock",
+    "hint_zh": "package-lock.json 依赖树转 DOT",
+    "hint_en": "package-lock.json tree to Graphviz DOT",
+    "glyph": "dot",
+    "options": {
+      "type": "package_lock",
+      "title_text": "npm Dependency Graph",
+      "source": "{\n  \"name\": \"charts-docs-portal\",\n  \"version\": \"1.2.0\",\n  \"lockfileVersion\": 3,\n  \"packages\": {\n    \"\": {\n      \"name\": \"charts-docs-portal\",\n      \"version\": \"1.2.0\",\n      \"dependencies\": {\n        \"hono\": \"^4.6.0\",\n        \"lucide-static\": \"^0.460.0\"\n      }\n    },\n    \"node_modules/hono\": {\n      \"version\": \"4.6.10\",\n      \"dependencies\": {\n        \"mime-types\": \"^2.1.35\"\n      }\n    },\n    \"node_modules/mime-types\": {\n      \"version\": \"2.1.35\",\n      \"dependencies\": {\n        \"mime-db\": \"^1.52.0\"\n      }\n    },\n    \"node_modules/mime-db\": {\n      \"version\": \"1.52.0\"\n    },\n    \"node_modules/lucide-static\": {\n      \"version\": \"0.460.0\"\n    }\n  }\n}"
+    }
+  }
+]

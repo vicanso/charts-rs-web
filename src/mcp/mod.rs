@@ -3082,12 +3082,21 @@ mod tests {
             "charts://examples/mermaid/requirementDiagram",
             "charts://examples/mermaid/packet",
             "charts://examples/mermaid/C4Container",
+            "charts://examples/go_mod_graph",
+            "charts://examples/gomod",
         ] {
             let (body, mime) =
                 read_resource_content(uri).unwrap_or_else(|e| panic!("{uri}: {e:?}"));
             assert_eq!(mime, "application/json");
             let val: Value = serde_json::from_str(&body).unwrap();
             assert!(val.is_object());
+        }
+
+        for uri in ["charts://examples/go_mod_graph", "charts://examples/gomod"] {
+            let (body, _) = read_resource_content(uri).unwrap();
+            let val: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(val["chart_type"], "go_mod_graph");
+            assert_eq!(val["examples"][0]["id"], "sourceGoModGraph");
         }
 
         let (guide_body, _) = read_resource_content("charts://selection-guide").unwrap();

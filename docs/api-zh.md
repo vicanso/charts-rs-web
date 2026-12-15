@@ -16,7 +16,7 @@
 | `GET /s/{id}[.{ext}]?format=<...>&scale=<1..4>` | 读取短链配置并渲染输出；支持通过 `.svg` / `.png` / `.jpeg` / `.jpg` / `.webp` / `.avif` 后缀覆盖输出格式，无法识别的后缀自动回退为短链缓存的参数格式（同样支持 `?format=&scale=` 覆盖，Query 参数优先级更高；不存在或已过期返回 `404`）。 |
 | `GET /api/charts/short-links/{id}` | 获取短链保存的原始 JSON 配置与元信息（供工作台 `/?s={id}` 自动回填；SQL 永久存储下 `expires_at` 为 `null`）。 |
 | `GET /api/basic-info` | 返回已加载字体 `families`、内置主题 `themes`、已注册地图 `maps`、支持类型 `chart_types`、版本号以及 `diagram_languages` / `source_formats`。 |
-| `GET /api/examples` | 返回后端统一示例库（119 个已验证示例：73 个图表变体 + 29 个 Mermaid + 17 个架构与 DSL 图表）。 |
+| `GET /api/examples` | 返回后端统一示例库（129 个已验证示例：73 个图表变体 + 29 个 Mermaid + 17 个架构与 DSL 图表 + 10 个工程源格式）。 |
 | `GET /api/sources/formats` | 返回全部 10 种确定性工程源格式转译器说明与最小示例。 |
 | `POST /api/sources/convert` | 将 `sql_ddl`、`open_api`、`json_schema`、`graphql_sdl`、`protobuf`、`markdown_outline`、`json`、`cargo_metadata`、`go_mod_graph`、`package_lock` 确定性转译为 Mermaid 或 DOT；支持 JSON 请求体 `{"format", "input"}` 或 `?format=<slug>` 传原始文本（适合 OpenAPI 等本身为 JSON 的输入），传 `render=<svg\|png\|...>` 可直接返回渲染图像。 |
 | `GET /api/fonts/default` | 返回内嵌 `Roboto` 字体文件，用于保证浏览器 SVG 文本与服务端排版一致。 |
@@ -33,6 +33,12 @@ curl -sX POST 'http://127.0.0.1:5000/api/charts/png?scale=2' \
   -d '{"type":"bar","theme":"grafana","x_axis_data":["Mon","Tue","Wed"],"series_list":[{"name":"Visits","data":[120,185,154]}]}' \
   -o chart.png
 
+# 通过 `/api/charts/svg` 直接将 `go mod graph` 渲染为依赖图 SVG
+curl -sX POST http://127.0.0.1:5000/api/charts/svg \
+  -H 'Content-Type: application/json' \
+  -d '{"type":"go_mod_graph","title_text":"Go Modules","source":"example.com/app github.com/gin-gonic/gin@v1.10.0\ngithub.com/gin-gonic/gin@v1.10.0 golang.org/x/net@v0.34.0"}' \
+  -o gomod.svg
+
 # 创建可分享短链
 curl -sX POST 'http://127.0.0.1:5000/api/charts/short-links?format=png&scale=2' \
   -H 'Content-Type: application/json' \
@@ -43,7 +49,7 @@ curl -sX POST 'http://127.0.0.1:5000/api/charts/short-links?format=png&scale=2' 
 
 所有图表 JSON 参数在渲染前均会执行严格校验：未知字段（带拼写相近提示）、类型错误、未知枚举或尺寸超限都会直接返回 HTTP `400` JSON `{ "message", "category", "code", "status", "extra" }`，不会静默忽略。
 
-- **`type`**（共 41 类，省略或为空时默认 `"bar"`）：`bar`、`horizontal_bar`、`line`、`pie`、`radar`、`scatter`、`candlestick`、`table`、`heatmap`、`funnel`、`waterfall`、`calendar`、`gauge`（别名 `guage`）、`treemap`、`box_plot`（箱线 / 小提琴 / 山脊图）、`sunburst`（旭日 / 冰柱 / 火焰图）、`sankey`、`tree`、`graph`、`parallel`、`theme_river`、`histogram`、`polar_bar`、`chord`、`gantt`、`stat`、`timeline`、`word_cloud`、`map`、`lines`、`bullet`、`venn`、`multi`（别名 `multi_chart`），以及 8 种图语言：`mermaid`、`dot`（`graphviz`）、`c4`（`structurizr`）、`d2`、`dbml`、`plantuml`（`puml`、`plant_uml`）、`wavedrom`（`wave_drom`）、`svgbob`（`bob`）。
+- **`type`**（共 41 类，省略或为空时默认 `"bar"`，另支持 10 种工程源格式）：`bar`、`horizontal_bar`、`line`、`pie`、`radar`、`scatter`、`candlestick`、`table`、`heatmap`、`funnel`、`waterfall`、`calendar`、`gauge`（别名 `guage`）、`treemap`、`box_plot`（箱线 / 小提琴 / 山脊图）、`sunburst`（旭日 / 冰柱 / 火焰图）、`sankey`、`tree`、`graph`、`parallel`、`theme_river`、`histogram`、`polar_bar`、`chord`、`gantt`、`stat`、`timeline`、`word_cloud`、`map`、`lines`、`bullet`、`venn`、`multi`（别名 `multi_chart`），8 种图语言：`mermaid`、`dot`（`graphviz`）、`c4`（`structurizr`）、`d2`、`dbml`、`plantuml`（`puml`、`plant_uml`）、`wavedrom`（`wave_drom`）、`svgbob`（`bob`），以及 10 种工程源格式（`sql_ddl`、`markdown_outline`、`json`、`open_api`、`json_schema`、`graphql_sdl`、`protobuf`、`cargo_metadata`、`go_mod_graph`、`package_lock`，或使用 `{"type":"source","format":"<slug>","source"|"input":...}`）。
 - **`axis_precision` / `value_precision`**：可选整数（`0`–`20`），分别控制 `y_axis_configs` / `parallel` 平行坐标轴刻度（`axis_precision`）以及 `gauge` 仪表盘指标数值（`value_precision`）的小数位数。
 - **`theme`**：支持 10 种内置主题：`light`、`dark`、`ant`、`vintage`、`shine`、`walden`、`westeros`、`chalk`、`grafana`、`shadcn`（以及通过 `CHARTS_THEME_<name>` 注册的自定义主题），也支持直接传入内联主题覆盖对象（`{ "extends"?: "<name>", ... }`）。
 - **`dark_theme`**：可选内置主题名或内联主题对象，在 SVG 中嵌入 `@media (prefers-color-scheme: dark)` 规则实现浅/深色自适应。
@@ -88,7 +94,7 @@ curl -sX POST 'http://127.0.0.1:5000/api/charts/short-links?format=png&scale=2' 
 - **`wavedrom`**：WaveJSON 数字信号时序波形（`signal`）与硬件寄存器位域（`reg`）
 - **`svgbob`**：ASCII 与 Unicode 制表符框图自动矢量化为 SVG
 
-10 种工程源格式转译（`GET /api/sources/formats`、`POST /api/sources/convert`、MCP `convert_source`）：
+10 种工程源格式转译（可通过 `GET /api/sources/formats`、`POST /api/sources/convert`、MCP `convert_source` 转译，也可直接以 `"type": "<slug>"` 或 `{"type": "source", "format": "<slug>", "source"|"input": ...}` 提交给 `/api/charts/*` 与 `/api/charts/short-links` 渲染）：
 `sql_ddl` → Mermaid `erDiagram`；`markdown_outline` / `json` → Mermaid `mindmap`；`open_api` / `json_schema` / `graphql_sdl` / `protobuf` → Mermaid `classDiagram`；`cargo_metadata` / `go_mod_graph` / `package_lock` → Graphviz DOT `digraph`。
 
 ## MCP Server（`/mcp`）

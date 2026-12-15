@@ -16,7 +16,7 @@
 | `GET /s/{id}[.{ext}]?format=<...>&scale=<1..4>` | Render a stored short link; an optional extension (`.svg`, `.png`, `.jpeg`, `.jpg`, `.webp`, `.avif`) overrides the output format, while unrecognized suffixes fall back to the stored format (`?format`/`?scale` query overrides take precedence; returns `404` if missing or expired). |
 | `GET /api/charts/short-links/{id}` | Retrieve stored metadata and raw `options` JSON (used by the Workbench `/?s={id}` reload flow; `expires_at` is `null` for SQL stores). |
 | `GET /api/basic-info` | Return `families`, `themes`, `maps`, `chart_types`, `version`, `diagram_languages`, and `source_formats`. |
-| `GET /api/examples` | Return the unified Gallery catalog (119 verified examples: 73 chart variants + 29 Mermaid + 17 Diagram DSLs). |
+| `GET /api/examples` | Return the unified Gallery catalog (129 verified examples: 73 chart variants + 29 Mermaid + 17 Diagram DSLs + 10 source formats). |
 | `GET /api/sources/formats` | List all 10 deterministic source-format transpilers with descriptions and minimal valid inputs. |
 | `POST /api/sources/convert` | Transpile structured input (`sql_ddl`, `open_api`, `json_schema`, `graphql_sdl`, `protobuf`, `markdown_outline`, `json`, `cargo_metadata`, `go_mod_graph`, `package_lock`) to Mermaid or DOT; pass `?format=<slug>` for raw input bodies, or JSON `{"format", "input"}`. Add `render=<svg\|png\|...>` to render directly. |
 | `GET /api/fonts/default` | Serve embedded `Roboto` TTF font for browser SVG text consistency. |
@@ -33,6 +33,12 @@ curl -sX POST 'http://127.0.0.1:5000/api/charts/png?scale=2' \
   -d '{"type":"bar","theme":"grafana","x_axis_data":["Mon","Tue","Wed"],"series_list":[{"name":"Visits","data":[120,185,154]}]}' \
   -o chart.png
 
+# Render a `go mod graph` dependency diagram directly via `/api/charts/svg`
+curl -sX POST http://127.0.0.1:5000/api/charts/svg \
+  -H 'Content-Type: application/json' \
+  -d '{"type":"go_mod_graph","title_text":"Go Modules","source":"example.com/app github.com/gin-gonic/gin@v1.10.0\ngithub.com/gin-gonic/gin@v1.10.0 golang.org/x/net@v0.34.0"}' \
+  -o gomod.svg
+
 # Create a shareable short link
 curl -sX POST 'http://127.0.0.1:5000/api/charts/short-links?format=png&scale=2' \
   -H 'Content-Type: application/json' \
@@ -43,7 +49,7 @@ curl -sX POST 'http://127.0.0.1:5000/api/charts/short-links?format=png&scale=2' 
 
 Every chart payload is strictly validated before rendering: unknown keys (with typo hints), mismatched types, invalid enum values, or out-of-bounds dimensions return HTTP `400` JSON `{ "message", "category", "code", "status", "extra" }` instead of being silently ignored.
 
-- **`type`** (41 supported types, defaults to `"bar"`): `bar`, `horizontal_bar`, `line`, `pie`, `radar`, `scatter`, `candlestick`, `table`, `heatmap`, `funnel`, `waterfall`, `calendar`, `gauge` (alias `guage`), `treemap`, `box_plot` (box / violin / ridgeline), `sunburst` (sunburst / icicle / flame graph), `sankey`, `tree`, `graph`, `parallel`, `theme_river`, `histogram`, `polar_bar`, `chord`, `gantt`, `stat`, `timeline`, `word_cloud`, `map`, `lines`, `bullet`, `venn`, `multi` (alias `multi_chart`), and 8 diagram DSLs: `mermaid`, `dot` (`graphviz`), `c4` (`structurizr`), `d2`, `dbml`, `plantuml` (`puml`, `plant_uml`), `wavedrom` (`wave_drom`), `svgbob` (`bob`).
+- **`type`** (41 supported types, defaults to `"bar"`, plus 10 source-format transpiler slugs): `bar`, `horizontal_bar`, `line`, `pie`, `radar`, `scatter`, `candlestick`, `table`, `heatmap`, `funnel`, `waterfall`, `calendar`, `gauge` (alias `guage`), `treemap`, `box_plot` (box / violin / ridgeline), `sunburst` (sunburst / icicle / flame graph), `sankey`, `tree`, `graph`, `parallel`, `theme_river`, `histogram`, `polar_bar`, `chord`, `gantt`, `stat`, `timeline`, `word_cloud`, `map`, `lines`, `bullet`, `venn`, `multi` (alias `multi_chart`), 8 diagram DSLs: `mermaid`, `dot` (`graphviz`), `c4` (`structurizr`), `d2`, `dbml`, `plantuml` (`puml`, `plant_uml`), `wavedrom` (`wave_drom`), `svgbob` (`bob`), and 10 source transpilers (`sql_ddl`, `markdown_outline`, `json`, `open_api`, `json_schema`, `graphql_sdl`, `protobuf`, `cargo_metadata`, `go_mod_graph`, `package_lock`, or `{"type":"source","format":"<slug>","source"|"input":...}`).
 - **`axis_precision` / `value_precision`**: Optional integers (`0`–`20`) controlling fixed decimal places for `y_axis_configs` / `parallel` axis labels (`axis_precision`) and `gauge` series values (`value_precision`).
 - **`theme`**: `light`, `dark`, `ant`, `vintage`, `shine`, `walden`, `westeros`, `chalk`, `grafana`, `shadcn` (plus custom themes registered via `CHARTS_THEME_<name>`), or an inline theme override object (`{ "extends"?: "<name>", ... }`).
 - **`dark_theme`**: Optional built-in theme name or inline theme object; embeds `@media (prefers-color-scheme: dark)` rules for adaptive light/dark SVGs.
@@ -88,7 +94,7 @@ In addition to `mermaid` and Graphviz `dot`, `charts-rs` natively renders 6 new 
 - **`wavedrom`** (WaveJSON digital `signal` timing waveforms and `reg` bitfields)
 - **`svgbob`** (ASCII & Unicode box-and-arrow diagrams)
 
-10 deterministic source transpilers (`GET /api/sources/formats`, `POST /api/sources/convert`, MCP `convert_source`):
+10 deterministic source transpilers (`GET /api/sources/formats`, `POST /api/sources/convert`, MCP `convert_source`, and directly renderable via `/api/charts/*` or `/api/charts/short-links` using `"type": "<slug>"` or `{"type": "source", "format": "<slug>", "source"|"input": ...}`):
 `sql_ddl` → Mermaid `erDiagram`; `markdown_outline` / `json` → Mermaid `mindmap`; `open_api` / `json_schema` / `graphql_sdl` / `protobuf` → Mermaid `classDiagram`; `cargo_metadata` / `go_mod_graph` / `package_lock` → Graphviz DOT `digraph`.
 
 ## MCP Server (`/mcp`)

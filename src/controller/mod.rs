@@ -258,9 +258,11 @@ fn build_example_thumbs_payload(theme_name: &str) -> HttpResult<Arc<CachedHttpPa
                             );
                             obj.insert("compact".to_string(), serde_json::Value::Bool(true));
                         }
+                        let (target_type, target_opts) =
+                            resolve_render_target(&item.chart_type, &opts, limits_ref)?;
                         let svg = charts_rs::render_chart_from_value_with_limits(
-                            &item.chart_type,
-                            &opts,
+                            target_type,
+                            &target_opts,
                             limits_ref,
                         )?;
                         rendered.push((item.id.as_str(), svg));
@@ -563,7 +565,7 @@ async fn render_from_bdoy(
     render(buf, format, query.scale).await
 }
 
-/// 将历史/缺省的图表与图语言类型别名规范化为 charts-rs 的规范类型名
+/// 将历史/缺省的图表、图语言与工程源格式类型别名规范化为 charts-rs 的规范类型名
 pub fn normalize_chart_type(raw: &str) -> &str {
     let trimmed = raw.trim();
     match trimmed {
@@ -576,8 +578,83 @@ pub fn normalize_chart_type(raw: &str) -> &str {
         "structurizr" => "c4",
         "bob" => "svgbob",
         "wave_drom" => "wavedrom",
-        other => other,
+        other => charts_rs::SourceFormat::parse(other)
+            .map(|fmt| fmt.as_str())
+            .unwrap_or(other),
     }
+}
+
+pub(crate) fn is_source_chart_type(chart_type: &str) -> bool {
+    chart_type == "source" || charts_rs::SourceFormat::parse(chart_type).is_some()
+}
+
+pub(crate) fn resolve_render_target<'a>(
+    chart_type: &'a str,
+    value: &'a serde_json::Value,
+    limits: &RenderLimits,
+) -> HttpResult<(&'a str, Cow<'a, serde_json::Value>)> {
+    let canonical = normalize_chart_type(chart_type);
+    if !is_source_chart_type(canonical) {
+        return Ok((canonical, Cow::Borrowed(value)));
+    }
+
+    let source_fmt = if canonical == "source" {
+        let raw_fmt = value
+            .get("format")
+            .or_else(|| value.get("source_format"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        charts_rs::SourceFormat::parse(raw_fmt).ok_or_else(|| HttpError {
+            message: if raw_fmt.trim().is_empty() {
+                "type `source` requires a `format` (or `source_format`) field".to_string()
+            } else {
+                format!("unsupported source format `{raw_fmt}`")
+            },
+            category: "sources".to_string(),
+            code: "invalid_source_format".to_string(),
+            ..Default::default()
+        })?
+    } else {
+        charts_rs::SourceFormat::parse(canonical).expect("checked by is_source_chart_type")
+    };
+
+    let input: Cow<'_, str> = match value.get("source").or_else(|| value.get("input")) {
+        Some(serde_json::Value::String(s)) => Cow::Borrowed(s.as_str()),
+        Some(v) if !v.is_null() => Cow::Owned(serde_json::to_string(v)?),
+        None | Some(serde_json::Value::Null) => {
+            return Err(HttpError {
+                message: format!(
+                    "source format `{}` requires a `source` (or `input`) field",
+                    source_fmt.as_str()
+                ),
+                category: "sources".to_string(),
+                code: "missing_source".to_string(),
+                ..Default::default()
+            });
+        }
+        Some(_) => unreachable!(),
+    };
+
+    let converted = charts_rs::convert_source_with_limits(source_fmt, &input, limits)?;
+    let mut map = value.as_object().cloned().unwrap_or_default();
+    map.insert(
+        "type".to_string(),
+        serde_json::Value::String(converted.language.as_str().to_string()),
+    );
+    map.insert(
+        "source".to_string(),
+        serde_json::Value::String(converted.source),
+    );
+    map.remove("input");
+    map.remove("format");
+    map.remove("source_format");
+    map.entry("allow_links".to_string())
+        .or_insert(serde_json::Value::Bool(false));
+
+    Ok((
+        converted.language.as_str(),
+        Cow::Owned(serde_json::Value::Object(map)),
+    ))
 }
 
 fn resolve_scaled_dimensions(
@@ -668,7 +745,8 @@ pub fn render_chart_value(
 ) -> HttpResult<Bytes> {
     maps::init_builtin_maps();
     let canonical = normalize_chart_type(chart_type);
-    let svg = charts_rs::render_chart_from_value_with_limits(canonical, value, limits)?;
+    let (target_type, target_value) = resolve_render_target(canonical, value, limits)?;
+    let svg = charts_rs::render_chart_from_value_with_limits(target_type, &target_value, limits)?;
     encode_svg_owned(svg, format, quality, scale, limits)
 }
 
@@ -746,7 +824,10 @@ pub fn render_chart_with_scale(
             if envelope
                 .scale
                 .as_ref()
-                .is_none_or(serde_json::Value::is_null) =>
+                .is_none_or(serde_json::Value::is_null)
+                && !is_source_chart_type(normalize_chart_type(
+                    envelope.chart_type.as_deref().unwrap_or_default(),
+                )) =>
         {
             let scale = query_scale.unwrap_or(DEFAULT_HTTP_SCALE);
             let canonical =
@@ -888,10 +969,12 @@ async fn convert_source_http(
         ..Default::default()
     })?;
 
-    let converted =
-        tokio::task::spawn_blocking(move || charts_rs::convert_source(source_fmt, &input))
-            .await
-            .map_err(|err| HttpError::new_with_category(&err.to_string(), "render_task"))??;
+    let limits_for_convert = limits.clone();
+    let converted = tokio::task::spawn_blocking(move || {
+        charts_rs::convert_source_with_limits(source_fmt, &input, &limits_for_convert)
+    })
+    .await
+    .map_err(|err| HttpError::new_with_category(&err.to_string(), "render_task"))??;
 
     if let Some(raw_fmt) = render_fmt
         .as_deref()
@@ -1063,8 +1146,10 @@ async fn create_short_link(
     tokio::task::spawn_blocking(move || -> HttpResult<()> {
         maps::init_builtin_maps();
         let canonical = normalize_chart_type(&chart_type);
+        let (target_type, target_value) =
+            resolve_render_target(canonical, &value_for_render, &limits)?;
         let issues =
-            charts_rs::validate_chart_json_with_limits(canonical, &value_for_render, &limits)?;
+            charts_rs::validate_chart_json_with_limits(target_type, &target_value, &limits)?;
         if !issues.is_empty() {
             let messages: Vec<String> = issues
                 .into_iter()
@@ -1080,7 +1165,7 @@ async fn create_short_link(
         }
         // Trial-render SVG (and check raster scale bounds) before persisting so created links always render.
         let svg =
-            charts_rs::render_chart_from_value_with_limits(canonical, &value_for_render, &limits)?;
+            charts_rs::render_chart_from_value_with_limits(target_type, &target_value, &limits)?;
         if !matches!(format, FormatType::Svg) {
             resolve_scaled_dimensions(&svg, scale, &limits)?;
         }
@@ -2530,5 +2615,250 @@ mod tests {
             avif_2x,
             render_chart_with_scale(payload, FormatType::Avif, Some(2.0)).unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn render_charts_endpoints_and_short_links_support_source_formats() {
+        use crate::config::ShortLinkConfig;
+        use crate::short_link::{MemoryStore, ShortLinkStore};
+        use tower::ServiceExt;
+
+        let store: Arc<dyn ShortLinkStore> = Arc::new(MemoryStore::new(16));
+        let svc = Arc::new(ShortLinkService::new(
+            store,
+            ShortLinkConfig {
+                store: String::new(),
+                default_ttl: 3600,
+                max_ttl: 7200,
+                max_entries: 16,
+                base_url: String::new(),
+            },
+        ));
+        let app = new_router_with_short_links(svc);
+
+        let go_mod_source = "example.com/app github.com/gin-gonic/gin@v1.10.0\ngithub.com/gin-gonic/gin@v1.10.0 golang.org/x/net@v0.34.0";
+
+        // 1. Direct `type: "go_mod_graph"` and alias `type: "gomod"` render on /api/charts/svg & /api/charts/png.
+        for ty in ["go_mod_graph", "gomod"] {
+            assert_eq!(normalize_chart_type(ty), "go_mod_graph");
+            let payload = serde_json::json!({
+                "type": ty,
+                "title_text": "Go Modules",
+                "source": go_mod_source
+            })
+            .to_string();
+
+            let svg_res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/charts/svg")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(payload.clone()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(svg_res.status(), StatusCode::OK, "svg status for {ty}");
+            let svg_bytes = svg_res.into_body().collect().await.unwrap().to_bytes();
+            assert!(svg_bytes.starts_with(b"<svg"));
+
+            let png_res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/charts/png?scale=2")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(payload))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(png_res.status(), StatusCode::OK, "png status for {ty}");
+            let png_bytes = png_res.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(&png_bytes[..4], b"\x89PNG");
+        }
+
+        // 2. GET /api/charts?opts=... works for go_mod_graph.
+        let get_opts = serde_json::json!({
+            "type": "go_mod_graph",
+            "source": go_mod_source
+        })
+        .to_string();
+        let get_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/charts?opts={}&format=svg",
+                        urlencoding::encode(&get_opts)
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_res.status(), StatusCode::OK);
+        let get_bytes = get_res.into_body().collect().await.unwrap().to_bytes();
+        assert!(get_bytes.starts_with(b"<svg"));
+
+        // 3. Wrapper `{ "type": "source", "format": "go_mod_graph", "input": "..." }` works.
+        let wrapper_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/svg")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "type": "source",
+                            "format": "go_mod_graph",
+                            "input": go_mod_source
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrapper_res.status(), StatusCode::OK);
+        assert!(
+            wrapper_res
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .starts_with(b"<svg")
+        );
+
+        // 4. Embedded JSON value in `"source"` for `"type": "json"` works.
+        let json_obj_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/svg")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "type": "json",
+                            "source": {"service": "billing", "ports": [8080, 8443]}
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(json_obj_res.status(), StatusCode::OK);
+        assert!(
+            json_obj_res
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .starts_with(b"<svg")
+        );
+
+        // 5. Short-link round-trip preserves original source options and renders via /s/{id}.
+        let link_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/short-links?format=svg")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(get_opts))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(link_res.status(), StatusCode::OK);
+        let link_json: serde_json::Value =
+            serde_json::from_slice(&link_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let id = link_json["id"].as_str().unwrap();
+
+        let meta_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/charts/short-links/{id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(meta_res.status(), StatusCode::OK);
+        let meta_json: serde_json::Value =
+            serde_json::from_slice(&meta_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(meta_json["options"]["type"], "go_mod_graph");
+
+        let rendered_link = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/s/{id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rendered_link.status(), StatusCode::OK);
+        assert!(
+            rendered_link
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .starts_with(b"<svg")
+        );
+
+        // 6. Error cases: missing source/input and invalid/missing format for `type: "source"`.
+        let missing_src = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/svg")
+                    .body(Body::from(r#"{"type":"go_mod_graph"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_src.status(), StatusCode::BAD_REQUEST);
+        let missing_src_json: serde_json::Value =
+            serde_json::from_slice(&missing_src.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(missing_src_json["code"], "missing_source");
+
+        for bad_source_payload in [
+            r#"{"type":"source","source":"a b"}"#,
+            r#"{"type":"source","format":"unknown_fmt","source":"a b"}"#,
+        ] {
+            let bad_fmt = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/charts/svg")
+                        .body(Body::from(bad_source_payload))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bad_fmt.status(), StatusCode::BAD_REQUEST);
+            let bad_fmt_json: serde_json::Value =
+                serde_json::from_slice(&bad_fmt.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(bad_fmt_json["code"], "invalid_source_format");
+        }
     }
 }

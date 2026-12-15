@@ -20,7 +20,7 @@
 
 - **零浏览器依赖**：纯 Rust 完成 SVG 生成与位图栅格化编码（`SVG`、`PNG`、`JPEG`、`WebP`、`AVIF`），支持高分屏缩放倍率 `scale`（`1`–`4`）与编码质量控制。
 - **41 类图表 + 8 种图语言 + 10 种源格式转译**：涵盖柱状/棒棒糖/哑铃图、折线/斜率图、饼图、散点图、蜡烛图、箱线/小提琴/山脊图、热力图、雷达图、指标卡、时间轴、子弹图、词云图、韦恩图、桑基图、和弦图、矩形树图、旭日/冰柱/火焰图、甘特图、GeoJSON 地图/气泡/流向线、表格迷你图、`MultiChart` 网格组合、手绘 `sketch` 风格、自适应 `dark_theme`、`text_as_paths` 与 SVG `animation` 动画、26 种 Mermaid 图（含 Mermaid C4、`journey` 与 `requirementDiagram`）、Graphviz DOT（`digraph`/`graph`）、C4（Structurizr/Mermaid/PlantUML）、D2、DBML、PlantUML、WaveDrom、svgbob，以及 SQL DDL、OpenAPI、JSON Schema、GraphQL SDL、Protobuf、Markdown、JSON、Cargo、Go、npm lock 等确定性转译。
-- **Web 工作台与图库**：内置 React + Monaco 编辑器，提供 119 个示例（73 个图表变体 + 29 个 Mermaid + 17 个架构与 DSL 图表），支持全 8 种 DSL 源码与 `JSON` 双编辑模式、一键源格式转译导入、明暗主题同步及短链分享（`/s/{id}` 与 `/?s={id}`）。
+- **Web 工作台与图库**：内置 React + Monaco 编辑器，提供 129 个示例（73 个图表变体 + 29 个 Mermaid + 17 个架构与 DSL 图表 + 10 个工程源格式），支持全 8 种 DSL 与 10 种工程源格式的源码 / `JSON` 双编辑模式、一键源格式转译导入、明暗主题同步及短链分享（`/s/{id}` 与 `/?s={id}`）。
 - **无状态 MCP Server（`/mcp`）与 LLM 文档（`/llms.txt`、`/llms-full.txt`）**：Streamable HTTP MCP 收敛为 7 个统一工具（`list_chart_types`、`get_chart_schema`、`validate_chart`、`render_chart`、`validate_diagram`、`render_diagram`、`convert_source`）与 11 个 `charts://` 资源/模板，内置 JSON Schema 与结构化预校验。
 - **可插拔短链存储**：默认使用有界内存 TTL 存储；支持切换至 **Redis**（单机 / TLS / Cluster）按 TTL 过期，或通过纯 Rust **SQLx** 连接 **PostgreSQL / MySQL** 实现永久存储。
 
@@ -55,6 +55,12 @@ curl -sX POST http://127.0.0.1:5000/api/charts/svg \
   -H 'Content-Type: application/json' \
   -d '{"type":"d2","source":"direction: right\nweb -> api: HTTPS\napi -> db: SQL"}' \
   -o arch.svg
+
+# 直接通过 `/api/charts/svg` 渲染 `go mod graph` 依赖图（全部 10 种源格式均支持 `/api/charts/*` 与短链）
+curl -sX POST http://127.0.0.1:5000/api/charts/svg \
+  -H 'Content-Type: application/json' \
+  -d '{"type":"go_mod_graph","source":"example.com/app github.com/gin-gonic/gin@v1.10.0"}' \
+  -o gomod.svg
 
 # 将 SQL DDL 一键转译并渲染为 Mermaid ER 图 SVG
 curl -sX POST 'http://127.0.0.1:5000/api/sources/convert?format=sql_ddl&render=svg' \

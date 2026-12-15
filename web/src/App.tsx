@@ -249,7 +249,8 @@ type GlyphKind =
   | "wordcloud"
   | "venn"
   | "table"
-  | "multi";
+  | "multi"
+  | "source";
 
 type SourceChartType =
   | "mermaid"
@@ -259,11 +260,26 @@ type SourceChartType =
   | "svgbob"
   | "plantuml"
   | "c4"
-  | "d2";
+  | "d2"
+  | "sql_ddl"
+  | "markdown_outline"
+  | "json"
+  | "open_api"
+  | "json_schema"
+  | "graphql_sdl"
+  | "protobuf"
+  | "cargo_metadata"
+  | "go_mod_graph"
+  | "package_lock";
 
 const SOURCE_CHART_META: Record<
   SourceChartType,
-  { badge: string; titleZh: string; titleEn: string }
+  {
+    badge: string;
+    titleZh: string;
+    titleEn: string;
+    editorLang?: "json" | "plaintext";
+  }
 > = {
   mermaid: { badge: "Mermaid", titleZh: "Mermaid 源码", titleEn: "Mermaid source" },
   dot: { badge: "DOT", titleZh: "DOT 源码", titleEn: "DOT source" },
@@ -273,12 +289,69 @@ const SOURCE_CHART_META: Record<
   plantuml: { badge: "PlantUML", titleZh: "PlantUML 源码", titleEn: "PlantUML source" },
   wavedrom: { badge: "WaveDrom", titleZh: "WaveJSON 源码", titleEn: "WaveJSON source" },
   svgbob: { badge: "svgbob", titleZh: "svgbob ASCII 源码", titleEn: "svgbob source" },
+  sql_ddl: { badge: "SQL DDL", titleZh: "SQL DDL 源码", titleEn: "SQL DDL source" },
+  markdown_outline: {
+    badge: "Markdown",
+    titleZh: "Markdown 大纲",
+    titleEn: "Markdown outline",
+  },
+  json: {
+    badge: "JSON Tree",
+    titleZh: "JSON 层级源码",
+    titleEn: "JSON hierarchy source",
+    editorLang: "json",
+  },
+  open_api: {
+    badge: "OpenAPI",
+    titleZh: "OpenAPI JSON",
+    titleEn: "OpenAPI JSON",
+    editorLang: "json",
+  },
+  json_schema: {
+    badge: "JSON Schema",
+    titleZh: "JSON Schema",
+    titleEn: "JSON Schema",
+    editorLang: "json",
+  },
+  graphql_sdl: {
+    badge: "GraphQL",
+    titleZh: "GraphQL SDL 源码",
+    titleEn: "GraphQL SDL",
+  },
+  protobuf: {
+    badge: "Protobuf",
+    titleZh: "Protobuf 定义",
+    titleEn: "Protobuf schema",
+  },
+  cargo_metadata: {
+    badge: "Cargo",
+    titleZh: "Cargo metadata JSON",
+    titleEn: "Cargo metadata JSON",
+    editorLang: "json",
+  },
+  go_mod_graph: {
+    badge: "Go mod",
+    titleZh: "go mod graph 源码",
+    titleEn: "go mod graph",
+  },
+  package_lock: {
+    badge: "npm lock",
+    titleZh: "package-lock.json",
+    titleEn: "package-lock.json",
+    editorLang: "json",
+  },
 };
 
 function asSourceChartType(chartType: unknown): SourceChartType | null {
   return typeof chartType === "string" && chartType in SOURCE_CHART_META
     ? (chartType as SourceChartType)
     : null;
+}
+
+function sourceEditorLang(
+  sourceType: SourceChartType | null,
+): "json" | "plaintext" {
+  return (sourceType && SOURCE_CHART_META[sourceType]?.editorLang) || "plaintext";
 }
 
 type SourceFormatInfo = {
@@ -299,6 +372,19 @@ const DIAGRAM_CATEGORY_ALIASES = new Set([
   "svgbob",
 ]);
 
+const SOURCE_CATEGORY_ALIASES = new Set([
+  "sql_ddl",
+  "markdown_outline",
+  "json",
+  "open_api",
+  "json_schema",
+  "graphql_sdl",
+  "protobuf",
+  "cargo_metadata",
+  "go_mod_graph",
+  "package_lock",
+]);
+
 function normalizeGalleryCategoryKey(
   raw: string,
   loadedCategoryKeys: string[],
@@ -308,7 +394,13 @@ function normalizeGalleryCategoryKey(
     return raw;
   }
   if (!examplesLoaded) {
-    return DIAGRAM_CATEGORY_ALIASES.has(raw) ? "diagrams" : raw;
+    if (DIAGRAM_CATEGORY_ALIASES.has(raw)) {
+      return "diagrams";
+    }
+    if (SOURCE_CATEGORY_ALIASES.has(raw)) {
+      return "sources";
+    }
+    return raw;
   }
   if (loadedCategoryKeys.includes(raw)) {
     return raw;
@@ -318,6 +410,12 @@ function normalizeGalleryCategoryKey(
     loadedCategoryKeys.includes("diagrams")
   ) {
     return "diagrams";
+  }
+  if (
+    SOURCE_CATEGORY_ALIASES.has(raw) &&
+    loadedCategoryKeys.includes("sources")
+  ) {
+    return "sources";
   }
   return "all";
 }
@@ -725,6 +823,12 @@ function ChartGlyph({ kind, size = 16 }: { kind: GlyphKind; size?: number }) {
       return (
         <svg {...common}>
           <path d="M3 3h5.5v5.5H3zM9.5 3H15v5.5H9.5zM3 9.5h5.5V15H3zM9.5 9.5H15V15H9.5z" />
+        </svg>
+      );
+    case "source":
+      return (
+        <svg {...common}>
+          <path d="M6 5.5L2.8 9 6 12.5M12 5.5L15.2 9 12 12.5M10 4.5l-2 9" />
         </svg>
       );
     default:
@@ -1456,9 +1560,19 @@ class App extends Component<any, AppState> {
     this.setState(nextState as AppState, () => {
       if (loadedShortLink) {
         const opts = loadedShortLink.options || {};
-        if (asSourceChartType(opts.type)) {
-          const source = typeof opts.source === "string" ? opts.source : "";
-          this.setEditorValue(source, "plaintext");
+        const loadedSourceType = asSourceChartType(opts.type);
+        if (loadedSourceType) {
+          const source =
+            typeof opts.source === "string"
+              ? opts.source
+              : typeof opts.input === "string"
+                ? opts.input
+                : opts.source != null
+                  ? JSON.stringify(opts.source, null, 2)
+                  : opts.input != null
+                    ? JSON.stringify(opts.input, null, 2)
+                    : "";
+          this.setEditorValue(source, sourceEditorLang(loadedSourceType));
         } else {
           this.setEditorValue(formatJson(opts), "json");
         }
@@ -1829,7 +1943,7 @@ class App extends Component<any, AppState> {
           jsonError: "",
         },
         () => {
-          this.setEditorValue(source, "plaintext");
+          this.setEditorValue(source, sourceEditorLang(sourceType));
           if (autoRun) {
             void this.generateChart({ silentJsonError: true });
           }
@@ -1895,7 +2009,7 @@ class App extends Component<any, AppState> {
         jsonError: "",
       },
       () => {
-        this.setEditorValue(source, "plaintext");
+        this.setEditorValue(source, sourceEditorLang(nextSourceType));
       },
     );
   }
@@ -2136,7 +2250,7 @@ class App extends Component<any, AppState> {
           sourceConverting: false,
         },
         () => {
-          this.setEditorValue(data.source, "plaintext");
+          this.setEditorValue(data.source, sourceEditorLang(targetLang));
           this.syncUrlHash("", { clearShortParam: true });
           const badge = SOURCE_CHART_META[targetLang]?.badge || targetLang;
           message.success(`${this.t("convertSuccess")} ${badge}`);

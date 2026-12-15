@@ -72,7 +72,10 @@ fn compute_essential_keys(chart_type: &str, options: &serde_json::Value) -> Vec<
     for k in ["type", "theme", "font_family", "compact"] {
         keys.insert(k.to_string());
     }
-    if let Ok(schema) = charts_rs::chart_json_schema_with(chart_type, SchemaLevel::Essential)
+    let schema_type = charts_rs::SourceFormat::parse(chart_type)
+        .map(|fmt| fmt.target_language().as_str())
+        .unwrap_or(chart_type);
+    if let Ok(schema) = charts_rs::chart_json_schema_with(schema_type, SchemaLevel::Essential)
         && let Some(props) = schema.get("properties").and_then(|v| v.as_object())
     {
         for k in props.keys() {
@@ -222,9 +225,14 @@ mod tests {
         maps::init_builtin_maps();
         let limits = RenderLimits::default();
         for item in all_examples() {
+            let (target_type, target_options) =
+                crate::controller::resolve_render_target(&item.chart_type, &item.options, &limits)
+                    .unwrap_or_else(|err| {
+                        panic!("source resolve error on {}: {}", item.id, err.message)
+                    });
             let issues = charts_rs::validate_chart_json_with_limits(
-                &item.chart_type,
-                &item.options,
+                target_type,
+                &target_options,
                 &limits,
             )
             .unwrap_or_else(|err| panic!("validate error on {}: {err}", item.id));
@@ -236,8 +244,8 @@ mod tests {
                 issues
             );
             let svg = charts_rs::render_chart_from_value_with_limits(
-                &item.chart_type,
-                &item.options,
+                target_type,
+                &target_options,
                 &limits,
             )
             .unwrap_or_else(|err| panic!("render error on {}: {err}", item.id));
@@ -257,6 +265,13 @@ mod tests {
             assert!(
                 counts.get(chart_type).copied().unwrap_or(0) >= 1,
                 "chart type `{chart_type}` has no example in unified library"
+            );
+        }
+        for fmt in charts_rs::list_source_formats() {
+            assert!(
+                counts.get(fmt.slug).copied().unwrap_or(0) >= 1,
+                "source format `{}` has no example in unified library",
+                fmt.slug
             );
         }
 
