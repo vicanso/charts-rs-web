@@ -52,6 +52,7 @@ pub fn new_router_with_short_links(short_links: Arc<ShortLinkService>) -> Router
         .route("/api/sources/convert", post(convert_source_http))
         .route("/api/fonts/default", get(get_default_font))
         .route("/api/charts/svg", post(chart_svg))
+        .route("/api/charts/pdf", post(chart_pdf))
         .route("/api/charts/png", post(chart_png))
         .route("/api/charts/webp", post(chart_webp))
         .route("/api/charts/avif", post(chart_avif))
@@ -85,10 +86,11 @@ async fn preview(headers: HeaderMap, Query(params): Query<PrevieParams>) -> Http
         .to_lowercase()
         .as_str()
     {
+        "pdf" => FormatType::Pdf,
         "png" => FormatType::Png,
         "webp" => FormatType::Webp,
         "avif" => FormatType::Avif,
-        "jpeg" => FormatType::Jpeg,
+        "jpeg" | "jpg" => FormatType::Jpeg,
         _ => FormatType::Svg,
     };
     maps::init_builtin_maps();
@@ -397,9 +399,10 @@ async fn get_default_font(headers: HeaderMap) -> Response {
     payload.to_response(&headers)
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FormatType {
     Svg,
+    Pdf,
     Png,
     Webp,
     Avif,
@@ -411,6 +414,7 @@ impl FormatType {
     pub fn mime(&self) -> &'static str {
         match self {
             FormatType::Svg => mime::IMAGE_SVG.as_ref(),
+            FormatType::Pdf => mime::APPLICATION_PDF.as_ref(),
             FormatType::Png => mime::IMAGE_PNG.as_ref(),
             FormatType::Webp => "image/webp",
             FormatType::Avif => "image/avif",
@@ -421,6 +425,7 @@ impl FormatType {
     pub fn as_str(&self) -> &'static str {
         match self {
             FormatType::Svg => "svg",
+            FormatType::Pdf => "pdf",
             FormatType::Png => "png",
             FormatType::Webp => "webp",
             FormatType::Avif => "avif",
@@ -432,13 +437,14 @@ impl FormatType {
         let trimmed = raw.trim().to_ascii_lowercase();
         match trimmed.as_str() {
             "" | "svg" => Ok(FormatType::Svg),
+            "pdf" => Ok(FormatType::Pdf),
             "png" => Ok(FormatType::Png),
             "webp" => Ok(FormatType::Webp),
             "avif" => Ok(FormatType::Avif),
             "jpeg" | "jpg" => Ok(FormatType::Jpeg),
             other => Err(HttpError {
                 message: format!(
-                    "unsupported format `{other}`; expected svg, png, jpeg, webp, or avif"
+                    "unsupported format `{other}`; expected svg, pdf, png, jpeg, webp, or avif"
                 ),
                 category: "charts".to_string(),
                 code: "invalid_format".to_string(),
@@ -450,6 +456,7 @@ impl FormatType {
     pub fn from_extension(ext: &str) -> Option<Self> {
         match ext.to_ascii_lowercase().as_str() {
             "svg" => Some(FormatType::Svg),
+            "pdf" => Some(FormatType::Pdf),
             "png" => Some(FormatType::Png),
             "webp" => Some(FormatType::Webp),
             "avif" => Some(FormatType::Avif),
@@ -704,10 +711,19 @@ pub fn encode_svg(
     if matches!(format, FormatType::Svg) {
         return Ok(Bytes::from(svg.to_owned()));
     }
+    if matches!(format, FormatType::Pdf) {
+        validate_scale(scale)?;
+        let mut pdf_opts = charts_rs::PdfOptions::default();
+        pdf_opts.scale = scale;
+        pdf_opts.max_page_size = limits
+            .max_canvas_side
+            .min(charts_rs::DEFAULT_MAX_PDF_PAGE_SIZE);
+        return Ok(Bytes::from(charts_rs::svg_to_pdf_with(svg, &pdf_opts)?));
+    }
     let (target_w, target_h) = resolve_scaled_dimensions(svg, scale, limits)?;
 
     let data = match format {
-        FormatType::Svg => unreachable!(),
+        FormatType::Svg | FormatType::Pdf => unreachable!(),
         FormatType::Webp => Bytes::from(encode_svg_webp(svg, target_w, target_h)?),
         FormatType::Avif => Bytes::from(encode_svg_avif(svg, target_w, target_h, quality)?),
         FormatType::Jpeg => Bytes::from(encode_svg_jpeg(svg, target_w, target_h, quality)?),
@@ -863,6 +879,10 @@ pub fn render_chart_with_scale(
 
 async fn chart_svg(Query(query): Query<ScaleQuery>, req: Request<Body>) -> HttpResult<Response> {
     render_from_bdoy(FormatType::Svg, query, req).await
+}
+
+async fn chart_pdf(Query(query): Query<ScaleQuery>, req: Request<Body>) -> HttpResult<Response> {
+    render_from_bdoy(FormatType::Pdf, query, req).await
 }
 
 async fn chart_png(Query(query): Query<ScaleQuery>, req: Request<Body>) -> HttpResult<Response> {
@@ -2860,5 +2880,252 @@ mod tests {
                     .unwrap();
             assert_eq!(bad_fmt_json["code"], "invalid_source_format");
         }
+    }
+
+    fn pdf_media_box(pdf: &[u8]) -> Option<(f32, f32)> {
+        let pos = pdf.windows(9).position(|w| w == b"/MediaBox")?;
+        let rest = std::str::from_utf8(pdf.get(pos + 9..)?).ok()?;
+        let start = rest.find('[')?;
+        let end = rest[start + 1..].find(']')?;
+        let nums: Vec<f32> = rest[start + 1..start + 1 + end]
+            .split_whitespace()
+            .filter_map(|s| s.parse::<f32>().ok())
+            .collect();
+        if nums.len() == 4 {
+            Some((nums[2] - nums[0], nums[3] - nums[1]))
+        } else {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn render_chart_supports_pdf_endpoints_sources_short_links_and_limits() {
+        use crate::config::ShortLinkConfig;
+        use crate::short_link::{MemoryStore, ShortLinkStore};
+        use tower::ServiceExt;
+
+        let store: Arc<dyn ShortLinkStore> = Arc::new(MemoryStore::new(16));
+        let svc = Arc::new(ShortLinkService::new(
+            store,
+            ShortLinkConfig {
+                store: String::new(),
+                default_ttl: 3600,
+                max_ttl: 7200,
+                max_entries: 16,
+                base_url: String::new(),
+            },
+        ));
+        let app = new_router_with_short_links(svc);
+
+        let bar_payload = r#"{"type":"bar","width":200,"height":120,"x_axis_data":["Mon","Tue"],"series_list":[{"name":"Visits","data":[10,20]}]}"#;
+
+        // 1. POST /api/charts/pdf (1x and 2x scale)
+        let pdf_1x_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/pdf")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(bar_payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pdf_1x_res.status(), StatusCode::OK);
+        assert_eq!(
+            pdf_1x_res.headers().get(header::CONTENT_TYPE).unwrap(),
+            mime::APPLICATION_PDF.as_ref()
+        );
+        let pdf_1x = pdf_1x_res.into_body().collect().await.unwrap().to_bytes();
+        assert!(pdf_1x.starts_with(b"%PDF-"));
+
+        let pdf_2x_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/pdf?scale=2")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(bar_payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pdf_2x_res.status(), StatusCode::OK);
+        assert_eq!(
+            pdf_2x_res.headers().get(header::CONTENT_TYPE).unwrap(),
+            mime::APPLICATION_PDF.as_ref()
+        );
+        let pdf_2x = pdf_2x_res.into_body().collect().await.unwrap().to_bytes();
+        assert!(pdf_2x.starts_with(b"%PDF-"));
+        if let (Some((w1, h1)), Some((w2, h2))) = (pdf_media_box(&pdf_1x), pdf_media_box(&pdf_2x)) {
+            assert!((w2 - w1 * 2.0).abs() < 0.5, "w1={w1}, w2={w2}");
+            assert!((h2 - h1 * 2.0).abs() < 0.5, "h1={h1}, h2={h2}");
+        }
+
+        // 2. Scaled page size exceeding max_canvas_side returns 400 limit_exceeded
+        let huge_payload = r#"{"type":"bar","width":5000,"height":120,"x_axis_data":["A","B"],"series_list":[{"name":"S","data":[1,2]}]}"#;
+        let huge_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/pdf?scale=2")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(huge_payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(huge_res.status(), StatusCode::BAD_REQUEST);
+        let huge_json: serde_json::Value =
+            serde_json::from_slice(&huge_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(huge_json["code"], "limit_exceeded");
+
+        // 3. GET /api/charts?format=pdf&opts=... and ETag 304
+        let preview_uri = format!(
+            "/api/charts?format=pdf&opts={}",
+            urlencoding::encode(bar_payload)
+        );
+        let preview_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&preview_uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preview_res.status(), StatusCode::OK);
+        assert_eq!(
+            preview_res.headers().get(header::CONTENT_TYPE).unwrap(),
+            mime::APPLICATION_PDF.as_ref()
+        );
+        let etag = preview_res.headers().get(header::ETAG).unwrap().clone();
+        let preview_bytes = preview_res.into_body().collect().await.unwrap().to_bytes();
+        assert!(preview_bytes.starts_with(b"%PDF-"));
+
+        let preview_304 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&preview_uri)
+                    .header(header::IF_NONE_MATCH, etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preview_304.status(), StatusCode::NOT_MODIFIED);
+
+        // 4. POST /api/sources/convert?format=sql_ddl&render=pdf
+        let conv_pdf_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/sources/convert?format=sql_ddl&render=pdf")
+                    .body(Body::from(
+                        "CREATE TABLE users (id INT PRIMARY KEY);\nCREATE TABLE orders (id INT PRIMARY KEY, user_id INT REFERENCES users(id));",
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(conv_pdf_res.status(), StatusCode::OK);
+        assert_eq!(
+            conv_pdf_res.headers().get(header::CONTENT_TYPE).unwrap(),
+            mime::APPLICATION_PDF.as_ref()
+        );
+        let conv_pdf_bytes = conv_pdf_res.into_body().collect().await.unwrap().to_bytes();
+        assert!(conv_pdf_bytes.starts_with(b"%PDF-"));
+
+        // 5. Short-link creation with format=pdf and .pdf extension override
+        let link_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/short-links?format=pdf")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(bar_payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(link_res.status(), StatusCode::OK);
+        let link_json: serde_json::Value =
+            serde_json::from_slice(&link_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(link_json["format"], "pdf");
+        let id = link_json["id"].as_str().unwrap();
+
+        let stored_pdf = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/s/{id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stored_pdf.status(), StatusCode::OK);
+        assert_eq!(
+            stored_pdf.headers().get(header::CONTENT_TYPE).unwrap(),
+            mime::APPLICATION_PDF.as_ref()
+        );
+        assert!(
+            stored_pdf
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .starts_with(b"%PDF-")
+        );
+
+        let svg_link = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/short-links?format=svg")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(bar_payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let svg_link_json: serde_json::Value =
+            serde_json::from_slice(&svg_link.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let svg_id = svg_link_json["id"].as_str().unwrap();
+        let override_pdf = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/s/{svg_id}.pdf"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(override_pdf.status(), StatusCode::OK);
+        assert_eq!(
+            override_pdf.headers().get(header::CONTENT_TYPE).unwrap(),
+            mime::APPLICATION_PDF.as_ref()
+        );
+        assert!(
+            override_pdf
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .starts_with(b"%PDF-")
+        );
     }
 }

@@ -101,12 +101,13 @@ const zh = {
   svgCopied: "SVG 源码已复制",
   imageCopied: "图片已复制到剪贴板",
   copyImageUnsupported: "当前浏览器不支持复制图片，请使用下载",
+  copyPdfUnsupported: "PDF 暂不支持复制到剪贴板，请使用下载",
   noSvgToDownload: "暂无 SVG 可下载",
   noImageToDownload: "暂无图片可下载",
 
   mcpTitle: "MCP 接入",
   mcpLead:
-    "通过 MCP（Streamable HTTP）让 LLM 直接调用本服务生成 41 类图表（含 8 种纯 Rust 图语言与 26 种 Mermaid 图），以及 10 种工程源格式转译，可返回 PNG、JPEG、WebP 图片或 SVG 文本。",
+    "通过 MCP（Streamable HTTP）让 LLM 直接调用本服务生成 41 类图表（含 8 种纯 Rust 图语言与 26 种 Mermaid 图），以及 10 种工程源格式转译，可返回 PNG、JPEG、WebP 图片、矢量 PDF 或 SVG 文本。",
   mcpEndpoint: "服务地址",
   mcpEndpointCopied: "MCP 地址已复制",
   mcpTools: "工具（Tools）",
@@ -117,7 +118,7 @@ const zh = {
   mcpToolValidate:
     "按 Schema、RenderLimits 与图语言语法预校验 JSON 参数，一次返回最多 50 条结构化错误及字体提示。",
   mcpToolRender:
-    "按 chart_type、options、format（默认 png）与 scale（1–4，默认 2x）渲染图表，全部 8 种图语言默认关闭 allow_links。",
+    "按 chart_type、options、format（默认 png，支持 jpeg / webp / pdf / svg）与 scale（1–4，位图默认 2x、PDF 默认 1x）渲染图表，全部 8 种图语言默认关闭 allow_links。",
   mcpToolValidateDiagram:
     "按显式指定的图语言（mermaid / dot / dbml / wavedrom / svgbob / plantuml / c4 / d2）校验源码，返回带行号诊断与跨语言纠错建议。",
   mcpToolRenderDiagram:
@@ -232,12 +233,14 @@ const en: Record<MessageKey, string> = {
   imageCopied: "Image copied",
   copyImageUnsupported:
     "This browser cannot copy images. Use download instead.",
+  copyPdfUnsupported:
+    "PDF cannot be copied to clipboard. Use download instead.",
   noSvgToDownload: "No SVG to download yet",
   noImageToDownload: "No image to download yet",
 
   mcpTitle: "Connect over MCP",
   mcpLead:
-    "Let an LLM render 41 chart types (including 8 pure-Rust diagram DSLs and 26 Mermaid diagrams) and transpile 10 source formats over MCP (Streamable HTTP). Returns PNG, JPEG, WebP images or SVG text.",
+    "Let an LLM render 41 chart types (including 8 pure-Rust diagram DSLs and 26 Mermaid diagrams) and transpile 10 source formats over MCP (Streamable HTTP). Returns PNG, JPEG, WebP images, vector PDF, or SVG text.",
   mcpEndpoint: "Endpoint",
   mcpEndpointCopied: "Endpoint copied",
   mcpTools: "Tools",
@@ -248,7 +251,7 @@ const en: Record<MessageKey, string> = {
   mcpToolValidate:
     "Validates JSON options, RenderLimits, and diagram syntax, returning up to 50 structured issues and CJK/font warnings.",
   mcpToolRender:
-    "Renders a chart from chart_type, options, format (png default; jpeg, webp, svg), and scale (1–4, default 2x); defaults allow_links to false for all 8 DSLs.",
+    "Renders a chart from chart_type, options, format (png default; jpeg, webp, pdf, svg), and scale (1–4, default 2x raster / 1x pdf); defaults allow_links to false for all 8 DSLs.",
   mcpToolValidateDiagram:
     "Validates raw diagram source under an explicit language (`mermaid`, `dot`, `dbml`, `wavedrom`, `svgbob`, `plantuml`, `c4`, `d2`) with line numbers and mismatch hints.",
   mcpToolRenderDiagram:

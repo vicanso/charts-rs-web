@@ -32,7 +32,8 @@ impl From<charts_rs::Error> for HttpError {
             charts_rs::Error::Diagram { language, .. } => language,
             charts_rs::Error::Size { .. }
             | charts_rs::Error::Raw { .. }
-            | charts_rs::Error::Parse { .. } => "charts_encoder",
+            | charts_rs::Error::Parse { .. }
+            | charts_rs::Error::Pdf { .. } => "charts_encoder",
             _ => "charts",
         };
         HttpError {

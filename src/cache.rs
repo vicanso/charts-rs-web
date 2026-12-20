@@ -48,6 +48,7 @@ fn format_code(format: FormatType) -> u8 {
         FormatType::Webp => 3,
         FormatType::Avif => 4,
         FormatType::Jpeg => 5,
+        FormatType::Pdf => 6,
     }
 }
 
@@ -335,6 +336,19 @@ mod tests {
         assert_ne!(
             etag_from_digest(&link_png_1x),
             etag_from_digest(&link_png_2x)
+        );
+
+        let pdf_1x = raw_request_key(FormatType::Pdf, Some(1.0), b"sample");
+        let pdf_2x = raw_request_key(FormatType::Pdf, Some(2.0), b"sample");
+        assert_ne!(etag_from_digest(&pdf_1x), etag_from_digest(&svg_a));
+        assert_ne!(etag_from_digest(&pdf_1x), etag_from_digest(&png_1x));
+        assert_ne!(etag_from_digest(&pdf_1x), etag_from_digest(&pdf_2x));
+
+        let link_pdf_1x = short_link_key("abc123", 1_700_000_000, FormatType::Pdf, 1.0);
+        let link_pdf_2x = short_link_key("abc123", 1_700_000_000, FormatType::Pdf, 2.0);
+        assert_ne!(
+            etag_from_digest(&link_pdf_1x),
+            etag_from_digest(&link_pdf_2x)
         );
     }
 

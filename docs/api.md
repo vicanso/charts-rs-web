@@ -7,18 +7,19 @@
 | Method & Path | Description |
 |---|---|
 | `POST /api/charts/svg` | Render chart JSON options to SVG (`image/svg+xml`). |
+| `POST /api/charts/pdf` | Render chart JSON options to vector PDF (`application/pdf`) with embedded subsetted fonts. Supports `?scale=<1..4>` (or JSON `"scale"`, query wins; default `1`). |
 | `POST /api/charts/png` | Render to PNG (`image/png`). Supports `?scale=<1..4>` (or JSON `"scale"`, query wins; default `1`) and JSON `"quality"` (`0`–`100`). |
 | `POST /api/charts/jpeg` | Render to JPEG (`image/jpeg`). Supports `scale` and `quality` (`0` uses `92`). |
 | `POST /api/charts/webp` | Render to lossless WebP (`image/webp`). Supports `scale`. |
 | `POST /api/charts/avif` | Render to AVIF (`image/avif`, slowest encode). Supports `scale` and `quality` (`0` uses `90`). |
-| `GET /api/charts?opts=<json>&format=<svg\|png\|jpeg\|webp\|avif>&scale=<1..4>` | GET preview endpoint (`format` defaults to `svg`, `scale` defaults to `1`). |
-| `POST /api/charts/short-links?format=<...>&scale=<1..4>&ttl=<secs>` | Validate, trial-render SVG (plus scaled raster bounds check), and store a 10-char NanoID short link. Returns `{ id, path, url, format, scale, ttl, expires_at }`. |
-| `GET /s/{id}[.{ext}]?format=<...>&scale=<1..4>` | Render a stored short link; an optional extension (`.svg`, `.png`, `.jpeg`, `.jpg`, `.webp`, `.avif`) overrides the output format, while unrecognized suffixes fall back to the stored format (`?format`/`?scale` query overrides take precedence; returns `404` if missing or expired). |
+| `GET /api/charts?opts=<json>&format=<svg\|pdf\|png\|jpeg\|webp\|avif>&scale=<1..4>` | GET preview endpoint (`format` defaults to `svg`, `scale` defaults to `1`). |
+| `POST /api/charts/short-links?format=<...>&scale=<1..4>&ttl=<secs>` | Validate, trial-render SVG (plus scaled dimension bounds check), and store a 10-char NanoID short link. Returns `{ id, path, url, format, scale, ttl, expires_at }`. |
+| `GET /s/{id}[.{ext}]?format=<...>&scale=<1..4>` | Render a stored short link; an optional extension (`.svg`, `.pdf`, `.png`, `.jpeg`, `.jpg`, `.webp`, `.avif`) overrides the output format, while unrecognized suffixes fall back to the stored format (`?format`/`?scale` query overrides take precedence; returns `404` if missing or expired). |
 | `GET /api/charts/short-links/{id}` | Retrieve stored metadata and raw `options` JSON (used by the Workbench `/?s={id}` reload flow; `expires_at` is `null` for SQL stores). |
 | `GET /api/basic-info` | Return `families`, `themes`, `maps`, `chart_types`, `version`, `diagram_languages`, and `source_formats`. |
 | `GET /api/examples` | Return the unified Gallery catalog (129 verified examples: 73 chart variants + 29 Mermaid + 17 Diagram DSLs + 10 source formats). |
 | `GET /api/sources/formats` | List all 10 deterministic source-format transpilers with descriptions and minimal valid inputs. |
-| `POST /api/sources/convert` | Transpile structured input (`sql_ddl`, `open_api`, `json_schema`, `graphql_sdl`, `protobuf`, `markdown_outline`, `json`, `cargo_metadata`, `go_mod_graph`, `package_lock`) to Mermaid or DOT; pass `?format=<slug>` for raw input bodies, or JSON `{"format", "input"}`. Add `render=<svg\|png\|...>` to render directly. |
+| `POST /api/sources/convert` | Transpile structured input (`sql_ddl`, `open_api`, `json_schema`, `graphql_sdl`, `protobuf`, `markdown_outline`, `json`, `cargo_metadata`, `go_mod_graph`, `package_lock`) to Mermaid or DOT; pass `?format=<slug>` for raw input bodies, or JSON `{"format", "input"}`. Add `render=<svg\|pdf\|png\|...>` to render directly. |
 | `GET /api/fonts/default` | Serve embedded `Roboto` TTF font for browser SVG text consistency. |
 | `GET /llms.txt` / `GET /llms-full.txt` | Auto-generated Markdown service & full JSON schema reference reflecting live runtime state. |
 | `GET /ping` | Lightweight liveness check (`pong`). |
@@ -53,7 +54,7 @@ Every chart payload is strictly validated before rendering: unknown keys (with t
 - **`axis_precision` / `value_precision`**: Optional integers (`0`–`20`) controlling fixed decimal places for `y_axis_configs` / `parallel` axis labels (`axis_precision`) and `gauge` series values (`value_precision`).
 - **`theme`**: `light`, `dark`, `ant`, `vintage`, `shine`, `walden`, `westeros`, `chalk`, `grafana`, `shadcn` (plus custom themes registered via `CHARTS_THEME_<name>`), or an inline theme override object (`{ "extends"?: "<name>", ... }`).
 - **`dark_theme`**: Optional built-in theme name or inline theme object; embeds `@media (prefers-color-scheme: dark)` rules for adaptive light/dark SVGs.
-- **`scale`**: Raster pixel scale factor in `1.0`–`4.0` (ignored for SVG). HTTP API defaults to `1.0`; MCP & Web Workbench default to `2.0`. Scaled edges are bounded by `LIMITS_MAXCANVASSIDE`.
+- **`scale`**: Raster pixel or PDF page scale factor in `1.0`–`4.0` (ignored for SVG). HTTP API and MCP `pdf` default to `1.0`; MCP & Web Workbench raster formats default to `2.0`. Scaled edges are bounded by `LIMITS_MAXCANVASSIDE` (and `14400` pt for PDF).
 - **`quality`**: `0`–`100` (default `0`). For **PNG**, `0` keeps lossless 32-bit RGBA PNG while `1`–`100` applies NeuQuant palette quantization (64–256 colors, deflate 1–9). For **JPEG** / **AVIF**, `0` uses `92` / `90`. **WebP** is lossless.
 - **`compact`**: Set `true` to strip whitespace, convert paths to relative coordinates, and merge grid lines (typically 20–30% smaller SVGs; raster endpoints compress SVG before rasterizing).
 - **`sketch`**: Set `true` or `{"roughness", "seed", "font_family"}` to apply hand-drawn sketch styling to shapes, strokes, and charts.
@@ -101,7 +102,7 @@ In addition to `mermaid` and Graphviz `dot`, `charts-rs` natively renders 6 new 
 
 The stateless Streamable HTTP MCP endpoint (`/mcp`) lets AI assistants inspect live capabilities, validate options, transpile structured inputs, and render any of the 41 chart types / 8 diagram languages:
 
-- **Tools (7)**: `list_chart_types`, `get_chart_schema` (`essential` / `full`), `validate_chart`, `render_chart`, `validate_diagram`, `render_diagram` (also accepts `dark_theme`, `text_as_paths`, and `animation`), `convert_source` (MCP raster output defaults to `png` at `scale: 2`).
+- **Tools (7)**: `list_chart_types`, `get_chart_schema` (`essential` / `full`), `validate_chart`, `render_chart`, `validate_diagram`, `render_diagram` (also accepts `dark_theme`, `text_as_paths`, and `animation`), `convert_source` (MCP raster output defaults to `png` at `scale: 2`, and also supports `jpeg`, `webp`, `svg`, and vector `pdf` returned as an `application/pdf` embedded blob resource at default `scale: 1`).
 - **Resources & Templates (11)**: `charts://themes`, `charts://fonts`, `charts://maps`, `charts://diagrams`, `charts://sources`, `charts://mermaid/capabilities`, `charts://selection-guide`, `charts://llms.txt`, `charts://llms-full.txt`, `charts://examples/{type}`, `charts://examples/mermaid/{diagram}`.
 
 Connect with Claude Code or `.mcp.json`:

@@ -7,18 +7,19 @@
 | 接口 | 说明 |
 |---|---|
 | `POST /api/charts/svg` | 根据 JSON 参数生成 SVG（`image/svg+xml`）。 |
+| `POST /api/charts/pdf` | 生成矢量 PDF（`application/pdf`，内嵌子集字体）。支持 `?scale=<1..4>`（或 JSON `"scale"`，Query 优先，默认 `1`）。 |
 | `POST /api/charts/png` | 生成 PNG（`image/png`）。支持 `?scale=<1..4>`（或 JSON `"scale"`，Query 优先，默认 `1`）与 JSON `"quality"`（`0`–`100`）。 |
 | `POST /api/charts/jpeg` | 生成 JPEG（`image/jpeg`）。支持 `scale` 与 `quality`（`0` 默认 `92`）。 |
 | `POST /api/charts/webp` | 生成无损 WebP（`image/webp`）。支持 `scale`。 |
 | `POST /api/charts/avif` | 生成 AVIF（`image/avif`，编码耗时较长）。支持 `scale` 与 `quality`（`0` 默认 `90`）。 |
-| `GET /api/charts?opts=<json>&format=<svg\|png\|jpeg\|webp\|avif>&scale=<1..4>` | 通过 URL 查询参数直接预览图表（`format` 默认 `svg`，`scale` 默认 `1`）。 |
-| `POST /api/charts/short-links?format=<...>&scale=<1..4>&ttl=<secs>` | 校验并试渲染 SVG（位图同时校验缩放后像素尺寸上限）通过后创建 10 位 NanoID 短链，返回 `{ id, path, url, format, scale, ttl, expires_at }`。 |
-| `GET /s/{id}[.{ext}]?format=<...>&scale=<1..4>` | 读取短链配置并渲染输出；支持通过 `.svg` / `.png` / `.jpeg` / `.jpg` / `.webp` / `.avif` 后缀覆盖输出格式，无法识别的后缀自动回退为短链缓存的参数格式（同样支持 `?format=&scale=` 覆盖，Query 参数优先级更高；不存在或已过期返回 `404`）。 |
+| `GET /api/charts?opts=<json>&format=<svg\|pdf\|png\|jpeg\|webp\|avif>&scale=<1..4>` | 通过 URL 查询参数直接预览图表（`format` 默认 `svg`，`scale` 默认 `1`）。 |
+| `POST /api/charts/short-links?format=<...>&scale=<1..4>&ttl=<secs>` | 校验并试渲染 SVG（非 SVG 同时校验缩放后尺寸上限）通过后创建 10 位 NanoID 短链，返回 `{ id, path, url, format, scale, ttl, expires_at }`。 |
+| `GET /s/{id}[.{ext}]?format=<...>&scale=<1..4>` | 读取短链配置并渲染输出；支持通过 `.svg` / `.pdf` / `.png` / `.jpeg` / `.jpg` / `.webp` / `.avif` 后缀覆盖输出格式，无法识别的后缀自动回退为短链缓存的参数格式（同样支持 `?format=&scale=` 覆盖，Query 参数优先级更高；不存在或已过期返回 `404`）。 |
 | `GET /api/charts/short-links/{id}` | 获取短链保存的原始 JSON 配置与元信息（供工作台 `/?s={id}` 自动回填；SQL 永久存储下 `expires_at` 为 `null`）。 |
 | `GET /api/basic-info` | 返回已加载字体 `families`、内置主题 `themes`、已注册地图 `maps`、支持类型 `chart_types`、版本号以及 `diagram_languages` / `source_formats`。 |
 | `GET /api/examples` | 返回后端统一示例库（129 个已验证示例：73 个图表变体 + 29 个 Mermaid + 17 个架构与 DSL 图表 + 10 个工程源格式）。 |
 | `GET /api/sources/formats` | 返回全部 10 种确定性工程源格式转译器说明与最小示例。 |
-| `POST /api/sources/convert` | 将 `sql_ddl`、`open_api`、`json_schema`、`graphql_sdl`、`protobuf`、`markdown_outline`、`json`、`cargo_metadata`、`go_mod_graph`、`package_lock` 确定性转译为 Mermaid 或 DOT；支持 JSON 请求体 `{"format", "input"}` 或 `?format=<slug>` 传原始文本（适合 OpenAPI 等本身为 JSON 的输入），传 `render=<svg\|png\|...>` 可直接返回渲染图像。 |
+| `POST /api/sources/convert` | 将 `sql_ddl`、`open_api`、`json_schema`、`graphql_sdl`、`protobuf`、`markdown_outline`、`json`、`cargo_metadata`、`go_mod_graph`、`package_lock` 确定性转译为 Mermaid 或 DOT；支持 JSON 请求体 `{"format", "input"}` 或 `?format=<slug>` 传原始文本（适合 OpenAPI 等本身为 JSON 的输入），传 `render=<svg\|pdf\|png\|...>` 可直接返回渲染结果。 |
 | `GET /api/fonts/default` | 返回内嵌 `Roboto` 字体文件，用于保证浏览器 SVG 文本与服务端排版一致。 |
 | `GET /llms.txt` / `GET /llms-full.txt` | 随服务端实时状态自动生成的 Markdown 服务指南与完整 JSON/Mermaid 参考文档。 |
 | `GET /ping` | 轻量进程存活检查（返回 `pong`）。 |
@@ -53,7 +54,7 @@ curl -sX POST 'http://127.0.0.1:5000/api/charts/short-links?format=png&scale=2' 
 - **`axis_precision` / `value_precision`**：可选整数（`0`–`20`），分别控制 `y_axis_configs` / `parallel` 平行坐标轴刻度（`axis_precision`）以及 `gauge` 仪表盘指标数值（`value_precision`）的小数位数。
 - **`theme`**：支持 10 种内置主题：`light`、`dark`、`ant`、`vintage`、`shine`、`walden`、`westeros`、`chalk`、`grafana`、`shadcn`（以及通过 `CHARTS_THEME_<name>` 注册的自定义主题），也支持直接传入内联主题覆盖对象（`{ "extends"?: "<name>", ... }`）。
 - **`dark_theme`**：可选内置主题名或内联主题对象，在 SVG 中嵌入 `@media (prefers-color-scheme: dark)` 规则实现浅/深色自适应。
-- **`scale`**：位图缩放倍率，范围 `1.0`–`4.0`（`svg` 会忽略）。HTTP API 默认 `1.0`，MCP 与 Web 工作台默认 `2.0`，缩放后像素边长仍受 `LIMITS_MAXCANVASSIDE` 限制。
+- **`scale`**：位图或 PDF 的缩放倍率，范围 `1.0`–`4.0`（`svg` 会忽略）。HTTP API 与 MCP `pdf` 默认 `1.0`，MCP 与 Web 工作台位图默认 `2.0`，缩放后边长仍受 `LIMITS_MAXCANVASSIDE` 限制（PDF 同时受 `14400` pt 上限约束）。
 - **`quality`**：范围 `0`–`100`（默认 `0`）。对 **PNG**：`0` 保持无损 32-bit RGBA PNG，`1`–`100` 使用 NeuQuant 减色（64–256 色、deflate 1–9）；对 **JPEG / AVIF**：`0` 分别使用默认质量 `92` / `90`；**WebP** 为无损编码。
 - **`compact`**：设为 `true` 时压缩 SVG（去空白、相对路径、合并网格线，画面不变体积缩小约 20–30%；位图输出会先压缩 SVG 再栅格化）。
 - **`sketch`**：设为 `true` 或 `{"roughness", "seed", "font_family"}` 时为任意图表开启手绘草图渲染风格。
@@ -101,7 +102,7 @@ curl -sX POST 'http://127.0.0.1:5000/api/charts/short-links?format=png&scale=2' 
 
 服务在 `/mcp` 提供无状态 Streamable HTTP MCP 接口，覆盖 41 类图表与 8 种图语言，收敛为 7 个统一工具与 11 个资源/模板：
 
-- **工具（7 个）**：`list_chart_types`、`get_chart_schema`（`essential` / `full`）、`validate_chart`、`render_chart`、`validate_diagram`、`render_diagram`（亦支持 `dark_theme`、`text_as_paths` 与 `animation`）、`convert_source`（MCP 位图输出默认 `png`、`scale: 2`）。
+- **工具（7 个）**：`list_chart_types`、`get_chart_schema`（`essential` / `full`）、`validate_chart`、`render_chart`、`validate_diagram`、`render_diagram`（亦支持 `dark_theme`、`text_as_paths` 与 `animation`）、`convert_source`（MCP 位图输出默认 `png`、`scale: 2`，同时支持 `jpeg`、`webp`、`svg` 及以 `application/pdf` 内嵌二进制资源返回的矢量 `pdf`，`pdf` 默认 `scale: 1`）。
 - **资源与模板（11 个）**：`charts://themes`、`charts://fonts`、`charts://maps`、`charts://diagrams`、`charts://sources`、`charts://mermaid/capabilities`、`charts://selection-guide`、`charts://llms.txt`、`charts://llms-full.txt`、`charts://examples/{type}`、`charts://examples/mermaid/{diagram}`。
 
 在 Claude Code 中或 `.mcp.json` 中接入：

@@ -727,6 +727,16 @@
   height: auto;
 }
 
+.preview-pdf {
+  display: block;
+  width: min(820px, 88cqw);
+  height: min(560px, 76cqh);
+  min-width: 320px;
+  min-height: 360px;
+  border: 0;
+  background: #ffffff;
+}
+
 .preview-empty {
   width: min(380px, 100%);
   padding: 28px 24px;

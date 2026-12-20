@@ -149,7 +149,7 @@ pub fn render_llms_txt() -> String {
         > Pure-Rust HTTP and stateless MCP server powered by `charts-rs` v{version}: \
         render {} chart types ({core_chart_count} core charts + `multi` composition + {} pure-Rust diagram DSLs: {}), \
         {} Mermaid diagram types, and transpile {} structured engineering source formats (`sources`) \
-        to SVG, PNG, JPEG, WebP, or AVIF with zero headless browser or Node.js dependencies.\n",
+        to SVG, PDF, PNG, JPEG, WebP, or AVIF with zero headless browser or Node.js dependencies.\n",
         catalog.len(),
         diagram_langs.len(),
         diagram_langs
@@ -164,31 +164,35 @@ pub fn render_llms_txt() -> String {
     out.push_str(
         "## HTTP API\n\n\
         - `POST /api/charts/svg`: Render chart JSON options to SVG (`image/svg+xml`).\n\
+        - `POST /api/charts/pdf`: Render chart JSON options to vector PDF (`application/pdf`) with embedded subsetted fonts. Accepts optional `?scale=<1..4>` (or JSON `\"scale\"`, query takes precedence; HTTP default `1`).\n\
         - `POST /api/charts/png`: Render chart JSON options to PNG (`image/png`). Accepts optional `"
     );
     let _ = write!(
         out,
         "`quality` (`0`–`100`, default `0`; `0` keeps lossless RGBA PNG or high-quality defaults JPEG=`92` / AVIF=`90`, `1`–`100` sets NeuQuant PNG quantization or JPEG/AVIF encoder quality; WebP is lossless) and `?scale=<1..4>` (or JSON `\"scale\"`, query takes precedence; HTTP default `1`, ignored for SVG).\n\
         - `POST /api/charts/jpeg`, `POST /api/charts/webp`, `POST /api/charts/avif`: Render chart JSON options to raster images (accepts `?scale=<1..4>` or JSON `\"scale\"`, HTTP default `1`; `quality` applies to JPEG/AVIF).\n\
-        - `GET /api/charts?format=<svg|png|jpeg|webp|avif>&scale=<1..4>&opts=<url-encoded-json>`: GET preview endpoint (default `format=svg`, `scale=1`).\n\
-        - `POST /api/charts/short-links?format=<svg|png|jpeg|webp|avif>&scale=<1..4>&ttl=<secs>`: Validate, pre-render SVG (and check scaled raster bounds when non-SVG), and save a short link (10-char NanoID). Memory/Redis stores enforce TTL (default `86400`s / max `604800`s); SQL database stores (PostgreSQL/MySQL) persist links permanently (`ttl` and `expires_at` are `null`). Returns `{{\"id\", \"path\", \"url\", \"format\", \"scale\", \"ttl\", \"expires_at\"}}`.\n\
-        - `GET /s/{{id}}` / `GET /s/{{id}}.<ext>`: Render a stored short link to SVG or raster image (`.svg`, `.png`, `.jpeg`, `.jpg`, `.webp`, `.avif` override the output format; unrecognized suffixes fall back to the stored format; also accepts optional `?format=...&scale=...` query overrides where query takes precedence; returns HTTP 404 if missing or expired).\n\
+        - `GET /api/charts?format=<svg|pdf|png|jpeg|webp|avif>&scale=<1..4>&opts=<url-encoded-json>`: GET preview endpoint (default `format=svg`, `scale=1`).\n\
+        - `POST /api/charts/short-links?format=<svg|pdf|png|jpeg|webp|avif>&scale=<1..4>&ttl=<secs>`: Validate, pre-render SVG (and check scaled dimension bounds when non-SVG), and save a short link (10-char NanoID). Memory/Redis stores enforce TTL (default `86400`s / max `604800`s); SQL database stores (PostgreSQL/MySQL) persist links permanently (`ttl` and `expires_at` are `null`). Returns `{{\"id\", \"path\", \"url\", \"format\", \"scale\", \"ttl\", \"expires_at\"}}`.\n\
+        - `GET /s/{{id}}` / `GET /s/{{id}}.<ext>`: Render a stored short link to SVG, PDF, or raster image (`.svg`, `.pdf`, `.png`, `.jpeg`, `.jpg`, `.webp`, `.avif` override the output format; unrecognized suffixes fall back to the stored format; also accepts optional `?format=...&scale=...` query overrides where query takes precedence; returns HTTP 404 if missing or expired).\n\
         - `GET /api/charts/short-links/{{id}}`: Retrieve stored metadata and raw `options` JSON (returns HTTP 404 if missing or expired; `expires_at` is `null` for permanent SQL stores).\n\
         - `GET /api/basic-info`: Returns `{{\"families\", \"themes\", \"maps\", \"chart_types\", \"version\", \"diagram_languages\", \"source_formats\"}}`.\n\
         - `GET /api/examples`: Returns the unified gallery catalog ({total_examples} verified chart & diagram DSL examples).\n\
         - `GET /api/sources/formats`: Returns all {} deterministic source-format transpilers with descriptions and minimal examples.\n\
-        - `POST /api/sources/convert`: Transpile structured input (`sql_ddl`, `open_api`, `json_schema`, `graphql_sdl`, `protobuf`, `markdown_outline`, `json`, `cargo_metadata`, `go_mod_graph`, `package_lock`) to Mermaid/DOT. Accepts JSON `{{\"format\", \"input\", \"render\"?, ...}}` or raw input with `?format=<slug>` (useful for JSON inputs like `open_api`/`cargo_metadata`); omit `render` to receive `{{\"format\", \"language\", \"source\"}}`, or pass `render=<svg|png|jpeg|webp|avif>&scale=<1..4>` to render directly.\n\
+        - `POST /api/sources/convert`: Transpile structured input (`sql_ddl`, `open_api`, `json_schema`, `graphql_sdl`, `protobuf`, `markdown_outline`, `json`, `cargo_metadata`, `go_mod_graph`, `package_lock`) to Mermaid/DOT. Accepts JSON `{{\"format\", \"input\", \"render\"?, ...}}` or raw input with `?format=<slug>` (useful for JSON inputs like `open_api`/`cargo_metadata`); omit `render` to receive `{{\"format\", \"language\", \"source\"}}`, or pass `render=<svg|pdf|png|jpeg|webp|avif>&scale=<1..4>` to render directly.\n\
         - `GET /llms.txt`: This concise AI/LLM service guide (`text/markdown`).\n\
         - `GET /llms-full.txt`: Complete single-file reference with full JSON option tables and all {total_examples} examples.\n\n\
         Notes:\n\
         - Set `\"type\"` in the JSON payload (empty/omitted defaults to `\"bar\"`; aliases `\"multi_chart\"` -> `\"multi\"`, `\"guage\"` -> `\"gauge\"`, `\"graphviz\"` -> `\"dot\"`, `\"puml\"`/`\"plant_uml\"` -> `\"plantuml\"`, `\"structurizr\"` -> `\"c4\"`, `\"bob\"` -> `\"svgbob\"`, `\"wave_drom\"` -> `\"wavedrom\"` are accepted; unknown `\"type\"` returns HTTP 400 JSON `{{\"message\", \"category\", \"code\", \"status\"}}`).\n\
-        - All 10 `sources` slugs (`sql_ddl`, `markdown_outline`, `json`, `open_api`, `json_schema`, `graphql_sdl`, `protobuf`, `cargo_metadata`, `go_mod_graph`, `package_lock`, plus aliases like `\"gomod\"`) or `{{\"type\": \"source\", \"format\": \"<slug>\", \"source\"|\"input\": ...}}` are also accepted directly by `/api/charts/{{svg,png,jpeg,webp,avif}}`, `GET /api/charts`, and `/api/charts/short-links`.\n\
-        - Raster `scale` supports `1.0`–`4.0` (e.g. `1.5`, `2`, `3`); scaled pixel dimensions are bounded by `max_canvas_side`.\n\
+        - All 10 `sources` slugs (`sql_ddl`, `markdown_outline`, `json`, `open_api`, `json_schema`, `graphql_sdl`, `protobuf`, `cargo_metadata`, `go_mod_graph`, `package_lock`, plus aliases like `\"gomod\"`) or `{{\"type\": \"source\", \"format\": \"<slug>\", \"source\"|\"input\": ...}}` are also accepted directly by `/api/charts/{{svg,pdf,png,jpeg,webp,avif}}`, `GET /api/charts`, and `/api/charts/short-links`.\n\
+        - Raster and PDF `scale` supports `1.0`–`4.0` (e.g. `1.5`, `2`, `3`); scaled dimensions are bounded by `max_canvas_side` (and `14400` pt for PDF).\n\
         - Set `\"compact\": true` to emit 20–30% smaller SVGs, `\"sketch\": true` (or `{{\"roughness\", \"seed\", \"font_family\"}}`) for hand-drawn sketch styling, `\"text_as_paths\": true` to outline text into `<path>` glyphs, `\"animation\": true` (or `{{\"duration_ms\", \"stagger_ms\", \"easing\"}}`) for CSS entrance animations, `\"tooltip_show\": true` for interactive SVG tooltips, inline `\"theme\"` objects (`{{\"extends\", ...}}`), and `\"dark_theme\"` (theme name or color override object) for adaptive `@media (prefers-color-scheme: dark)` SVGs.\n\n\
         ```bash\n\
         curl -sX POST 'http://127.0.0.1:5000/api/charts/png?scale=2' \\\n\
           -H 'Content-Type: application/json' \\\n\
           -d '{{\"type\":\"bar\",\"theme\":\"grafana\",\"x_axis_data\":[\"Mon\",\"Tue\"],\"series_list\":[{{\"name\":\"Visits\",\"data\":[120,185]}}]}}' -o chart.png\n\n\
+        curl -sX POST http://127.0.0.1:5000/api/charts/pdf \\\n\
+          -H 'Content-Type: application/json' \\\n\
+          -d '{{\"type\":\"bar\",\"theme\":\"grafana\",\"x_axis_data\":[\"Mon\",\"Tue\"],\"series_list\":[{{\"name\":\"Visits\",\"data\":[120,185]}}]}}' -o chart.pdf\n\n\
         curl -sX POST http://127.0.0.1:5000/api/charts/svg \\\n\
           -H 'Content-Type: application/json' \\\n\
           -d '{{\"type\":\"d2\",\"source\":\"direction: right\\nweb -> api: HTTPS\\napi -> db: SQL\"}}' -o arch.svg\n\n\
@@ -209,10 +213,10 @@ pub fn render_llms_txt() -> String {
         - `list_chart_types`: Returns `chart_catalog()`, `diagram_languages`, `source_formats`, `selection_principle`, {}-type `selection_and_variant_guide`, `disambiguation_rules`, `self_correction_loop`, live themes, loaded fonts (with CJK hint), registered maps, Mermaid capabilities, and `RenderLimits`.\n\
         - `get_chart_schema(chart_type, level?, diagram_type?)`: Returns Draft 2020-12 JSON Schema (`essential` default, or `full`) with live `theme`/`dark_theme`/`font_family`/`geo_json` enums, `selection_guide`, `disambiguation_rules`, `diagram_capabilities` (for diagram types), and curated examples; when `chart_type=\"mermaid\"`, includes all {} canonical diagram examples (including `journey`, `requirementDiagram`, and Mermaid C4).\n\
         - `validate_chart(chart_type, options)`: Validates against schema, `RenderLimits`, and diagram syntax without rendering; returns up to 50 structured `ValidationIssue` entries + font/CJK warnings.\n\
-        - `render_chart(chart_type, options, format?, scale?)`: Pre-validates and renders (`png` default, `jpeg`, `webp`, `svg`; raster `scale` defaults to `2`, range `1`–`4`). Defaults `allow_links: false` across all 8 diagram languages.\n\
+        - `render_chart(chart_type, options, format?, scale?)`: Pre-validates and renders (`png` default, `jpeg`, `webp`, `pdf` as embedded `application/pdf` blob resource, `svg` as text; `scale` defaults to `2` for raster and `1` for vector `pdf`, range `1`–`4`). Defaults `allow_links: false` across all 8 diagram languages.\n\
         - `validate_diagram(language, source, font_family?)`: Explicitly validates diagram source under one of the 8 diagram languages (`mermaid`, `dot`, `dbml`, `wavedrom`, `svgbob`, `plantuml`, `c4`, `d2`) with line numbers, `language_mismatch` suggestions, non-fatal warnings, and per-language `RenderLimits`.\n\
-        - `render_diagram(language, source, theme?, dark_theme?, font_family?, width?, height?, title_text?, compact?, sketch?, text_as_paths?, animation?, allow_links?, format?, scale?)`: Renders diagram source explicitly under the chosen language (`allow_links` defaults to `false`; raster `scale` defaults to `2`, range `1`–`4`).\n\
-        - `convert_source(source_format, input, render?, theme?, font_family?, title_text?, format?, scale?, compact?, sketch?)`: Deterministically transpiles 10 structured source formats (`sql_ddl`, `open_api`, `json_schema`, `graphql_sdl`, `protobuf`, `markdown_outline`, `json`, `cargo_metadata`, `go_mod_graph`, `package_lock`) into Mermaid or Graphviz DOT source, optionally rendering in one step.\n\n\
+        - `render_diagram(language, source, theme?, dark_theme?, font_family?, width?, height?, title_text?, compact?, sketch?, text_as_paths?, animation?, allow_links?, format?, scale?)`: Renders diagram source explicitly under the chosen language (`allow_links` defaults to `false`; `scale` defaults to `2` for raster and `1` for vector `pdf`, range `1`–`4`).\n\
+        - `convert_source(source_format, input, render?, theme?, font_family?, title_text?, format?, scale?, compact?, sketch?)`: Deterministically transpiles 10 structured source formats (`sql_ddl`, `open_api`, `json_schema`, `graphql_sdl`, `protobuf`, `markdown_outline`, `json`, `cargo_metadata`, `go_mod_graph`, `package_lock`) into Mermaid or Graphviz DOT source, optionally rendering to PNG/JPEG/WebP/PDF/SVG in one step.\n\n\
         ### MCP Resources (9 static + 2 templates)\n\
         - `charts://themes`, `charts://fonts`, `charts://maps`, `charts://diagrams`, `charts://sources`, `charts://mermaid/capabilities`, `charts://selection-guide`\n\
         - `charts://llms.txt`, `charts://llms-full.txt`\n\
@@ -413,7 +417,7 @@ pub fn render_llms_txt() -> String {
     }
     out.push('\n');
     out.push_str(
-        "All 10 formats can be transpiled via `POST /api/sources/convert` / MCP `convert_source`, or rendered directly via `/api/charts/{svg,png,jpeg,webp,avif}`, `GET /api/charts`, and `/api/charts/short-links` using `\"type\": \"<source_format>\"` (or `\"type\": \"source\", \"format\": \"<source_format>\"`) with `\"source\"` (or `\"input\"`).\n\n",
+        "All 10 formats can be transpiled via `POST /api/sources/convert` / MCP `convert_source`, or rendered directly via `/api/charts/{svg,pdf,png,jpeg,webp,avif}`, `GET /api/charts`, and `/api/charts/short-links` using `\"type\": \"<source_format>\"` (or `\"type\": \"source\", \"format\": \"<source_format>\"`) with `\"source\"` (or `\"input\"`).\n\n",
     );
 
     out.push_str("## Mermaid Specification\n\n");
@@ -593,7 +597,7 @@ pub fn render_llms_full_txt() -> String {
         | Key | Type | Default | Description |\n|---|---|---|---|\n\
         | `type` | string | `\"bar\"` | Chart or diagram language type (`bar`, `line`, `mermaid`, `d2`, etc.). Ignored by typed `from_json` constructors. |\n\
         | `quality` | number | `0` | Raster encoding quality `0`–`100` (`0` uses lossless RGBA PNG or JPEG=`92` / AVIF=`90`; `1`–`100` sets NeuQuant PNG palette quantization or JPEG/AVIF quality). |\n\
-        | `scale` | number | `1` (HTTP) / `2` (MCP) | HiDPI raster pixel scale factor in `1.0`–`4.0` (ignored for SVG). |\n"
+        | `scale` | number | `1` (HTTP & MCP PDF) / `2` (MCP raster) | HiDPI raster pixel or PDF page scale factor in `1.0`–`4.0` (ignored for SVG). |\n"
     );
 
     out
@@ -649,6 +653,8 @@ mod tests {
         assert!(txt.contains("C4Container"));
         assert!(txt.contains("dark_theme"));
         assert!(txt.contains("text_as_paths"));
+        assert!(txt.contains("/api/charts/pdf"));
+        assert!(txt.contains("application/pdf"));
     }
 
     #[test]

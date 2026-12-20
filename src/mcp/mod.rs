@@ -30,12 +30,12 @@ use crate::maps;
 
 fn server_instructions() -> String {
     format!(
-        "Pure-Rust charting & diagram SVG/raster renderer (`charts-rs` {}). \
+        "Pure-Rust charting & diagram SVG/PDF/raster renderer (`charts-rs` {}). \
 {CHART_SELECTION_PRINCIPLE} Prefer dedicated core JSON charts over Mermaid chart adapters whenever structured validation, dual axes, formatters, themes, or `MultiChart` alignment are needed. \
 Workflow: (1) Call `list_chart_types` (or read `charts://selection-guide` and other `charts://` resources) to inspect all {} supported chart types (including `multi` and 8 diagram DSLs: `mermaid`, `dot`, `dbml`, `wavedrom`, `svgbob`, `plantuml`, `c4`, `d2`), 10 deterministic source-format transpilers (`sources`), disambiguation rules, live themes, loaded fonts, registered GeoJSON maps, and limits. \
 (2) Call `get_chart_schema` (default `essential`) for the chosen `chart_type` to get its JSON Schema with live `theme`/`font_family`/`geo_json` enums, `selection_guide`, `disambiguation_rules`, `diagram_capabilities`, and curated examples; pass `diagram_type` with `chart_type: \"mermaid\"` to filter the {} canonical Mermaid examples (including Mermaid C4). \
-(3) Call `render_chart` for JSON charts or `validate_diagram` / `render_diagram` for diagram source text, or `convert_source` to transpile SQL DDL / OpenAPI / JSON Schema / GraphQL / Protobuf / Markdown / Cargo / Go / npm lockfiles into Mermaid or DOT. Self-correction loop: run `validate_chart` / `validate_diagram` -> apply returned `suggestion` / `expected` / `line` fixes -> retry `render_chart` / `render_diagram`. Raster formats default to `scale: 2` (range `1`–`4`) and lossless RGBA PNG (`quality: 0`); `allow_links` defaults to `false` across all diagram languages. \
-Important: If the chart contains Chinese/Japanese/Korean (CJK) text, set `font_family` to a loaded CJK font (e.g. `Noto Sans SC`); otherwise `charts-rs` silently falls back to `Roboto` for text measurement and rasterized PNGs may miss CJK glyphs. \
+(3) Call `render_chart` for JSON charts or `validate_diagram` / `render_diagram` for diagram source text, or `convert_source` to transpile SQL DDL / OpenAPI / JSON Schema / GraphQL / Protobuf / Markdown / Cargo / Go / npm lockfiles into Mermaid or DOT. Self-correction loop: run `validate_chart` / `validate_diagram` -> apply returned `suggestion` / `expected` / `line` fixes -> retry `render_chart` / `render_diagram`. Raster formats (`png` default, `jpeg`, `webp`) default to `scale: 2` (range `1`–`4`) and lossless RGBA PNG (`quality: 0`); vector `pdf` returns an embedded `application/pdf` blob resource (default `scale: 1`); `allow_links` defaults to `false` across all diagram languages. \
+Important: If the chart contains Chinese/Japanese/Korean (CJK) text, set `font_family` to a loaded CJK font (e.g. `Noto Sans SC`); otherwise `charts-rs` silently falls back to `Roboto` for text measurement and rasterized PNGs / embedded PDFs may miss CJK glyphs. \
 For whole-service/HTTP API documentation rather than single-chart rendering, read MCP resources `charts://llms.txt` (concise guide) or `charts://llms-full.txt` (complete reference); prefer `list_chart_types`, `charts://selection-guide`, and `get_chart_schema` for normal rendering to keep context compact.",
         charts_rs::version(),
         charts_rs::list_chart_types().len(),
@@ -175,6 +175,7 @@ impl From<SchemaLevelParam> for SchemaLevel {
 #[schemars(inline)]
 enum ImageFormat {
     Svg,
+    Pdf,
     #[default]
     Png,
     Jpeg,
@@ -185,6 +186,7 @@ impl From<ImageFormat> for FormatType {
     fn from(value: ImageFormat) -> Self {
         match value {
             ImageFormat::Svg => FormatType::Svg,
+            ImageFormat::Pdf => FormatType::Pdf,
             ImageFormat::Png => FormatType::Png,
             ImageFormat::Jpeg => FormatType::Jpeg,
             ImageFormat::Webp => FormatType::Webp,
@@ -298,10 +300,10 @@ struct RenderChartParams {
     chart_type: ChartType,
     /// Chart JSON options object. Call `get_chart_schema` first to see accepted keys and examples.
     options: Map<String, Value>,
-    /// Output format: "png" (default), "jpeg", "webp", or "svg" (returned as text).
+    /// Output format: "png" (default), "jpeg", "webp", "pdf" (vector PDF embedded resource), or "svg" (returned as text).
     #[serde(default)]
     format: ImageFormat,
-    /// Optional raster pixel scale factor in 1.0..=4.0 (default 2.0 for crisp HiDPI PNG/JPEG/WebP; ignored for SVG).
+    /// Optional scale factor in 1.0..=4.0 (default 2.0 for raster PNG/JPEG/WebP, 1.0 for vector PDF; ignored for SVG).
     #[serde(default)]
     scale: Option<f32>,
 }
@@ -356,10 +358,10 @@ struct RenderDiagramParams {
     /// Whether click/URL directives emit SVG `<a href>` links. Defaults to `false` for untrusted input safety.
     #[serde(default)]
     allow_links: Option<bool>,
-    /// Output format: "png" (default), "jpeg", "webp", or "svg".
+    /// Output format: "png" (default), "jpeg", "webp", "pdf" (vector PDF embedded resource), or "svg".
     #[serde(default)]
     format: ImageFormat,
-    /// Optional raster pixel scale factor in 1.0..=4.0 (default 2.0 for crisp HiDPI PNG/JPEG/WebP; ignored for SVG).
+    /// Optional scale factor in 1.0..=4.0 (default 2.0 for raster PNG/JPEG/WebP, 1.0 for vector PDF; ignored for SVG).
     #[serde(default)]
     scale: Option<f32>,
 }
@@ -370,7 +372,7 @@ struct ConvertSourceParams {
     source_format: SourceFormatParam,
     /// Raw structured input text or JSON document to transpile into Mermaid or Graphviz DOT source.
     input: String,
-    /// Set true to also render the transpiled diagram to an image/SVG (default: false, returns converted source only).
+    /// Set true to also render the transpiled diagram to an image/PDF/SVG (default: false, returns converted source only).
     #[serde(default)]
     render: Option<bool>,
     /// Optional theme name when `render` is true.
@@ -382,10 +384,10 @@ struct ConvertSourceParams {
     /// Optional title text when `render` is true.
     #[serde(default)]
     title_text: Option<String>,
-    /// Output format when `render` is true: "png" (default), "jpeg", "webp", or "svg".
+    /// Output format when `render` is true: "png" (default), "jpeg", "webp", "pdf" (vector PDF embedded resource), or "svg".
     #[serde(default)]
     format: ImageFormat,
-    /// Optional raster pixel scale factor in 1.0..=4.0 when `render` is true (default 2.0; ignored for SVG).
+    /// Optional scale factor in 1.0..=4.0 when `render` is true (default 2.0 for raster, 1.0 for vector PDF; ignored for SVG).
     #[serde(default)]
     scale: Option<f32>,
     /// Whether SVG output compacts paths and strips insignificant whitespace when `render` is true.
@@ -1300,6 +1302,7 @@ fn build_list_chart_types_payload() -> Value {
         "disambiguation_rules": DISAMBIGUATION_RULES,
         "self_correction_loop": "Call validate_chart (or validate_diagram) -> apply returned suggestion / expected / line fixes -> retry render_chart (or render_diagram).",
         "runtime": {
+            "output_formats": ["png", "jpeg", "webp", "pdf", "svg"],
             "themes": themes,
             "fonts": fonts,
             "font_hint": cjk_font_hint(&fonts),
@@ -1381,6 +1384,7 @@ fn build_enriched_schema(
         },
         "schema": schema,
         "runtime": {
+            "output_formats": ["png", "jpeg", "webp", "pdf", "svg"],
             "themes": themes,
             "fonts": fonts,
             "font_hint": cjk_font_hint(&fonts),
@@ -1497,6 +1501,27 @@ fn format_render_success_blocks(
             }
             blocks
         }
+        FormatType::Pdf => {
+            let mut summary = format!(
+                "Rendered the {chart_type} chart as {} ({} bytes).",
+                format.mime(),
+                data.len()
+            );
+            if !warnings.is_empty() {
+                summary.push_str("\nWarnings:\n- ");
+                summary.push_str(&warnings.join("\n- "));
+            }
+            vec![
+                ContentBlock::resource(
+                    ResourceContents::blob(
+                        STANDARD.encode(data),
+                        format!("charts://rendered/{chart_type}.pdf"),
+                    )
+                    .with_mime_type(format.mime()),
+                ),
+                ContentBlock::text(summary),
+            ]
+        }
         _ => {
             let mut summary = format!(
                 "Rendered the {chart_type} chart as {} ({} bytes).",
@@ -1527,12 +1552,17 @@ async fn render_validated_options_with_warnings(
         Ok(s) => s,
         Err(err) => return Ok(CallToolResult::error(vec![ContentBlock::text(err.message)])),
     };
+    let default_scale = if matches!(format, FormatType::Svg | FormatType::Pdf) {
+        1.0
+    } else {
+        DEFAULT_MCP_SCALE
+    };
     let scale = match scale_override {
         Some(s) => match validate_scale(s) {
             Ok(valid) => valid,
             Err(err) => return Ok(CallToolResult::error(vec![ContentBlock::text(err.message)])),
         },
-        None => body_scale.unwrap_or(DEFAULT_MCP_SCALE),
+        None => body_scale.unwrap_or(default_scale),
     };
 
     let (issues, mut warnings) = match validate_with_warnings(chart_type, &options, &limits) {
@@ -1936,7 +1966,7 @@ impl ChartServer {
     }
 
     #[tool(
-        description = "Pre-validate and render a chart from JSON options to an image (png, jpeg, webp) or SVG text. Raster formats default to `scale: 2` (range `1.0..=4.0`) and lossless RGBA PNG (`quality: 0`). Defaults `allow_links` to `false` across all 8 diagram types. Returns structured ValidationIssue errors if invalid, plus non-blocking CJK/font warnings.",
+        description = "Pre-validate and render a chart from JSON options to an image (png, jpeg, webp), vector PDF (pdf embedded resource), or SVG text. Raster formats default to `scale: 2` (range `1.0..=4.0`) and lossless RGBA PNG (`quality: 0`); vector `pdf` defaults to `scale: 1`. Defaults `allow_links` to `false` across all 8 diagram types. Returns structured ValidationIssue errors if invalid, plus non-blocking CJK/font warnings.",
         annotations(
             title = "Render chart",
             read_only_hint = true,
@@ -2027,7 +2057,7 @@ impl ChartServer {
     }
 
     #[tool(
-        description = "Render diagram source text explicitly as one of the 8 pure-Rust diagram languages (`mermaid`, `dot`, `dbml`, `wavedrom`, `svgbob`, `plantuml`, `c4`, `d2`) to an image (png, jpeg, webp) or SVG text. Raster formats default to `scale: 2` (range `1.0..=4.0`) and `allow_links` defaults to `false` for safety.",
+        description = "Render diagram source text explicitly as one of the 8 pure-Rust diagram languages (`mermaid`, `dot`, `dbml`, `wavedrom`, `svgbob`, `plantuml`, `c4`, `d2`) to an image (png, jpeg, webp), vector PDF (pdf embedded resource), or SVG text. Raster formats default to `scale: 2` (range `1.0..=4.0`), vector `pdf` defaults to `scale: 1`, and `allow_links` defaults to `false` for safety.",
         annotations(
             title = "Render diagram",
             read_only_hint = true,
@@ -2120,7 +2150,7 @@ impl ChartServer {
     }
 
     #[tool(
-        description = "Deterministically transpile 10 structured engineering formats (`sql_ddl`, `markdown_outline`, `json`, `open_api`, `json_schema`, `graphql_sdl`, `protobuf`, `cargo_metadata`, `go_mod_graph`, `package_lock`) into Mermaid or Graphviz DOT source text, optionally rendering to PNG/JPEG/WebP/SVG (`render: true`, with optional `compact` and `sketch`).",
+        description = "Deterministically transpile 10 structured engineering formats (`sql_ddl`, `markdown_outline`, `json`, `open_api`, `json_schema`, `graphql_sdl`, `protobuf`, `cargo_metadata`, `go_mod_graph`, `package_lock`) into Mermaid or Graphviz DOT source text, optionally rendering to PNG/JPEG/WebP/PDF/SVG (`render: true`, with optional `compact` and `sketch`).",
         annotations(
             title = "Convert structured source to diagram",
             read_only_hint = true,
@@ -3201,5 +3231,108 @@ mod tests {
             assert!(svg.starts_with("<svg"));
             assert!(svg.contains("prefers-color-scheme: dark"));
         }
+    }
+
+    #[tokio::test]
+    async fn mcp_tools_support_charts_rs_2_8_pdf() {
+        let catalog_payload = build_list_chart_types_payload();
+        assert!(
+            catalog_payload["runtime"]["output_formats"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f == "pdf")
+        );
+
+        let server = ChartServer;
+
+        let assert_pdf_block = |res: &CallToolResult, expected_uri: &str| {
+            assert_ne!(res.is_error, Some(true));
+            let embedded = res.content[0]
+                .as_resource()
+                .expect("expected embedded resource block for pdf");
+            match &embedded.resource {
+                ResourceContents::BlobResourceContents {
+                    uri,
+                    mime_type,
+                    blob,
+                    ..
+                } => {
+                    assert_eq!(uri, expected_uri);
+                    assert_eq!(mime_type.as_deref(), Some("application/pdf"));
+                    let bytes = STANDARD.decode(blob).unwrap();
+                    assert!(bytes.starts_with(b"%PDF-"));
+                }
+                other => panic!("expected BlobResourceContents, got {other:?}"),
+            }
+        };
+
+        // 1. render_chart to vector PDF (default scale 1.0 and explicit scale 2.0)
+        let bar_opts = serde_json::from_str::<Map<String, Value>>(
+            r#"{"width":300,"height":180,"x_axis_data":["A","B"],"series_list":[{"name":"S","data":[10,20]}]}"#,
+        )
+        .unwrap();
+        let pdf_chart_1x = server
+            .render_chart(Parameters(RenderChartParams {
+                chart_type: ChartType::Bar,
+                options: bar_opts.clone(),
+                format: ImageFormat::Pdf,
+                scale: None,
+            }))
+            .await
+            .unwrap();
+        assert_pdf_block(&pdf_chart_1x, "charts://rendered/bar.pdf");
+
+        let pdf_chart_2x = server
+            .render_chart(Parameters(RenderChartParams {
+                chart_type: ChartType::Bar,
+                options: bar_opts,
+                format: ImageFormat::Pdf,
+                scale: Some(2.0),
+            }))
+            .await
+            .unwrap();
+        assert_pdf_block(&pdf_chart_2x, "charts://rendered/bar.pdf");
+
+        // 2. render_diagram to vector PDF
+        let pdf_mermaid = server
+            .render_diagram(Parameters(RenderDiagramParams {
+                language: DiagramLanguageParam::Mermaid,
+                source: "flowchart LR\n  A[Start] --> B[End]".to_string(),
+                theme: None,
+                dark_theme: None,
+                font_family: None,
+                width: None,
+                height: None,
+                title_text: None,
+                compact: None,
+                sketch: None,
+                text_as_paths: None,
+                animation: None,
+                allow_links: None,
+                format: ImageFormat::Pdf,
+                scale: None,
+            }))
+            .await
+            .unwrap();
+        assert_pdf_block(&pdf_mermaid, "charts://rendered/mermaid.pdf");
+
+        // 3. convert_source with render=true and format=pdf
+        let pdf_source = server
+            .convert_source(Parameters(ConvertSourceParams {
+                source_format: SourceFormatParam::SqlDdl,
+                input: "CREATE TABLE users (id INT PRIMARY KEY);\nCREATE TABLE orders (id INT PRIMARY KEY, user_id INT REFERENCES users(id));".to_string(),
+                render: Some(true),
+                theme: None,
+                font_family: None,
+                title_text: None,
+                format: ImageFormat::Pdf,
+                scale: None,
+                compact: None,
+                sketch: None,
+            }))
+            .await
+            .unwrap();
+        assert_pdf_block(&pdf_source, "charts://rendered/mermaid.pdf");
     }
 }

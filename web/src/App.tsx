@@ -886,6 +886,7 @@ function isMac() {
 
 const formatOptions = [
   { value: "svg", label: "Svg" },
+  { value: "pdf", label: "Pdf" },
   { value: "png", label: "Png" },
   { value: "webp", label: "WebP" },
   { value: "avif", label: "Avif" },
@@ -900,6 +901,25 @@ const scaleOptions = [
 
 function normalizeScale(raw: unknown): number {
   return raw === 1 || raw === 2 || raw === 3 ? raw : 2;
+}
+
+function parsePdfMediaBox(buf: ArrayBuffer): { width: number; height: number } {
+  try {
+    const text = new TextDecoder("latin1").decode(buf);
+    const match = text.match(
+      /\/MediaBox\s*\[\s*(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s*\]/,
+    );
+    if (match) {
+      const w = Math.round(Number(match[3]) - Number(match[1]));
+      const h = Math.round(Number(match[4]) - Number(match[2]));
+      if (w > 0 && h > 0) {
+        return { width: w, height: h };
+      }
+    }
+  } catch {
+    // ignore parse failure
+  }
+  return { width: 0, height: 0 };
 }
 
 function parseSvgSize(svg: string): { width: number; height: number } {
@@ -1640,7 +1660,14 @@ class App extends Component<any, AppState> {
     window.removeEventListener("mouseup", this.handleResizeEnd);
     window.removeEventListener("hashchange", this.handleLocationChange);
     window.removeEventListener("popstate", this.handleLocationChange);
+    this.revokeImageBlobUrl(this.state.imageData);
     this.state.editor?.dispose();
+  }
+
+  revokeImageBlobUrl(url?: string) {
+    if (url && url.startsWith("blob:")) {
+      URL.revokeObjectURL(url);
+    }
   }
 
   t = (key: MessageKey) => translate(this.state.lang, key);
@@ -2074,7 +2101,8 @@ class App extends Component<any, AppState> {
       return;
     }
     const { format, scale } = this.state;
-    const scaleParam = format !== "svg" ? `&scale=${scale}` : "";
+    const scaleParam =
+      format !== "svg" && format !== "pdf" ? `&scale=${scale}` : "";
     let shortId = "";
     try {
       const { data } = await axios.post<{ id: string }>(
@@ -2351,6 +2379,10 @@ class App extends Component<any, AppState> {
         message.success(this.t("svgCopied"));
         return;
       }
+      if (format === "pdf") {
+        message.info(this.t("copyPdfUnsupported"));
+        return;
+      }
       const res = await fetch(imageData);
       const blob = await res.blob();
       const type = blob.type || `image/${format}`;
@@ -2372,7 +2404,9 @@ class App extends Component<any, AppState> {
       this.state;
     const ext = format === "jpeg" ? "jpg" : format;
     const scaleSuffix =
-      format !== "svg" && renderedScale > 1 ? `@${renderedScale}x` : "";
+      format !== "svg" && format !== "pdf" && renderedScale > 1
+        ? `@${renderedScale}x`
+        : "";
     const name = `${currentChartType || "chart"}${scaleSuffix}.${ext}`;
     if (format === "svg") {
       if (!svg) {
@@ -2407,10 +2441,14 @@ class App extends Component<any, AppState> {
     const requestId = ++this.chartRequestId;
     let isSvg = true;
     const { format, scale } = this.state;
-    const requestScale = format === "svg" ? 1 : scale;
+    const isVector = format === "svg" || format === "pdf";
+    const requestScale = isVector ? 1 : scale;
     let url = "./api/charts/svg";
-    if (format != "svg") {
-      url = `./api/charts/${format}?scale=${requestScale}`;
+    if (format !== "svg") {
+      url =
+        format === "pdf"
+          ? "./api/charts/pdf"
+          : `./api/charts/${format}?scale=${requestScale}`;
       isSvg = false;
     }
     const started = performance.now();
@@ -2440,6 +2478,17 @@ class App extends Component<any, AppState> {
         }
         pixelWidth = w;
         pixelHeight = h;
+      } else if (format === "pdf") {
+        imageData = URL.createObjectURL(
+          new Blob([data], { type: "application/pdf" }),
+        );
+        if (w <= 0 || h <= 0) {
+          const parsedSize = parsePdfMediaBox(data);
+          if (w <= 0) w = parsedSize.width;
+          if (h <= 0) h = parsedSize.height;
+        }
+        pixelWidth = w;
+        pixelHeight = h;
       } else {
         const base64 = btoa(
           new Uint8Array(data).reduce(
@@ -2457,6 +2506,7 @@ class App extends Component<any, AppState> {
       const outputBytes = isSvg
         ? new TextEncoder().encode(svg).length
         : (data as ArrayBuffer).byteLength;
+      this.revokeImageBlobUrl(this.state.imageData);
       this.setState({
         svg,
         imageData,
@@ -2811,7 +2861,7 @@ class App extends Component<any, AppState> {
       value: item,
     }));
 
-    const isRaster = format !== "svg";
+    const isRaster = format !== "svg" && format !== "pdf";
     const logicalWidth =
       width > 0
         ? width
@@ -3158,10 +3208,14 @@ class App extends Component<any, AppState> {
                     value={format}
                     popupMatchSelectWidth={false}
                     onChange={(nextFormat) => {
-                      this.setState({ format: nextFormat }, () => {
-                        this.persistPrefs({ format: nextFormat });
-                        void this.generateChart({ silentJsonError: true });
-                      });
+                      this.revokeImageBlobUrl(this.state.imageData);
+                      this.setState(
+                        { format: nextFormat, svg: "", imageData: "" },
+                        () => {
+                          this.persistPrefs({ format: nextFormat });
+                          void this.generateChart({ silentJsonError: true });
+                        },
+                      );
                     }}
                   />
 
@@ -3424,14 +3478,16 @@ class App extends Component<any, AppState> {
                         title={
                           format === "svg"
                             ? t("copySvgTooltip")
-                            : t("copyImageTooltip")
+                            : format === "pdf"
+                              ? t("copyPdfUnsupported")
+                              : t("copyImageTooltip")
                         }
                       >
                         <Button
                           size="small"
                           type="text"
                           className="pane-text-btn"
-                          disabled={!hasPreview}
+                          disabled={!hasPreview || format === "pdf"}
                           onClick={() => this.copyChartOutput()}
                         >
                           {t("copy")}
@@ -3486,12 +3542,30 @@ class App extends Component<any, AppState> {
                     {hasPreview && (
                       <div
                         className="preview-canvas"
-                        style={fitWidth ? { width: fitWidth } : undefined}
+                        style={
+                          format !== "pdf" && fitWidth
+                            ? { width: fitWidth }
+                            : undefined
+                        }
                       >
                         {format === "svg" ? (
                           <div
                             key={this.state.lastOkAt}
                             dangerouslySetInnerHTML={{ __html: svg }}
+                          />
+                        ) : format === "pdf" ? (
+                          <iframe
+                            key={this.state.lastOkAt}
+                            className="preview-pdf"
+                            src={imageData}
+                            title={currentText?.label || t("preview")}
+                            style={
+                              logicalWidth > 0 && logicalHeight > 0
+                                ? {
+                                    aspectRatio: `${logicalWidth} / ${logicalHeight}`,
+                                  }
+                                : undefined
+                            }
                           />
                         ) : (
                           <img
