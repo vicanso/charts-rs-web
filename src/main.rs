@@ -180,18 +180,7 @@ fn load_fonts(font_path: &str) {
         return;
     }
 
-    let mut font_buffers = Vec::with_capacity(font_files.len());
-    for item in &font_files {
-        match fs::read(item) {
-            Ok(buf) => font_buffers.push(buf),
-            Err(err) => warn!(path = %item.display(), error = %err, "read font file fail"),
-        }
-    }
-    if font_buffers.is_empty() {
-        return;
-    }
-
-    charts_rs::add_font_buffers(font_buffers).unwrap();
+    charts_rs::add_font_files(&font_files).unwrap();
     cache::bump_runtime_epoch();
 }
 fn main() {
