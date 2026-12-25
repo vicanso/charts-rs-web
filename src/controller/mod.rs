@@ -37,6 +37,7 @@ use crate::raster::{
     encode_svg_avif, encode_svg_jpeg, encode_svg_png, encode_svg_quantized_png, encode_svg_webp,
 };
 use crate::short_link::{CreateShortLinkOptions, ShortLinkService};
+use crate::template::{self, TemplateSpec};
 use charts_rs::RenderLimits;
 
 #[cfg(test)]
@@ -134,6 +135,7 @@ fn build_router(state: ControllerState) -> Router {
         .route("/api/charts/short-links/{id}", get(get_short_link_meta))
         .route("/s/{id}", get(preview_short_link))
         .route("/api/sources/convert", post(convert_source_http))
+        .route("/api/templates/render", post(render_template_http))
         .route("/api/charts/svg", post(chart_svg))
         .route("/api/charts/pdf", post(chart_pdf))
         .route("/api/charts/png", post(chart_png))
@@ -151,6 +153,8 @@ fn build_router(state: ControllerState) -> Router {
         .route("/api/examples/thumbs", get(get_example_thumbs))
         .route("/api/sources/formats", get(get_source_formats))
         .route("/api/fonts/default", get(get_default_font))
+        .route("/api/presets", get(get_presets))
+        .route("/api/presets/{name}", get(get_preset_detail))
         .route("/api/admin/pro-keys", post(admin_pro_keys))
         .route("/api/webhooks/sponsor", post(sponsor_webhook))
         .merge(protected_routes)
@@ -1851,39 +1855,45 @@ fn merge_source_normalization(original: &mut serde_json::Value, normalized: &ser
     *original = serde_json::Value::Object(updated);
 }
 
-async fn create_short_link(
-    State(state): State<ControllerState>,
-    Query(query): Query<CreateShortLinkQuery>,
-    headers: HeaderMap,
-    req: Request<Body>,
-) -> HttpResult<Json<CreateShortLinkResponse>> {
-    let format = FormatType::from_str_strict(query.format.as_deref().unwrap_or("svg"))?;
-    let tier = req
-        .extensions()
-        .get::<AuthTier>()
-        .cloned()
-        .unwrap_or(AuthTier::Free);
-    state.short_links.resolve_ttl_for_tier(&tier, query.ttl)?;
-    let watermarked = !tier.is_pro() && state.watermark.enabled;
-    let require_read_sig = query.signed_read.unwrap_or(false);
-    let limits = render_limits_for_tier(&tier, state.pro_keys.config());
-    let buf =
-        read_http_body_with_limit(req, limits.max_json_bytes, "charts", "JSON payload").await?;
-    let json = std::string::String::from_utf8_lossy(&buf);
-    let mut value: serde_json::Value = serde_json::from_str(&json)?;
-    let body_scale = extract_and_strip_scale(&mut value)?;
-    let scale = match query.scale {
-        Some(q) => validate_scale(q)?,
-        None => body_scale.unwrap_or(DEFAULT_HTTP_SCALE),
-    };
+struct PersistShortLinkParams<'a> {
+    state: &'a ControllerState,
+    headers: &'a HeaderMap,
+    tier: AuthTier,
+    value: serde_json::Value,
+    format: FormatType,
+    scale: f32,
+    limits: RenderLimits,
+    repair_override: Option<bool>,
+    ttl: Option<u64>,
+    expose_meta: Option<bool>,
+    signed_read: bool,
+}
 
+async fn persist_short_link_from_value(
+    params: PersistShortLinkParams<'_>,
+) -> HttpResult<CreateShortLinkResponse> {
+    let PersistShortLinkParams {
+        state,
+        headers,
+        tier,
+        mut value,
+        format,
+        scale,
+        limits,
+        repair_override,
+        ttl,
+        expose_meta,
+        signed_read,
+    } = params;
+
+    state.short_links.resolve_ttl_for_tier(&tier, ttl)?;
+    let watermarked = !tier.is_pro() && state.watermark.enabled;
     let chart_type = value
         .get("type")
         .and_then(|item| item.as_str())
         .unwrap_or_default()
         .to_string();
-    let repair_override = query.repair;
-    let norm_env = state.normalize_env;
+    let norm_env = state.normalize_env.clone();
     let (persisted_value, report) = tokio::task::spawn_blocking(move || -> HttpResult<_> {
         maps::init_builtin_maps();
         let canonical = normalize_chart_type(&chart_type);
@@ -1934,11 +1944,11 @@ async fn create_short_link(
             scale,
             persisted_value,
             CreateShortLinkOptions {
-                ttl: query.ttl,
+                ttl,
                 tier,
                 watermarked,
-                expose_meta: query.expose_meta,
-                require_read_sig,
+                expose_meta,
+                require_read_sig: signed_read,
             },
         )
         .await?;
@@ -1952,9 +1962,9 @@ async fn create_short_link(
     } else {
         created.path.clone()
     };
-    let url = build_short_link_url(state.short_links.base_url(), &headers, &path);
+    let url = build_short_link_url(state.short_links.base_url(), headers, &path);
 
-    Ok(Json(CreateShortLinkResponse {
+    Ok(CreateShortLinkResponse {
         id: created.id,
         path,
         url,
@@ -1967,7 +1977,267 @@ async fn create_short_link(
         watermarked: created.watermarked,
         expose_meta: created.expose_meta,
         signed_read: created.require_read_sig,
-    }))
+    })
+}
+
+async fn create_short_link(
+    State(state): State<ControllerState>,
+    Query(query): Query<CreateShortLinkQuery>,
+    headers: HeaderMap,
+    req: Request<Body>,
+) -> HttpResult<Json<CreateShortLinkResponse>> {
+    let format = FormatType::from_str_strict(query.format.as_deref().unwrap_or("svg"))?;
+    let tier = req
+        .extensions()
+        .get::<AuthTier>()
+        .cloned()
+        .unwrap_or(AuthTier::Free);
+    state.short_links.resolve_ttl_for_tier(&tier, query.ttl)?;
+    let limits = render_limits_for_tier(&tier, state.pro_keys.config());
+    let buf =
+        read_http_body_with_limit(req, limits.max_json_bytes, "charts", "JSON payload").await?;
+    let json = std::string::String::from_utf8_lossy(&buf);
+    let mut value: serde_json::Value = serde_json::from_str(&json)?;
+    let body_scale = extract_and_strip_scale(&mut value)?;
+    let scale = match query.scale {
+        Some(q) => validate_scale(q)?,
+        None => body_scale.unwrap_or(DEFAULT_HTTP_SCALE),
+    };
+
+    let created = persist_short_link_from_value(PersistShortLinkParams {
+        state: &state,
+        headers: &headers,
+        tier,
+        value,
+        format,
+        scale,
+        limits,
+        repair_override: query.repair,
+        ttl: query.ttl,
+        expose_meta: query.expose_meta,
+        signed_read: query.signed_read.unwrap_or(false),
+    })
+    .await?;
+
+    Ok(Json(created))
+}
+
+#[derive(Serialize)]
+struct PresetListResponse {
+    presets: Vec<template::presets::PresetSummary>,
+}
+
+async fn get_presets() -> Json<PresetListResponse> {
+    Json(PresetListResponse {
+        presets: template::presets::list_presets(),
+    })
+}
+
+async fn get_preset_detail(
+    Path(name): Path<String>,
+) -> HttpResult<Json<template::presets::ReportPreset>> {
+    let preset = template::presets::get_preset(&name).ok_or_else(|| HttpError {
+        message: format!("preset `{}` not found", name.trim()),
+        category: "template".to_string(),
+        code: "preset_not_found".to_string(),
+        status: 404,
+        extra: None,
+    })?;
+    Ok(Json(preset))
+}
+
+fn default_empty_data() -> serde_json::Value {
+    serde_json::Value::Object(Default::default())
+}
+
+#[derive(Deserialize)]
+struct RenderTemplateRequest {
+    #[serde(default)]
+    preset: Option<String>,
+    #[serde(default)]
+    template: Option<serde_json::Value>,
+    #[serde(default = "default_empty_data")]
+    data: serde_json::Value,
+    #[serde(default)]
+    format: Option<String>,
+    #[serde(default)]
+    scale: Option<f32>,
+    #[serde(default)]
+    quality: Option<u8>,
+    #[serde(default)]
+    repair: Option<bool>,
+    #[serde(default)]
+    output: Option<String>,
+    #[serde(default)]
+    ttl: Option<u64>,
+    #[serde(default)]
+    signed_read: Option<bool>,
+    #[serde(default)]
+    expose_meta: Option<bool>,
+}
+
+async fn render_template_http(
+    State(state): State<ControllerState>,
+    headers: HeaderMap,
+    req: Request<Body>,
+) -> HttpResult<Response> {
+    let tier = req
+        .extensions()
+        .get::<AuthTier>()
+        .cloned()
+        .unwrap_or(AuthTier::Free);
+    let limits = render_limits_for_tier(&tier, state.pro_keys.config());
+    let buf = read_http_body_with_limit(req, limits.max_json_bytes, "template", "Template payload")
+        .await?;
+    let payload: RenderTemplateRequest = serde_json::from_slice(&buf)?;
+
+    let preset_name = payload
+        .preset
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let spec = match (preset_name, payload.template) {
+        (Some(name), None) => {
+            template::presets::get_preset(name)
+                .ok_or_else(|| HttpError {
+                    message: format!("preset `{name}` not found"),
+                    category: "template".to_string(),
+                    code: "preset_not_found".to_string(),
+                    status: 404,
+                    extra: None,
+                })?
+                .template
+        }
+        (None, Some(tpl_val)) => match tpl_val {
+            serde_json::Value::Object(_) => TemplateSpec::ChartJson(tpl_val),
+            serde_json::Value::String(s) => TemplateSpec::Markdown(s),
+            _ => {
+                return Err(HttpError {
+                    message: "`template` must be a Chart JSON object or Markdown string"
+                        .to_string(),
+                    category: "template".to_string(),
+                    code: "invalid_template".to_string(),
+                    status: 400,
+                    extra: None,
+                });
+            }
+        },
+        _ => {
+            return Err(HttpError {
+                message: "exactly one of `preset` or `template` must be provided".to_string(),
+                category: "template".to_string(),
+                code: "invalid_template_request".to_string(),
+                status: 400,
+                extra: None,
+            });
+        }
+    };
+
+    let output_mode = payload
+        .output
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("binary")
+        .to_ascii_lowercase();
+    if output_mode != "binary" && output_mode != "short_link" {
+        return Err(HttpError {
+            message: format!(
+                "unsupported output `{output_mode}`; expected `binary` or `short_link`"
+            ),
+            category: "template".to_string(),
+            code: "invalid_output".to_string(),
+            status: 400,
+            extra: None,
+        });
+    }
+
+    let format = FormatType::from_str_strict(payload.format.as_deref().unwrap_or("png"))?;
+
+    let mut bound = match spec {
+        TemplateSpec::ChartJson(tpl) => template::bind_chart_template(&tpl, &payload.data)?,
+        TemplateSpec::Markdown(md_tpl) => {
+            let _bound_md = template::bind_markdown_template(&md_tpl, &payload.data)?;
+            return Err(HttpError {
+                message: "Markdown report rendering is not yet enabled; Chart JSON templates are supported"
+                    .to_string(),
+                category: "template".to_string(),
+                code: "unsupported_template_kind".to_string(),
+                status: 400,
+                extra: None,
+            });
+        }
+    };
+
+    let body_scale = extract_and_strip_scale(&mut bound)?;
+    let scale = match payload.scale {
+        Some(s) => validate_scale(s)?,
+        None => body_scale.unwrap_or(DEFAULT_HTTP_SCALE),
+    };
+    if let Some(q) = payload.quality
+        && let Some(obj) = bound.as_object_mut()
+    {
+        obj.insert("quality".to_string(), serde_json::json!(q.min(100)));
+    }
+    let bound_bytes = serde_json::to_vec(&bound)?;
+    validate_render_input_with_limits(&bound_bytes, Some(scale), &limits)?;
+
+    if output_mode == "short_link" {
+        let created = persist_short_link_from_value(PersistShortLinkParams {
+            state: &state,
+            headers: &headers,
+            tier,
+            value: bound,
+            format,
+            scale,
+            limits,
+            repair_override: payload.repair,
+            ttl: payload.ttl,
+            expose_meta: payload.expose_meta,
+            signed_read: payload.signed_read.unwrap_or(false),
+        })
+        .await?;
+        return Ok(Json(created).into_response());
+    }
+
+    let chart_type = bound
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let quality_override = payload.quality.map(|q| q.min(100));
+    let repair_override = payload.repair;
+    let watermark_text = effective_watermark_text(&state.watermark, &tier);
+    let norm_env = state.normalize_env;
+    let rendered = tokio::task::spawn_blocking(move || {
+        let spec = RenderSpec {
+            format,
+            quality_override,
+            scale,
+            limits: &limits,
+            repair_override,
+            watermark_text: watermark_text.as_deref(),
+            norm_env: &norm_env,
+        };
+        render_chart_value_with_env(&chart_type, &bound, &spec)
+    })
+    .await
+    .map_err(|err| HttpError::new_with_category(&err.to_string(), "render_task"))??;
+
+    let mut resp = (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static(format.mime()),
+        )],
+        rendered.bytes,
+    )
+        .into_response();
+    append_normalization_headers(
+        resp.headers_mut(),
+        rendered.applied_fixes,
+        rendered.auto_font.as_deref(),
+    );
+    Ok(resp)
 }
 
 async fn create_signed_url(
@@ -6409,5 +6679,404 @@ mod tests {
         }
         assert_eq!(short_links.purge_expired().await.unwrap(), 1);
         assert!(store.get(&short_ids[1]).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn presets_and_inline_template_render_end_to_end() {
+        use crate::config::{ChartsConfig, ProKeyConfig, ShortLinkConfig, WatermarkConfig};
+        use crate::pro_key::ProKeyService;
+        use crate::short_link::{MemoryStore, ShortLinkStore};
+        use tower::ServiceExt;
+
+        let pro_keys = Arc::new(ProKeyService::new_memory(ProKeyConfig {
+            master_secret: "f5-template-master".to_string(),
+            free_rpm: 0,
+            pro_rpm: 0,
+            ..Default::default()
+        }));
+        let store: Arc<dyn ShortLinkStore> = Arc::new(MemoryStore::new(64));
+        let short_links = Arc::new(ShortLinkService::new(store, ShortLinkConfig::default()));
+        let norm_env = NormalizeEnv::Fixed {
+            config: ChartsConfig::default(),
+            loaded_fonts: vec!["Roboto".to_string(), "Noto Sans SC".to_string()],
+        };
+        let app = new_router_with_all(
+            short_links,
+            pro_keys.clone(),
+            norm_env,
+            WatermarkConfig {
+                enabled: true,
+                text: "vicanso".to_string(),
+            },
+        );
+        let pro = pro_keys
+            .issue(Some("tpl_pro"), "Tpl Pro", 30)
+            .await
+            .unwrap();
+
+        // 1. GET /api/presets lists all 4 builtins; GET /api/presets/{name} returns template or 404
+        let list_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/presets")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_res.status(), StatusCode::OK);
+        let list_json: serde_json::Value =
+            serde_json::from_slice(&list_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let presets = list_json["presets"].as_array().unwrap();
+        for expected in [
+            "weekly_kpi",
+            "daily_inspection",
+            "sql_insight",
+            "billing_statement",
+        ] {
+            let found = presets.iter().find(|p| p["id"] == expected).unwrap();
+            assert!(!found["description"]["en"].as_str().unwrap().is_empty());
+            assert!(!found["description"]["zh"].as_str().unwrap().is_empty());
+            assert!(found["template"].is_null());
+
+            let detail_res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/presets/{expected}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(detail_res.status(), StatusCode::OK);
+            let detail: serde_json::Value =
+                serde_json::from_slice(&detail_res.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert!(detail["template"].is_object());
+
+            // Render every builtin with its sample_data to PDF (Pro)
+            let render_pdf = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/templates/render")
+                        .header("X-Pro-Key", pro.pro_key.as_str())
+                        .body(Body::from(
+                            serde_json::json!({
+                                "preset": expected,
+                                "data": detail["sample_data"],
+                                "format": "pdf"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(render_pdf.status(), StatusCode::OK);
+            assert_eq!(
+                render_pdf.headers().get(header::CONTENT_TYPE).unwrap(),
+                mime::APPLICATION_PDF.as_ref()
+            );
+            let pdf_bytes = render_pdf.into_body().collect().await.unwrap().to_bytes();
+            assert!(pdf_bytes.starts_with(b"%PDF"));
+        }
+
+        let missing_preset = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/presets/does_not_exist")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_preset.status(), StatusCode::NOT_FOUND);
+        let missing_preset_json: serde_json::Value = serde_json::from_slice(
+            &missing_preset
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(missing_preset_json["code"], "preset_not_found");
+
+        // 2. Inline template with special chars, CJK, numeric repair, and Free watermark vs Pro unwatermarked
+        let inline_req = serde_json::json!({
+            "template": {
+                "type": "bar",
+                "width": "400",
+                "height": 260,
+                "title_text": "营收 \"Q1\" \\ {{label}}",
+                "legend_show": { "$var": "show_legend" },
+                "x_axis_data": { "$var": "cats" },
+                "series_list": [{ "name": "销量", "data": { "$var": "vals" } }]
+            },
+            "data": {
+                "label": "Line1\nLine2 \"Quote\"",
+                "show_legend": false,
+                "cats": ["北京", "上海"],
+                "vals": [100, 220]
+            },
+            "format": "svg"
+        })
+        .to_string();
+
+        let free_svg_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/templates/render")
+                    .body(Body::from(inline_req.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(free_svg_res.status(), StatusCode::OK);
+        assert_eq!(
+            free_svg_res.headers().get("x-charts-auto-font").unwrap(),
+            "Noto Sans SC"
+        );
+        assert!(
+            free_svg_res
+                .headers()
+                .get("x-charts-applied-fixes")
+                .is_some()
+        );
+        let free_svg = String::from_utf8(
+            free_svg_res
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(free_svg.contains("class=\"charts-wm\""));
+
+        let pro_svg_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/templates/render")
+                    .header("X-Pro-Key", pro.pro_key.as_str())
+                    .body(Body::from(inline_req))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pro_svg_res.status(), StatusCode::OK);
+        let pro_svg = String::from_utf8(
+            pro_svg_res
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!pro_svg.contains("charts-wm"));
+
+        // 3. Error codes: missing variable -> 400 missing_template_var, unknown preset -> 404, both -> 400
+        let missing_var_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/templates/render")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "preset": "weekly_kpi",
+                            "data": { "title": "Only Title" }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_var_res.status(), StatusCode::BAD_REQUEST);
+        let missing_var_json: serde_json::Value = serde_json::from_slice(
+            &missing_var_res
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(missing_var_json["code"], "missing_template_var");
+
+        let unknown_preset_render = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/templates/render")
+                    .body(Body::from(
+                        serde_json::json!({ "preset": "nope", "data": {} }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unknown_preset_render.status(), StatusCode::NOT_FOUND);
+
+        let both_err = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/templates/render")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "preset": "weekly_kpi",
+                            "template": { "type": "bar" },
+                            "data": {}
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(both_err.status(), StatusCode::BAD_REQUEST);
+
+        // 4. output: "short_link" creates working /s/{id}.png respecting watermark + signed_read + expose_meta
+        let kpi_detail: serde_json::Value = serde_json::from_slice(
+            &app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/presets/weekly_kpi")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        let sample_data = kpi_detail["sample_data"].clone();
+
+        let free_sl_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/templates/render")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "preset": "weekly_kpi",
+                            "data": sample_data.clone(),
+                            "format": "png",
+                            "output": "short_link",
+                            "expose_meta": false,
+                            "signed_read": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(free_sl_res.status(), StatusCode::OK);
+        let free_sl: serde_json::Value =
+            serde_json::from_slice(&free_sl_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(free_sl["watermarked"], true);
+        assert_eq!(free_sl["expose_meta"], false);
+        assert_eq!(free_sl["signed_read"], true);
+        let free_sl_id = free_sl["id"].as_str().unwrap();
+        let free_sl_query = free_sl["path"].as_str().unwrap().split_once('?').unwrap().1;
+
+        // Unsigned /s/{id}.png rejected 403; signed /s/{id}.png returns PNG
+        let unsigned_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/s/{free_sl_id}.png"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unsigned_res.status(), StatusCode::FORBIDDEN);
+
+        let signed_free_png = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/s/{free_sl_id}.png?{free_sl_query}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        assert!(signed_free_png.starts_with(b"\x89PNG"));
+
+        let pro_sl_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/templates/render")
+                    .header("X-Pro-Key", pro.pro_key.as_str())
+                    .body(Body::from(
+                        serde_json::json!({
+                            "preset": "weekly_kpi",
+                            "data": sample_data,
+                            "format": "png",
+                            "output": "short_link"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pro_sl_res.status(), StatusCode::OK);
+        let pro_sl: serde_json::Value =
+            serde_json::from_slice(&pro_sl_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(pro_sl["watermarked"], false);
+        assert_eq!(pro_sl["expose_meta"], false);
+        let pro_sl_id = pro_sl["id"].as_str().unwrap();
+
+        let pro_sl_png = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/s/{pro_sl_id}.png"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        assert!(pro_sl_png.starts_with(b"\x89PNG"));
+        assert_ne!(signed_free_png, pro_sl_png);
     }
 }

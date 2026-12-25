@@ -34,6 +34,7 @@ mod normalize;
 mod pro_key;
 mod raster;
 mod short_link;
+mod template;
 mod util;
 mod watermark;
 
@@ -436,6 +437,10 @@ fn main() {
         for item in map_path.split(',') {
             maps::load_maps_from_dir(item);
         }
+    }
+    if let Ok(preset_path) = env::var("CHARTS_PRESET_PATH") {
+        info!(preset_path, "loading report presets");
+        template::presets::load_presets_from_dirs(&preset_path);
     }
     let prefix = "CHARTS_THEME_";
     for (name, value) in env::vars() {
