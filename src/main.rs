@@ -30,6 +30,7 @@ mod llms;
 mod maps;
 mod mcp;
 mod middleware;
+mod normalize;
 mod raster;
 mod short_link;
 mod util;

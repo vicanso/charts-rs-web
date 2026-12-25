@@ -60,13 +60,24 @@ fn canonical_scale_bits(format: FormatType, scale: f32) -> u32 {
     }
 }
 
-/// Content-addressed key for raw HTTP JSON payloads (`POST /api/charts/*`, `GET /api/charts`).
-pub fn raw_request_key(format: FormatType, query_scale: Option<f32>, raw_body: &[u8]) -> RenderKey {
+/// Content-addressed key for raw HTTP JSON payloads (`GET /api/charts`).
+pub fn raw_request_key(
+    format: FormatType,
+    query_scale: Option<f32>,
+    repair: bool,
+    preferred_cjk_font: &str,
+    raw_body: &[u8],
+) -> RenderKey {
+    let fingerprint = charts_rs::render_fingerprint();
     let mut hasher = Sha256::new();
-    hasher.update(b"charts-rs-web:raw:v1");
+    hasher.update(b"charts-rs-web:raw:v2");
     hasher.update(runtime_epoch().to_le_bytes());
+    hasher.update((fingerprint.len() as u64).to_le_bytes());
+    hasher.update(fingerprint.as_bytes());
     hasher.update(current_utc_year().to_le_bytes());
-    hasher.update([format_code(format)]);
+    hasher.update([format_code(format), u8::from(repair)]);
+    hasher.update((preferred_cjk_font.len() as u64).to_le_bytes());
+    hasher.update(preferred_cjk_font.as_bytes());
     match query_scale {
         Some(s) if !matches!(format, FormatType::Svg) => {
             hasher.update([1u8]);
@@ -82,9 +93,12 @@ pub fn raw_request_key(format: FormatType, query_scale: Option<f32>, raw_body: &
 
 /// Content-addressed key for stored short-link previews (`GET /s/{id}`).
 pub fn short_link_key(id: &str, created_at: i64, format: FormatType, scale: f32) -> RenderKey {
+    let fingerprint = charts_rs::render_fingerprint();
     let mut hasher = Sha256::new();
-    hasher.update(b"charts-rs-web:short-link:v1");
+    hasher.update(b"charts-rs-web:short-link:v2");
     hasher.update(runtime_epoch().to_le_bytes());
+    hasher.update((fingerprint.len() as u64).to_le_bytes());
+    hasher.update(fingerprint.as_bytes());
     hasher.update(current_utc_year().to_le_bytes());
     hasher.update([format_code(format)]);
     hasher.update(canonical_scale_bits(format, scale).to_le_bytes());
@@ -316,12 +330,18 @@ mod tests {
 
     #[test]
     fn render_keys_and_etags_are_deterministic_and_svg_ignores_scale() {
-        let svg_a = raw_request_key(FormatType::Svg, None, b"sample");
-        let svg_b = raw_request_key(FormatType::Svg, Some(2.0), b"sample");
+        let svg_a = raw_request_key(FormatType::Svg, None, true, "", b"sample");
+        let svg_b = raw_request_key(FormatType::Svg, Some(2.0), true, "", b"sample");
         assert_eq!(etag_from_digest(&svg_a), etag_from_digest(&svg_b));
 
-        let png_1x = raw_request_key(FormatType::Png, Some(1.0), b"sample");
-        let png_2x = raw_request_key(FormatType::Png, Some(2.0), b"sample");
+        let svg_no_repair = raw_request_key(FormatType::Svg, None, false, "", b"sample");
+        assert_ne!(etag_from_digest(&svg_a), etag_from_digest(&svg_no_repair));
+
+        let svg_cjk_font = raw_request_key(FormatType::Svg, None, true, "Noto Sans SC", b"sample");
+        assert_ne!(etag_from_digest(&svg_a), etag_from_digest(&svg_cjk_font));
+
+        let png_1x = raw_request_key(FormatType::Png, Some(1.0), true, "", b"sample");
+        let png_2x = raw_request_key(FormatType::Png, Some(2.0), true, "", b"sample");
         assert_ne!(etag_from_digest(&png_1x), etag_from_digest(&png_2x));
 
         let link_svg_1x = short_link_key("abc123", 1_700_000_000, FormatType::Svg, 1.0);
@@ -338,8 +358,8 @@ mod tests {
             etag_from_digest(&link_png_2x)
         );
 
-        let pdf_1x = raw_request_key(FormatType::Pdf, Some(1.0), b"sample");
-        let pdf_2x = raw_request_key(FormatType::Pdf, Some(2.0), b"sample");
+        let pdf_1x = raw_request_key(FormatType::Pdf, Some(1.0), true, "", b"sample");
+        let pdf_2x = raw_request_key(FormatType::Pdf, Some(2.0), true, "", b"sample");
         assert_ne!(etag_from_digest(&pdf_1x), etag_from_digest(&svg_a));
         assert_ne!(etag_from_digest(&pdf_1x), etag_from_digest(&png_1x));
         assert_ne!(etag_from_digest(&pdf_1x), etag_from_digest(&pdf_2x));

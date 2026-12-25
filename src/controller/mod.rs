@@ -1,11 +1,11 @@
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use jiff::Timestamp;
 use http_body_util::BodyExt;
+use jiff::Timestamp;
 use parking_lot::RwLock;
 use serde::Deserialize;
 use serde::Serialize;
@@ -20,6 +20,7 @@ use crate::error::{HttpError, HttpResult};
 use crate::examples;
 use crate::llms;
 use crate::maps;
+use crate::normalize::{NormalizeEnv, collect_font_warnings_with_fonts, normalize_chart_value_env};
 use crate::raster::{
     encode_svg_avif, encode_svg_jpeg, encode_svg_png, encode_svg_quantized_png, encode_svg_webp,
 };
@@ -36,12 +37,37 @@ use std::io::Cursor;
 type EpochPayloadCache = OnceLock<RwLock<Option<(u64, Arc<CachedHttpPayload>)>>>;
 type ThumbsCache = OnceLock<RwLock<HashMap<String, (u64, i32, Arc<CachedHttpPayload>)>>>;
 
+#[derive(Clone)]
+struct ControllerState {
+    short_links: Arc<ShortLinkService>,
+    normalize_env: NormalizeEnv,
+}
+
 pub fn new_router_with_short_links(short_links: Arc<ShortLinkService>) -> Router {
+    build_router(ControllerState {
+        short_links,
+        normalize_env: NormalizeEnv::Runtime,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn new_router_with_short_links_and_env(
+    short_links: Arc<ShortLinkService>,
+    normalize_env: NormalizeEnv,
+) -> Router {
+    build_router(ControllerState {
+        short_links,
+        normalize_env,
+    })
+}
+
+fn build_router(state: ControllerState) -> Router {
     Router::new()
         .route("/ping", get(ping))
         .route("/llms.txt", get(get_llms_txt))
         .route("/llms-full.txt", get(get_llms_full_txt))
         .route("/api/charts", get(preview))
+        .route("/api/charts/validate", post(validate_chart_http))
         .route("/api/charts/short-links", post(create_short_link))
         .route("/api/charts/short-links/{id}", get(get_short_link_meta))
         .route("/s/{id}", get(preview_short_link))
@@ -58,7 +84,7 @@ pub fn new_router_with_short_links(short_links: Arc<ShortLinkService>) -> Router
         .route("/api/charts/avif", post(chart_avif))
         .route("/api/charts/jpeg", post(chart_jpeg))
         .fallback(get(serve))
-        .with_state(short_links)
+        .with_state(state)
 }
 
 #[derive(Deserialize)]
@@ -66,11 +92,13 @@ struct PrevieParams {
     opts: String,
     format: Option<String>,
     scale: Option<f32>,
+    repair: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
-struct ScaleQuery {
+struct RenderQuery {
     scale: Option<f32>,
+    repair: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -78,7 +106,28 @@ struct ThumbsQuery {
     theme: Option<String>,
 }
 
-async fn preview(headers: HeaderMap, Query(params): Query<PrevieParams>) -> HttpResult<Response> {
+fn append_normalization_headers(
+    headers: &mut HeaderMap,
+    applied_fixes: usize,
+    auto_font: Option<&str>,
+) {
+    if applied_fixes > 0
+        && let Ok(val) = HeaderValue::from_str(&applied_fixes.to_string())
+    {
+        headers.insert(HeaderName::from_static("x-charts-applied-fixes"), val);
+    }
+    if let Some(font) = auto_font.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(val) = HeaderValue::from_str(font)
+    {
+        headers.insert(HeaderName::from_static("x-charts-auto-font"), val);
+    }
+}
+
+async fn preview(
+    State(state): State<ControllerState>,
+    headers: HeaderMap,
+    Query(params): Query<PrevieParams>,
+) -> HttpResult<Response> {
     let format = match params
         .format
         .as_deref()
@@ -96,7 +145,15 @@ async fn preview(headers: HeaderMap, Query(params): Query<PrevieParams>) -> Http
     maps::init_builtin_maps();
     let raw_bytes = Bytes::from(params.opts.into_bytes());
     validate_render_input(&raw_bytes, params.scale)?;
-    let etag = cache::etag_from_digest(&cache::raw_request_key(format, params.scale, &raw_bytes));
+    let cfg = state.normalize_env.config();
+    let repair = params.repair.unwrap_or(cfg.default_repair);
+    let etag = cache::etag_from_digest(&cache::raw_request_key(
+        format,
+        params.scale,
+        repair,
+        &cfg.default_cjk_font,
+        &raw_bytes,
+    ));
     let cache_control = HeaderValue::from_static("public, max-age=3600, s-maxage=86400");
     if cache::matches_if_none_match(&headers, &etag) {
         return Ok((
@@ -105,8 +162,15 @@ async fn preview(headers: HeaderMap, Query(params): Query<PrevieParams>) -> Http
         )
             .into_response());
     }
-    let data = render_bytes(raw_bytes, format, params.scale).await?;
-    Ok((
+    let rendered = render_bytes_with_env(
+        raw_bytes,
+        format,
+        params.scale,
+        Some(repair),
+        state.normalize_env,
+    )
+    .await?;
+    let mut resp = (
         [
             (
                 header::CONTENT_TYPE,
@@ -115,9 +179,15 @@ async fn preview(headers: HeaderMap, Query(params): Query<PrevieParams>) -> Http
             (header::CACHE_CONTROL, cache_control),
             (header::ETAG, etag),
         ],
-        data,
+        rendered.bytes,
     )
-        .into_response())
+        .into_response();
+    append_normalization_headers(
+        resp.headers_mut(),
+        rendered.applied_fixes,
+        rendered.auto_font.as_deref(),
+    );
+    Ok(resp)
 }
 
 /// 读取http body
@@ -564,12 +634,13 @@ pub fn parse_svg_dimensions(svg: &str) -> Option<(f32, f32)> {
 
 async fn render_from_bdoy(
     format: FormatType,
-    query: ScaleQuery,
+    query: RenderQuery,
+    norm_env: NormalizeEnv,
     req: Request<Body>,
 ) -> HttpResult<Response> {
     // TODO 是否校验content-type
     let buf = read_http_body(req).await?;
-    render(buf, format, query.scale).await
+    render_with_env(buf, format, query.scale, query.repair, norm_env).await
 }
 
 /// 将历史/缺省的图表、图语言与工程源格式类型别名规范化为 charts-rs 的规范类型名
@@ -751,6 +822,12 @@ pub fn encode_svg_owned(
     encode_svg(&svg, format, quality, scale, limits)
 }
 
+pub struct RenderedOutput {
+    pub bytes: Bytes,
+    pub applied_fixes: usize,
+    pub auto_font: Option<String>,
+}
+
 pub fn render_chart_value(
     chart_type: &str,
     value: &serde_json::Value,
@@ -766,14 +843,46 @@ pub fn render_chart_value(
     encode_svg_owned(svg, format, quality, scale, limits)
 }
 
-#[derive(Deserialize)]
-struct ChartEnvelope<'a> {
-    #[serde(rename = "type", borrow, default)]
-    chart_type: Option<Cow<'a, str>>,
-    #[serde(default)]
-    quality: Option<serde_json::Value>,
-    #[serde(default)]
-    scale: Option<serde_json::Value>,
+struct RenderSpec<'a> {
+    format: FormatType,
+    quality_override: Option<u8>,
+    scale: f32,
+    limits: &'a RenderLimits,
+    repair_override: Option<bool>,
+    norm_env: &'a NormalizeEnv,
+}
+
+fn render_chart_value_with_env(
+    chart_type: &str,
+    value: &serde_json::Value,
+    spec: &RenderSpec<'_>,
+) -> HttpResult<RenderedOutput> {
+    maps::init_builtin_maps();
+    let canonical = normalize_chart_type(chart_type);
+    let (target_type, target_value) = resolve_render_target(canonical, value, spec.limits)?;
+    let mut normalized = target_value.into_owned();
+    let report = normalize_chart_value_env(
+        target_type,
+        &mut normalized,
+        spec.limits,
+        spec.repair_override,
+        spec.norm_env,
+    )?;
+    let quality = spec.quality_override.unwrap_or_else(|| {
+        normalized
+            .get("quality")
+            .and_then(|item| item.as_u64())
+            .map(|q| q.min(100) as u8)
+            .unwrap_or(0)
+    });
+    let svg =
+        charts_rs::render_chart_from_value_with_limits(target_type, &normalized, spec.limits)?;
+    let bytes = encode_svg_owned(svg, spec.format, quality, spec.scale, spec.limits)?;
+    Ok(RenderedOutput {
+        bytes,
+        applied_fixes: report.applied_fix_count(),
+        auto_font: report.auto_font,
+    })
 }
 
 fn validate_render_input(params: &[u8], query_scale: Option<f32>) -> HttpResult<RenderLimits> {
@@ -796,29 +905,42 @@ fn validate_render_input(params: &[u8], query_scale: Option<f32>) -> HttpResult<
     Ok(limits)
 }
 
-async fn render_bytes(
+async fn render_bytes_with_env(
     params: Bytes,
     format: FormatType,
     query_scale: Option<f32>,
-) -> HttpResult<Bytes> {
+    repair_override: Option<bool>,
+    norm_env: NormalizeEnv,
+) -> HttpResult<RenderedOutput> {
     validate_render_input(&params, query_scale)?;
     if matches!(format, FormatType::Svg) && params.len() <= 16 * 1024 {
-        render_chart_with_scale(&params, format, query_scale)
+        render_chart_with_options(&params, format, query_scale, repair_override, &norm_env)
     } else {
-        tokio::task::spawn_blocking(move || render_chart_with_scale(&params, format, query_scale))
-            .await
-            .map_err(|err| HttpError::new_with_category(&err.to_string(), "render_task"))?
+        tokio::task::spawn_blocking(move || {
+            render_chart_with_options(&params, format, query_scale, repair_override, &norm_env)
+        })
+        .await
+        .map_err(|err| HttpError::new_with_category(&err.to_string(), "render_task"))?
     }
 }
 
-async fn render(
+async fn render_with_env(
     params: Bytes,
     format: FormatType,
     query_scale: Option<f32>,
+    repair_override: Option<bool>,
+    norm_env: NormalizeEnv,
 ) -> HttpResult<Response> {
     let content_type = HeaderValue::from_static(format.mime());
-    let data = render_bytes(params, format, query_scale).await?;
-    Ok(([(header::CONTENT_TYPE, content_type)], data).into_response())
+    let rendered =
+        render_bytes_with_env(params, format, query_scale, repair_override, norm_env).await?;
+    let mut resp = ([(header::CONTENT_TYPE, content_type)], rendered.bytes).into_response();
+    append_normalization_headers(
+        resp.headers_mut(),
+        rendered.applied_fixes,
+        rendered.auto_font.as_deref(),
+    );
+    Ok(resp)
 }
 
 /// 根据json参数生成图表，返回对应格式的数据
@@ -827,78 +949,143 @@ pub fn render_chart(params: &[u8], format: FormatType) -> HttpResult<Bytes> {
     render_chart_with_scale(params, format, None)
 }
 
+#[cfg(test)]
 pub fn render_chart_with_scale(
     params: &[u8],
     format: FormatType,
     query_scale: Option<f32>,
 ) -> HttpResult<Bytes> {
+    render_chart_with_options(params, format, query_scale, None, &NormalizeEnv::Runtime)
+        .map(|out| out.bytes)
+}
+
+fn render_chart_with_options(
+    params: &[u8],
+    format: FormatType,
+    query_scale: Option<f32>,
+    repair_override: Option<bool>,
+    norm_env: &NormalizeEnv,
+) -> HttpResult<RenderedOutput> {
     let limits = validate_render_input(params, query_scale)?;
-
     let json = std::string::String::from_utf8_lossy(params);
-    match serde_json::from_str::<ChartEnvelope<'_>>(&json) {
-        Ok(envelope)
-            if envelope
-                .scale
-                .as_ref()
-                .is_none_or(serde_json::Value::is_null)
-                && !is_source_chart_type(normalize_chart_type(
-                    envelope.chart_type.as_deref().unwrap_or_default(),
-                )) =>
-        {
-            let scale = query_scale.unwrap_or(DEFAULT_HTTP_SCALE);
-            let canonical =
-                normalize_chart_type(envelope.chart_type.as_deref().unwrap_or_default());
-            let quality = envelope
-                .quality
-                .as_ref()
-                .and_then(|item| item.as_u64())
-                .map(|q| q.min(100) as u8)
-                .unwrap_or(0);
-            maps::init_builtin_maps();
-            let svg = charts_rs::render_chart_from_json_with_limits(canonical, &json, &limits)?;
-            encode_svg_owned(svg, format, quality, scale, &limits)
-        }
-        _ => {
-            let mut value: serde_json::Value = serde_json::from_str(&json)?;
-            let body_scale = extract_and_strip_scale(&mut value)?;
-            let scale = query_scale.unwrap_or_else(|| body_scale.unwrap_or(DEFAULT_HTTP_SCALE));
-            let chart_type = value
-                .get("type")
-                .and_then(|item| item.as_str())
-                .unwrap_or_default()
-                .to_string();
-            let quality = value
-                .get("quality")
-                .and_then(|item| item.as_u64())
-                .map(|q| q.min(100) as u8)
-                .unwrap_or(0);
-            render_chart_value(&chart_type, &value, format, quality, scale, &limits)
-        }
+    let mut value: serde_json::Value = serde_json::from_str(&json)?;
+    let body_scale = extract_and_strip_scale(&mut value)?;
+    let scale = query_scale.unwrap_or_else(|| body_scale.unwrap_or(DEFAULT_HTTP_SCALE));
+    let chart_type = value
+        .get("type")
+        .and_then(|item| item.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let spec = RenderSpec {
+        format,
+        quality_override: None,
+        scale,
+        limits: &limits,
+        repair_override,
+        norm_env,
+    };
+    render_chart_value_with_env(&chart_type, &value, &spec)
+}
+
+async fn chart_svg(
+    State(state): State<ControllerState>,
+    Query(query): Query<RenderQuery>,
+    req: Request<Body>,
+) -> HttpResult<Response> {
+    render_from_bdoy(FormatType::Svg, query, state.normalize_env, req).await
+}
+
+async fn chart_pdf(
+    State(state): State<ControllerState>,
+    Query(query): Query<RenderQuery>,
+    req: Request<Body>,
+) -> HttpResult<Response> {
+    render_from_bdoy(FormatType::Pdf, query, state.normalize_env, req).await
+}
+
+async fn chart_png(
+    State(state): State<ControllerState>,
+    Query(query): Query<RenderQuery>,
+    req: Request<Body>,
+) -> HttpResult<Response> {
+    render_from_bdoy(FormatType::Png, query, state.normalize_env, req).await
+}
+
+async fn chart_webp(
+    State(state): State<ControllerState>,
+    Query(query): Query<RenderQuery>,
+    req: Request<Body>,
+) -> HttpResult<Response> {
+    render_from_bdoy(FormatType::Webp, query, state.normalize_env, req).await
+}
+
+async fn chart_avif(
+    State(state): State<ControllerState>,
+    Query(query): Query<RenderQuery>,
+    req: Request<Body>,
+) -> HttpResult<Response> {
+    render_from_bdoy(FormatType::Avif, query, state.normalize_env, req).await
+}
+
+async fn chart_jpeg(
+    State(state): State<ControllerState>,
+    Query(query): Query<RenderQuery>,
+    req: Request<Body>,
+) -> HttpResult<Response> {
+    render_from_bdoy(FormatType::Jpeg, query, state.normalize_env, req).await
+}
+
+#[derive(Serialize)]
+struct ValidateChartResponse {
+    valid: bool,
+    issues: Vec<charts_rs::ValidationIssue>,
+    warnings: Vec<String>,
+}
+
+async fn validate_chart_http(
+    State(state): State<ControllerState>,
+    req: Request<Body>,
+) -> HttpResult<Json<ValidateChartResponse>> {
+    let limits = must_new_render_limits();
+    let buf = read_http_body(req).await?;
+    if buf.len() > limits.max_json_bytes {
+        return Err(HttpError {
+            message: format!(
+                "JSON payload ({} bytes) exceeds max_json_bytes ({})",
+                buf.len(),
+                limits.max_json_bytes
+            ),
+            category: "charts".to_string(),
+            code: "limit_exceeded".to_string(),
+            ..Default::default()
+        });
     }
-}
+    let json = std::string::String::from_utf8_lossy(&buf);
+    let mut value: serde_json::Value = serde_json::from_str(&json)?;
+    extract_and_strip_scale(&mut value)?;
+    let chart_type = value
+        .get("type")
+        .and_then(|item| item.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let loaded_fonts = state.normalize_env.loaded_fonts();
+    let (issues, warnings) = tokio::task::spawn_blocking(move || -> HttpResult<_> {
+        maps::init_builtin_maps();
+        let canonical = normalize_chart_type(&chart_type);
+        let (target_type, target_value) = resolve_render_target(canonical, &value, &limits)?;
+        let issues =
+            charts_rs::validate_chart_json_with_limits(target_type, &target_value, &limits)?;
+        let warnings = collect_font_warnings_with_fonts(&target_value, &loaded_fonts);
+        Ok((issues, warnings))
+    })
+    .await
+    .map_err(|err| HttpError::new_with_category(&err.to_string(), "render_task"))??;
 
-async fn chart_svg(Query(query): Query<ScaleQuery>, req: Request<Body>) -> HttpResult<Response> {
-    render_from_bdoy(FormatType::Svg, query, req).await
-}
-
-async fn chart_pdf(Query(query): Query<ScaleQuery>, req: Request<Body>) -> HttpResult<Response> {
-    render_from_bdoy(FormatType::Pdf, query, req).await
-}
-
-async fn chart_png(Query(query): Query<ScaleQuery>, req: Request<Body>) -> HttpResult<Response> {
-    render_from_bdoy(FormatType::Png, query, req).await
-}
-
-async fn chart_webp(Query(query): Query<ScaleQuery>, req: Request<Body>) -> HttpResult<Response> {
-    render_from_bdoy(FormatType::Webp, query, req).await
-}
-
-async fn chart_avif(Query(query): Query<ScaleQuery>, req: Request<Body>) -> HttpResult<Response> {
-    render_from_bdoy(FormatType::Avif, query, req).await
-}
-
-async fn chart_jpeg(Query(query): Query<ScaleQuery>, req: Request<Body>) -> HttpResult<Response> {
-    render_from_bdoy(FormatType::Jpeg, query, req).await
+    Ok(Json(ValidateChartResponse {
+        valid: issues.is_empty(),
+        issues,
+        warnings,
+    }))
 }
 
 #[derive(Deserialize, Default)]
@@ -910,6 +1097,7 @@ struct ConvertSourceQuery {
     font_family: Option<String>,
     title_text: Option<String>,
     compact: Option<bool>,
+    repair: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -928,6 +1116,8 @@ struct ConvertSourceRequest {
     title_text: Option<String>,
     #[serde(default)]
     compact: Option<bool>,
+    #[serde(default)]
+    repair: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -938,6 +1128,7 @@ struct ConvertSourceResponse {
 }
 
 async fn convert_source_http(
+    State(state): State<ControllerState>,
     Query(query): Query<ConvertSourceQuery>,
     req: Request<Body>,
 ) -> HttpResult<Response> {
@@ -956,31 +1147,42 @@ async fn convert_source_http(
         });
     }
 
-    let (format_str, input, render_fmt, scale_opt, theme, font_family, title_text, compact) =
-        if let Some(q_fmt) = query.format {
-            (
-                q_fmt,
-                std::string::String::from_utf8_lossy(&buf).into_owned(),
-                query.render,
-                query.scale,
-                query.theme,
-                query.font_family,
-                query.title_text,
-                query.compact,
-            )
-        } else {
-            let payload: ConvertSourceRequest = serde_json::from_slice(&buf)?;
-            (
-                payload.format,
-                payload.input,
-                query.render.or(payload.render),
-                query.scale.or(payload.scale),
-                query.theme.or(payload.theme),
-                query.font_family.or(payload.font_family),
-                query.title_text.or(payload.title_text),
-                query.compact.or(payload.compact),
-            )
-        };
+    let (
+        format_str,
+        input,
+        render_fmt,
+        scale_opt,
+        theme,
+        font_family,
+        title_text,
+        compact,
+        repair_opt,
+    ) = if let Some(q_fmt) = query.format {
+        (
+            q_fmt,
+            std::string::String::from_utf8_lossy(&buf).into_owned(),
+            query.render,
+            query.scale,
+            query.theme,
+            query.font_family,
+            query.title_text,
+            query.compact,
+            query.repair,
+        )
+    } else {
+        let payload: ConvertSourceRequest = serde_json::from_slice(&buf)?;
+        (
+            payload.format,
+            payload.input,
+            query.render.or(payload.render),
+            query.scale.or(payload.scale),
+            query.theme.or(payload.theme),
+            query.font_family.or(payload.font_family),
+            query.title_text.or(payload.title_text),
+            query.compact.or(payload.compact),
+            query.repair.or(payload.repair),
+        )
+    };
 
     let source_fmt = charts_rs::SourceFormat::parse(&format_str).ok_or_else(|| HttpError {
         message: format!("unsupported source format `{format_str}`"),
@@ -1030,19 +1232,34 @@ async fn convert_source_http(
             opts.insert("compact".to_string(), serde_json::Value::Bool(c));
         }
         let value = serde_json::Value::Object(opts);
-        let data = tokio::task::spawn_blocking(move || {
-            render_chart_value(lang, &value, out_format, 0, scale, &limits)
+        let norm_env = state.normalize_env;
+        let rendered = tokio::task::spawn_blocking(move || {
+            let spec = RenderSpec {
+                format: out_format,
+                quality_override: Some(0),
+                scale,
+                limits: &limits,
+                repair_override: repair_opt,
+                norm_env: &norm_env,
+            };
+            render_chart_value_with_env(lang, &value, &spec)
         })
         .await
         .map_err(|err| HttpError::new_with_category(&err.to_string(), "render_task"))??;
-        return Ok((
+        let mut resp = (
             [(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static(out_format.mime()),
             )],
-            data,
+            rendered.bytes,
         )
-            .into_response());
+            .into_response();
+        append_normalization_headers(
+            resp.headers_mut(),
+            rendered.applied_fixes,
+            rendered.auto_font.as_deref(),
+        );
+        return Ok(resp);
     }
 
     Ok(Json(ConvertSourceResponse {
@@ -1058,6 +1275,7 @@ struct CreateShortLinkQuery {
     format: Option<String>,
     scale: Option<f32>,
     ttl: Option<u64>,
+    repair: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -1075,6 +1293,9 @@ struct CreateShortLinkResponse {
     scale: f32,
     ttl: Option<u64>,
     expires_at: Option<i64>,
+    applied_fixes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auto_font: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1127,14 +1348,39 @@ fn build_short_link_url(base_url: &str, headers: &HeaderMap, path: &str) -> Stri
     path.to_string()
 }
 
+fn merge_source_normalization(original: &mut serde_json::Value, normalized: &serde_json::Value) {
+    let (Some(orig_obj), Some(norm_obj)) = (original.as_object(), normalized.as_object()) else {
+        return;
+    };
+    let mut updated = serde_json::Map::new();
+    for key in ["type", "format", "source_format", "source", "input"] {
+        if let Some(val) = orig_obj.get(key) {
+            updated.insert(key.to_string(), val.clone());
+        }
+    }
+    for (k, v) in norm_obj {
+        if matches!(
+            k.as_str(),
+            "type" | "format" | "source_format" | "source" | "input"
+        ) {
+            continue;
+        }
+        if k == "allow_links" && !orig_obj.contains_key("allow_links") {
+            continue;
+        }
+        updated.insert(k.clone(), v.clone());
+    }
+    *original = serde_json::Value::Object(updated);
+}
+
 async fn create_short_link(
-    State(short_links): State<Arc<ShortLinkService>>,
+    State(state): State<ControllerState>,
     Query(query): Query<CreateShortLinkQuery>,
     headers: HeaderMap,
     req: Request<Body>,
 ) -> HttpResult<Json<CreateShortLinkResponse>> {
     let format = FormatType::from_str_strict(query.format.as_deref().unwrap_or("svg"))?;
-    short_links.resolve_ttl(query.ttl)?;
+    state.short_links.resolve_ttl(query.ttl)?;
     let limits = must_new_render_limits();
     let buf = read_http_body(req).await?;
     if buf.len() > limits.max_json_bytes {
@@ -1162,14 +1408,22 @@ async fn create_short_link(
         .and_then(|item| item.as_str())
         .unwrap_or_default()
         .to_string();
-    let value_for_render = value.clone();
-    tokio::task::spawn_blocking(move || -> HttpResult<()> {
+    let repair_override = query.repair;
+    let norm_env = state.normalize_env;
+    let (persisted_value, report) = tokio::task::spawn_blocking(move || -> HttpResult<_> {
         maps::init_builtin_maps();
         let canonical = normalize_chart_type(&chart_type);
-        let (target_type, target_value) =
-            resolve_render_target(canonical, &value_for_render, &limits)?;
-        let issues =
-            charts_rs::validate_chart_json_with_limits(target_type, &target_value, &limits)?;
+        let is_source = is_source_chart_type(canonical);
+        let (target_type, target_value) = resolve_render_target(canonical, &value, &limits)?;
+        let mut normalized = target_value.into_owned();
+        let report = normalize_chart_value_env(
+            target_type,
+            &mut normalized,
+            &limits,
+            repair_override,
+            &norm_env,
+        )?;
+        let issues = charts_rs::validate_chart_json_with_limits(target_type, &normalized, &limits)?;
         if !issues.is_empty() {
             let messages: Vec<String> = issues
                 .into_iter()
@@ -1185,19 +1439,25 @@ async fn create_short_link(
         }
         // Trial-render SVG (and check raster scale bounds) before persisting so created links always render.
         let svg =
-            charts_rs::render_chart_from_value_with_limits(target_type, &target_value, &limits)?;
+            charts_rs::render_chart_from_value_with_limits(target_type, &normalized, &limits)?;
         if !matches!(format, FormatType::Svg) {
             resolve_scaled_dimensions(&svg, scale, &limits)?;
         }
-        Ok(())
+        if is_source {
+            merge_source_normalization(&mut value, &normalized);
+        } else {
+            value = normalized;
+        }
+        Ok((value, report))
     })
     .await
     .map_err(|err| HttpError::new_with_category(&err.to_string(), "render_task"))??;
 
-    let created = short_links
-        .create(format.as_str(), scale, value, query.ttl)
+    let created = state
+        .short_links
+        .create(format.as_str(), scale, persisted_value, query.ttl)
         .await?;
-    let url = build_short_link_url(short_links.base_url(), &headers, &created.path);
+    let url = build_short_link_url(state.short_links.base_url(), &headers, &created.path);
 
     Ok(Json(CreateShortLinkResponse {
         id: created.id,
@@ -1207,15 +1467,18 @@ async fn create_short_link(
         scale: created.scale,
         ttl: created.ttl,
         expires_at: created.expires_at,
+        applied_fixes: report.applied_fix_count(),
+        auto_font: report.auto_font,
     }))
 }
 
 async fn get_short_link_meta(
-    State(short_links): State<Arc<ShortLinkService>>,
+    State(state): State<ControllerState>,
     Path(raw_id): Path<String>,
 ) -> HttpResult<Json<ShortLinkMetaResponse>> {
     let (clean_id, ext_format) = parse_short_link_id_and_ext(&raw_id);
-    let record = short_links
+    let record = state
+        .short_links
         .get(clean_id)
         .await?
         .ok_or_else(short_link_not_found)?;
@@ -1234,13 +1497,14 @@ async fn get_short_link_meta(
 }
 
 async fn preview_short_link(
-    State(short_links): State<Arc<ShortLinkService>>,
+    State(state): State<ControllerState>,
     Path(raw_id): Path<String>,
     Query(query): Query<PreviewShortLinkQuery>,
     headers: HeaderMap,
 ) -> HttpResult<Response> {
     let (id, ext_format) = parse_short_link_id_and_ext(&raw_id);
-    let record = short_links
+    let record = state
+        .short_links
         .get_arc(id)
         .await?
         .ok_or_else(short_link_not_found)?;
@@ -3127,5 +3391,436 @@ mod tests {
                 .to_bytes()
                 .starts_with(b"%PDF-")
         );
+    }
+
+    #[tokio::test]
+    async fn ingress_normalization_http_render_short_links_sources_and_strict_validate() {
+        use crate::config::{ChartsConfig, ShortLinkConfig};
+        use crate::short_link::{MemoryStore, ShortLinkStore};
+        use tower::ServiceExt;
+
+        let store: Arc<dyn ShortLinkStore> = Arc::new(MemoryStore::new(32));
+        let svc = Arc::new(ShortLinkService::new(
+            store,
+            ShortLinkConfig {
+                store: String::new(),
+                default_ttl: 3600,
+                max_ttl: 7200,
+                max_entries: 32,
+                base_url: String::new(),
+            },
+        ));
+        let norm_env = NormalizeEnv::Fixed {
+            config: ChartsConfig {
+                default_cjk_font: String::new(),
+                default_repair: true,
+            },
+            loaded_fonts: vec![
+                "Roboto".to_string(),
+                "Noto Sans SC".to_string(),
+                "Source Han Sans SC".to_string(),
+            ],
+        };
+        let app = new_router_with_short_links_and_env(svc, norm_env);
+
+        // 1. Mermaid wrapped in ```mermaid ... ``` fences: 200 by default with X-Charts-Applied-Fixes, 400 with ?repair=false
+        let fenced_mermaid = serde_json::json!({
+            "type": "mermaid",
+            "source": "```mermaid\nflowchart LR\n  A[Start] --> B[End]\n```"
+        })
+        .to_string();
+
+        let repaired_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/svg")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(fenced_mermaid.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(repaired_res.status(), StatusCode::OK);
+        assert_eq!(
+            repaired_res
+                .headers()
+                .get("X-Charts-Applied-Fixes")
+                .unwrap(),
+            "1"
+        );
+        assert!(repaired_res.headers().get("X-Charts-Auto-Font").is_none());
+        let repaired_svg = repaired_res.into_body().collect().await.unwrap().to_bytes();
+        assert!(repaired_svg.starts_with(b"<svg"));
+
+        let strict_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/svg?repair=false")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(fenced_mermaid.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(strict_res.status(), StatusCode::BAD_REQUEST);
+
+        // GET /api/charts respects ?repair=true|false and includes repair in ETag
+        let get_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/charts?format=svg&opts={}",
+                        urlencoding::encode(&fenced_mermaid)
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_ok.status(), StatusCode::OK);
+        assert_eq!(get_ok.headers().get("X-Charts-Applied-Fixes").unwrap(), "1");
+        let etag_repaired = get_ok.headers().get(header::ETAG).unwrap().clone();
+
+        let get_no_repair = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/charts?format=svg&repair=false&opts={}",
+                        urlencoding::encode(&fenced_mermaid)
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_no_repair.status(), StatusCode::BAD_REQUEST);
+
+        // For a valid chart, ?repair=true and ?repair=false produce distinct ETags
+        let valid_bar = r#"{"type":"bar","width":80,"height":48,"x_axis_data":["a"],"series_list":[{"name":"S","data":[1]}]}"#;
+        let etag_true = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/charts?format=svg&repair=true&opts={}",
+                        urlencoding::encode(valid_bar)
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .clone();
+        let etag_false = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/charts?format=svg&repair=false&opts={}",
+                        urlencoding::encode(valid_bar)
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .clone();
+        assert_ne!(etag_true, etag_false);
+        assert_ne!(etag_repaired, etag_true);
+
+        // 2. JSON numeric string "120" + "theme": "Dark" repair + CJK auto-font on root
+        let cjk_repairable = serde_json::json!({
+            "type": "bar",
+            "width": "120",
+            "theme": "Dark",
+            "title_text": "月度访问量",
+            "x_axis_data": ["周一", "周二"],
+            "series_list": [{"name": "访问", "data": ["120", "240"]}]
+        })
+        .to_string();
+
+        let bar_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/svg")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(cjk_repairable.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bar_res.status(), StatusCode::OK);
+        assert_eq!(
+            bar_res.headers().get("X-Charts-Applied-Fixes").unwrap(),
+            "4"
+        );
+        assert_eq!(
+            bar_res.headers().get("X-Charts-Auto-Font").unwrap(),
+            "Noto Sans SC"
+        );
+        let bar_svg = String::from_utf8(
+            bar_res
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(bar_svg.contains("width=\"120\""));
+        assert!(bar_svg.contains("Noto Sans SC"));
+
+        // ?repair=false rejects numeric string / capitalized theme
+        let bar_no_repair = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/svg?repair=false")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(cjk_repairable.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bar_no_repair.status(), StatusCode::BAD_REQUEST);
+
+        // 3. multi.child_charts CJK auto-font injection + short-link persistence
+        let multi_payload = serde_json::json!({
+            "type": "multi_chart",
+            "child_charts": [
+                {
+                    "type": "Bar",
+                    "width": "180",
+                    "title_text": "中文子图",
+                    "x_axis_data": ["甲"],
+                    "series_list": [{"name": "S", "data": ["120"]}]
+                },
+                {
+                    "type": "line",
+                    "title_text": "English Child",
+                    "x_axis_data": ["A"],
+                    "series_list": [{"name": "L", "data": [10]}]
+                }
+            ]
+        })
+        .to_string();
+
+        let multi_render = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/svg")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(multi_payload.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(multi_render.status(), StatusCode::OK);
+        assert!(
+            multi_render
+                .headers()
+                .get("X-Charts-Applied-Fixes")
+                .is_some()
+        );
+        assert_eq!(
+            multi_render.headers().get("X-Charts-Auto-Font").unwrap(),
+            "Noto Sans SC"
+        );
+        let multi_svg = String::from_utf8(
+            multi_render
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(multi_svg.contains("Noto Sans SC"));
+
+        let short_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/short-links?format=svg")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(multi_payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(short_res.status(), StatusCode::OK);
+        let short_json: serde_json::Value =
+            serde_json::from_slice(&short_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert!(short_json["applied_fixes"].as_u64().unwrap() >= 3);
+        assert_eq!(short_json["auto_font"], "Noto Sans SC");
+        let short_id = short_json["id"].as_str().unwrap();
+
+        let meta_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/charts/short-links/{short_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(meta_res.status(), StatusCode::OK);
+        let meta_json: serde_json::Value =
+            serde_json::from_slice(&meta_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert!(meta_json["options"].get("font_family").is_none());
+        assert_eq!(meta_json["options"]["child_charts"][0]["type"], "bar");
+        assert_eq!(meta_json["options"]["child_charts"][0]["width"], 180);
+        assert_eq!(
+            meta_json["options"]["child_charts"][0]["font_family"],
+            "Noto Sans SC"
+        );
+        assert!(
+            meta_json["options"]["child_charts"][1]
+                .get("font_family")
+                .is_none()
+        );
+
+        // Short-link creation rejects un-repaired input when ?repair=false
+        let short_no_repair = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/short-links?format=svg&repair=false")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(cjk_repairable.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(short_no_repair.status(), StatusCode::BAD_REQUEST);
+
+        // 4. POST /api/sources/convert?render=svg applies theme repair + CJK auto-font
+        let conv_render = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/sources/convert?format=sql_ddl&render=svg&theme=Dark&title_text=%E6%95%B0%E6%8D%AE%E5%BA%93")
+                    .body(Body::from("CREATE TABLE users (id INT PRIMARY KEY);"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(conv_render.status(), StatusCode::OK);
+        assert_eq!(
+            conv_render.headers().get("X-Charts-Applied-Fixes").unwrap(),
+            "1"
+        );
+        assert_eq!(
+            conv_render.headers().get("X-Charts-Auto-Font").unwrap(),
+            "Noto Sans SC"
+        );
+
+        // 5. Strict POST /api/charts/validate does not repair or inject fonts
+        let validate_fenced = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/validate")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(fenced_mermaid))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(validate_fenced.status(), StatusCode::OK);
+        let vf_json: serde_json::Value = serde_json::from_slice(
+            &validate_fenced
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(vf_json["valid"], false);
+        assert!(!vf_json["issues"].as_array().unwrap().is_empty());
+
+        let validate_cjk_repairable = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/validate")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(cjk_repairable))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(validate_cjk_repairable.status(), StatusCode::OK);
+        let vc_json: serde_json::Value = serde_json::from_slice(
+            &validate_cjk_repairable
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(vc_json["valid"], false);
+        assert!(vc_json["issues"].as_array().unwrap().len() >= 3);
+        assert!(
+            vc_json["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w.as_str().unwrap_or_default().contains("CJK"))
+        );
+
+        let validate_valid = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/validate")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(valid_bar))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(validate_valid.status(), StatusCode::OK);
+        let vv_json: serde_json::Value = serde_json::from_slice(
+            &validate_valid
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(vv_json["valid"], true);
+        assert!(vv_json["issues"].as_array().unwrap().is_empty());
+        assert!(vv_json["warnings"].as_array().unwrap().is_empty());
     }
 }

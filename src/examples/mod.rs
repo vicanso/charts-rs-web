@@ -230,12 +230,9 @@ mod tests {
                     .unwrap_or_else(|err| {
                         panic!("source resolve error on {}: {}", item.id, err.message)
                     });
-            let issues = charts_rs::validate_chart_json_with_limits(
-                target_type,
-                &target_options,
-                &limits,
-            )
-            .unwrap_or_else(|err| panic!("validate error on {}: {err}", item.id));
+            let issues =
+                charts_rs::validate_chart_json_with_limits(target_type, &target_options, &limits)
+                    .unwrap_or_else(|err| panic!("validate error on {}: {err}", item.id));
             assert!(
                 issues.is_empty(),
                 "validation issues on {} ({}): {:?}",

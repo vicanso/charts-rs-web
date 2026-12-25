@@ -29,3 +29,6 @@ database:
   acquireTimeout: "5"
   tableName: "chart_short_links"
   autoMigrate: "true"
+charts:
+  defaultCjkFont: ""
+  defaultRepair: "true"

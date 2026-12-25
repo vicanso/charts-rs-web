@@ -267,6 +267,34 @@ pub fn must_new_short_link_config() -> ShortLinkConfig {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct ChartsConfig {
+    pub default_cjk_font: String,
+    pub default_repair: bool,
+}
+
+impl Default for ChartsConfig {
+    fn default() -> Self {
+        Self {
+            default_cjk_font: String::new(),
+            default_repair: true,
+        }
+    }
+}
+
+pub fn must_new_charts_config() -> ChartsConfig {
+    let config = must_new_config().set_prefix("charts");
+    let default_cjk_font = config
+        .get_value_from_env_first("defaultCjkFont")
+        .trim()
+        .to_string();
+    let default_repair = config.get_bool_value_default("defaultRepair", true);
+    ChartsConfig {
+        default_cjk_font,
+        default_repair,
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 #[cfg_attr(not(feature = "redis-store"), allow(dead_code))]
 pub struct RedisConfig {
@@ -331,5 +359,17 @@ pub fn must_new_database_config() -> DatabaseConfig {
         acquire_timeout,
         table_name,
         auto_migrate,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_yml_loads_charts_config_without_panic() {
+        let cfg = must_new_charts_config();
+        assert_eq!(cfg.default_cjk_font, "");
+        assert!(cfg.default_repair);
     }
 }

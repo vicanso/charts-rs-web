@@ -15,11 +15,12 @@ use rmcp::{ErrorData, RoleServer, ServerHandler, tool, tool_handler, tool_router
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use crate::cache;
-use crate::config::{must_new_mcp_config, must_new_render_limits};
+use crate::config::must_new_mcp_config;
+use crate::config::must_new_render_limits;
 use crate::controller::{
     DEFAULT_MCP_SCALE, FormatType, encode_svg_owned, extract_and_strip_scale, normalize_chart_type,
     validate_scale,
@@ -27,6 +28,12 @@ use crate::controller::{
 use crate::examples::{self, ExampleItem};
 use crate::llms;
 use crate::maps;
+#[cfg(test)]
+use crate::normalize::collect_font_warnings;
+use crate::normalize::{
+    NormalizationReport, NormalizeEnv, collect_font_warnings_with_fonts, loaded_fonts_ordered,
+    normalize_chart_value_env, normalize_diagram_input_env,
+};
 
 fn server_instructions() -> String {
     format!(
@@ -306,6 +313,9 @@ struct RenderChartParams {
     /// Optional scale factor in 1.0..=4.0 (default 2.0 for raster PNG/JPEG/WebP, 1.0 for vector PDF; ignored for SVG).
     #[serde(default)]
     scale: Option<f32>,
+    /// Whether to apply deterministic ingress repairs (strip Markdown fences, normalize theme/enum casing, numeric/boolean strings). Defaults to server config `defaultRepair` (true).
+    #[serde(default)]
+    repair: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -364,6 +374,9 @@ struct RenderDiagramParams {
     /// Optional scale factor in 1.0..=4.0 (default 2.0 for raster PNG/JPEG/WebP, 1.0 for vector PDF; ignored for SVG).
     #[serde(default)]
     scale: Option<f32>,
+    /// Whether to apply deterministic ingress repairs (strip BOM, normalize CRLF, strip enclosing Markdown fences). Defaults to server config `defaultRepair` (true).
+    #[serde(default)]
+    repair: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -396,6 +409,9 @@ struct ConvertSourceParams {
     /// Whether to apply hand-drawn sketch styling when `render` is true.
     #[serde(default)]
     sketch: Option<bool>,
+    /// Whether to apply deterministic ingress repairs when `render` is true. Defaults to server config `defaultRepair` (true).
+    #[serde(default)]
+    repair: Option<bool>,
 }
 
 pub(crate) const CHART_SELECTION_PRINCIPLE: &str = "Pick the narrowest chart type whose visual encoding matches the user's question and data shape. Do not default to `bar` or `line` when a specialized chart (`waterfall`, `bullet`, `sankey`, `box_plot`, `gantt`, `stat`, etc.) fits directly.";
@@ -977,159 +993,7 @@ pub(crate) fn sorted_themes() -> Vec<String> {
 }
 
 pub(crate) fn loaded_fonts() -> Vec<String> {
-    let mut families = charts_rs::get_font_families().unwrap_or_default();
-    if let Some(idx) = families
-        .iter()
-        .position(|f| f == charts_rs::DEFAULT_FONT_FAMILY)
-    {
-        let default_font = families.remove(idx);
-        families.insert(0, default_font);
-    }
-    families
-}
-
-fn is_cjk_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{4E00}'..='\u{9FFF}'
-            | '\u{3400}'..='\u{4DBF}'
-            | '\u{F900}'..='\u{FAFF}'
-            | '\u{3040}'..='\u{309F}'
-            | '\u{30A0}'..='\u{30FF}'
-            | '\u{AC00}'..='\u{D7AF}'
-    )
-}
-
-fn contains_cjk(value: &Value) -> bool {
-    match value {
-        Value::String(s) => s.chars().any(is_cjk_char),
-        Value::Array(arr) => arr.iter().any(contains_cjk),
-        Value::Object(map) => map.values().any(contains_cjk),
-        _ => false,
-    }
-}
-
-fn collect_explicit_fonts(value: &Value, path: &str, out: &mut Vec<(String, String)>) {
-    if let Some(obj) = value.as_object() {
-        if let Some(font) = obj
-            .get("font_family")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let p = if path.is_empty() {
-                "font_family".to_string()
-            } else {
-                format!("{path}.font_family")
-            };
-            out.push((p, font.to_string()));
-        }
-        if let Some(font) = obj
-            .get("theme")
-            .and_then(|v| v.as_object())
-            .and_then(|t| t.get("font_family"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let p = if path.is_empty() {
-                "theme.font_family".to_string()
-            } else {
-                format!("{path}.theme.font_family")
-            };
-            out.push((p, font.to_string()));
-        }
-        if let Some(children) = obj.get("child_charts").and_then(|v| v.as_array()) {
-            for (idx, child) in children.iter().enumerate() {
-                let child_path = if path.is_empty() {
-                    format!("child_charts[{idx}]")
-                } else {
-                    format!("{path}.child_charts[{idx}]")
-                };
-                collect_explicit_fonts(child, &child_path, out);
-            }
-        }
-    }
-}
-
-fn has_non_default_cjk_risk(value: &Value, loaded: &[String]) -> bool {
-    let Some(obj) = value.as_object() else {
-        return false;
-    };
-    if let Some(children) = obj.get("child_charts").and_then(|v| v.as_array()) {
-        return children
-            .iter()
-            .any(|child| has_non_default_cjk_risk(child, loaded));
-    }
-    if !contains_cjk(value) {
-        return false;
-    }
-    let font = obj
-        .get("font_family")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            obj.get("theme")
-                .and_then(|v| v.as_object())
-                .and_then(|t| t.get("font_family"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        });
-    match font {
-        None => true,
-        Some(name) => {
-            name.eq_ignore_ascii_case(charts_rs::DEFAULT_FONT_FAMILY)
-                && loaded
-                    .iter()
-                    .any(|f| !f.eq_ignore_ascii_case(charts_rs::DEFAULT_FONT_FAMILY))
-        }
-    }
-}
-
-pub(crate) fn collect_font_warnings(value: &Value) -> Vec<String> {
-    let loaded = loaded_fonts();
-    let mut warnings = Vec::new();
-    let mut explicit = Vec::new();
-    collect_explicit_fonts(value, "", &mut explicit);
-    let mut seen_unknown = BTreeSet::new();
-
-    for (path, font) in explicit {
-        let is_loaded = loaded.iter().any(|f| f.eq_ignore_ascii_case(&font));
-        if !is_loaded && seen_unknown.insert(format!("{path}:{font}")) {
-            warnings.push(format!(
-                "`{path}` is set to \"{font}\", which is not loaded on this server; \
-                 charts-rs silently falls back to \"{}\" for text measurement. Loaded fonts: [{}].",
-                charts_rs::DEFAULT_FONT_FAMILY,
-                loaded.join(", ")
-            ));
-        }
-    }
-
-    if has_non_default_cjk_risk(value, &loaded) {
-        let non_default: Vec<&str> = loaded
-            .iter()
-            .map(String::as_str)
-            .filter(|f| !f.eq_ignore_ascii_case(charts_rs::DEFAULT_FONT_FAMILY))
-            .collect();
-        if non_default.is_empty() {
-            warnings.push(format!(
-                "CJK characters detected while only \"{}\" is loaded; text width measurement \
-                 and raster output may miss CJK glyphs unless a CJK font is loaded via CHARTS_FONT_PATH.",
-                charts_rs::DEFAULT_FONT_FAMILY
-            ));
-        } else {
-            warnings.push(format!(
-                "CJK characters detected without a non-default `font_family` (falling back to \"{}\"). \
-                 Set `font_family` to a loaded CJK font such as \"{}\" (for `multi`, set it on each child chart).",
-                charts_rs::DEFAULT_FONT_FAMILY,
-                non_default.join("\", \"")
-            ));
-        }
-    }
-
-    warnings
+    loaded_fonts_ordered()
 }
 
 pub(crate) fn cjk_font_hint(fonts: &[String]) -> String {
@@ -1452,15 +1316,16 @@ fn build_enriched_schema(
     Ok(payload)
 }
 
-fn validate_with_warnings(
+fn validate_with_warnings_with_fonts(
     chart_type: &str,
     options: &Value,
     limits: &RenderLimits,
+    loaded_fonts: &[String],
 ) -> Result<(Vec<ValidationIssue>, Vec<String>), String> {
     maps::init_builtin_maps();
     let issues = charts_rs::validate_chart_json_with_limits(chart_type, options, limits)
         .map_err(|e| e.to_string())?;
-    let warnings = collect_font_warnings(options);
+    let warnings = collect_font_warnings_with_fonts(options, loaded_fonts);
     Ok((issues, warnings))
 }
 
@@ -1484,19 +1349,34 @@ fn format_render_success_blocks(
     format: FormatType,
     data: &[u8],
     warnings: &[String],
+    report: &NormalizationReport,
 ) -> Vec<ContentBlock> {
     match format {
         FormatType::Svg => {
             let mut blocks = vec![ContentBlock::text(
                 String::from_utf8_lossy(data).to_string(),
             )];
-            if !warnings.is_empty() {
+            if !warnings.is_empty()
+                || !report.applied_fixes.is_empty()
+                || report.auto_font.is_some()
+            {
+                let mut meta = Map::new();
+                meta.insert("chart_type".to_string(), json!(chart_type));
+                if !report.applied_fixes.is_empty() {
+                    meta.insert(
+                        "applied_fixes_count".to_string(),
+                        json!(report.applied_fix_count()),
+                    );
+                    meta.insert("applied_fixes".to_string(), json!(report.applied_fixes));
+                }
+                if let Some(ref font) = report.auto_font {
+                    meta.insert("auto_font".to_string(), json!(font));
+                }
+                if !warnings.is_empty() {
+                    meta.insert("warnings".to_string(), json!(warnings));
+                }
                 blocks.push(ContentBlock::text(
-                    serde_json::to_string_pretty(&json!({
-                        "chart_type": chart_type,
-                        "warnings": warnings,
-                    }))
-                    .unwrap_or_default(),
+                    serde_json::to_string_pretty(&Value::Object(meta)).unwrap_or_default(),
                 ));
             }
             blocks
@@ -1507,6 +1387,18 @@ fn format_render_success_blocks(
                 format.mime(),
                 data.len()
             );
+            if let Some(ref font) = report.auto_font {
+                summary.push_str(&format!("\nAuto-selected CJK font: {font}"));
+            }
+            if !report.applied_fixes.is_empty() {
+                summary.push_str(&format!(
+                    "\nApplied fixes ({}):",
+                    report.applied_fixes.len()
+                ));
+                for fix in &report.applied_fixes {
+                    summary.push_str(&format!("\n- {}: {}", fix.code, fix.message));
+                }
+            }
             if !warnings.is_empty() {
                 summary.push_str("\nWarnings:\n- ");
                 summary.push_str(&warnings.join("\n- "));
@@ -1528,6 +1420,18 @@ fn format_render_success_blocks(
                 format.mime(),
                 data.len()
             );
+            if let Some(ref font) = report.auto_font {
+                summary.push_str(&format!("\nAuto-selected CJK font: {font}"));
+            }
+            if !report.applied_fixes.is_empty() {
+                summary.push_str(&format!(
+                    "\nApplied fixes ({}):",
+                    report.applied_fixes.len()
+                ));
+                for fix in &report.applied_fixes {
+                    summary.push_str(&format!("\n- {}: {}", fix.code, fix.message));
+                }
+            }
             if !warnings.is_empty() {
                 summary.push_str("\nWarnings:\n- ");
                 summary.push_str(&warnings.join("\n- "));
@@ -1540,14 +1444,28 @@ fn format_render_success_blocks(
     }
 }
 
-async fn render_validated_options_with_warnings(
-    chart_type: &'static str,
-    mut options: Value,
+struct McpRenderOptions {
     format: FormatType,
     scale_override: Option<f32>,
     limits: RenderLimits,
     extra_warnings: Vec<String>,
+    report: NormalizationReport,
+    loaded_fonts: Vec<String>,
+}
+
+async fn render_validated_options_with_metadata(
+    chart_type: &'static str,
+    mut options: Value,
+    opts: McpRenderOptions,
 ) -> Result<CallToolResult, ErrorData> {
+    let McpRenderOptions {
+        format,
+        scale_override,
+        limits,
+        extra_warnings,
+        report,
+        loaded_fonts,
+    } = opts;
     let body_scale = match extract_and_strip_scale(&mut options) {
         Ok(s) => s,
         Err(err) => return Ok(CallToolResult::error(vec![ContentBlock::text(err.message)])),
@@ -1565,10 +1483,11 @@ async fn render_validated_options_with_warnings(
         None => body_scale.unwrap_or(default_scale),
     };
 
-    let (issues, mut warnings) = match validate_with_warnings(chart_type, &options, &limits) {
-        Ok(res) => res,
-        Err(msg) => return Ok(CallToolResult::error(vec![ContentBlock::text(msg)])),
-    };
+    let (issues, mut warnings) =
+        match validate_with_warnings_with_fonts(chart_type, &options, &limits, &loaded_fonts) {
+            Ok(res) => res,
+            Err(msg) => return Ok(CallToolResult::error(vec![ContentBlock::text(msg)])),
+        };
     for extra in extra_warnings {
         if !warnings.contains(&extra) {
             warnings.push(extra);
@@ -1613,26 +1532,8 @@ async fn render_validated_options_with_warnings(
     };
 
     Ok(CallToolResult::success(format_render_success_blocks(
-        chart_type, format, &data, &warnings,
+        chart_type, format, &data, &warnings, &report,
     )))
-}
-
-async fn render_validated_options(
-    chart_type: &'static str,
-    options: Value,
-    format: FormatType,
-    scale_override: Option<f32>,
-    limits: RenderLimits,
-) -> Result<CallToolResult, ErrorData> {
-    render_validated_options_with_warnings(
-        chart_type,
-        options,
-        format,
-        scale_override,
-        limits,
-        Vec::new(),
-    )
-    .await
 }
 
 fn static_resources() -> Vec<Resource> {
@@ -1853,8 +1754,23 @@ fn read_resource_value(uri: &str) -> Result<Value, ErrorData> {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct ChartServer;
+#[derive(Clone, Default)]
+pub struct ChartServer {
+    normalize_env: NormalizeEnv,
+}
+
+impl std::fmt::Debug for ChartServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChartServer").finish()
+    }
+}
+
+impl ChartServer {
+    #[cfg(test)]
+    pub(crate) fn with_normalize_env(normalize_env: NormalizeEnv) -> Self {
+        Self { normalize_env }
+    }
+}
 
 #[tool_router]
 impl ChartServer {
@@ -1949,7 +1865,8 @@ impl ChartServer {
         if let Err(err) = extract_and_strip_scale(&mut value) {
             return Ok(CallToolResult::error(vec![ContentBlock::text(err.message)]));
         }
-        match validate_with_warnings(chart_type, &value, &limits) {
+        let loaded = self.normalize_env.loaded_fonts();
+        match validate_with_warnings_with_fonts(chart_type, &value, &limits, &loaded) {
             Ok((issues, warnings)) => {
                 let payload = json!({
                     "valid": issues.is_empty(),
@@ -1966,7 +1883,7 @@ impl ChartServer {
     }
 
     #[tool(
-        description = "Pre-validate and render a chart from JSON options to an image (png, jpeg, webp), vector PDF (pdf embedded resource), or SVG text. Raster formats default to `scale: 2` (range `1.0..=4.0`) and lossless RGBA PNG (`quality: 0`); vector `pdf` defaults to `scale: 1`. Defaults `allow_links` to `false` across all 8 diagram types. Returns structured ValidationIssue errors if invalid, plus non-blocking CJK/font warnings.",
+        description = "Normalize (optional repair + CJK default font auto-selection), pre-validate, and render a chart from JSON options to an image (png, jpeg, webp), vector PDF (pdf embedded resource), or SVG text. Raster formats default to `scale: 2` (range `1.0..=4.0`) and lossless RGBA PNG (`quality: 0`); vector `pdf` defaults to `scale: 1`. Defaults `allow_links` to `false` across all 8 diagram types and `repair` to `true`. Returns structured ValidationIssue errors if invalid, plus applied-fix metadata and non-blocking CJK/font warnings.",
         annotations(
             title = "Render chart",
             read_only_hint = true,
@@ -1985,12 +1902,38 @@ impl ChartServer {
         if is_diagram_chart_type(chart_type) && !options.contains_key("allow_links") {
             options.insert("allow_links".to_string(), Value::Bool(false));
         }
-        render_validated_options(
+        let mut value = Value::Object(options);
+        let body_scale = match extract_and_strip_scale(&mut value) {
+            Ok(s) => s,
+            Err(err) => return Ok(CallToolResult::error(vec![ContentBlock::text(err.message)])),
+        };
+        let effective_scale = params.scale.or(body_scale);
+        let report = match normalize_chart_value_env(
             chart_type,
-            Value::Object(options),
-            format,
-            params.scale,
-            limits,
+            &mut value,
+            &limits,
+            params.repair,
+            &self.normalize_env,
+        ) {
+            Ok(report) => report,
+            Err(err) => {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    err.to_string(),
+                )]));
+            }
+        };
+        let loaded = self.normalize_env.loaded_fonts();
+        render_validated_options_with_metadata(
+            chart_type,
+            value,
+            McpRenderOptions {
+                format,
+                scale_override: effective_scale,
+                limits,
+                extra_warnings: Vec::new(),
+                report,
+                loaded_fonts: loaded,
+            },
         )
         .await
     }
@@ -2015,7 +1958,8 @@ impl ChartServer {
         if let Some(font) = params.font_family {
             font_obj.insert("font_family".to_string(), Value::String(font));
         }
-        let font_warnings = collect_font_warnings(&Value::Object(font_obj));
+        let loaded = self.normalize_env.loaded_fonts();
+        let font_warnings = collect_font_warnings_with_fonts(&Value::Object(font_obj), &loaded);
 
         let validation = charts_rs::validate_diagram(lang, &params.source);
         let mut issues: Vec<Value> = validation
@@ -2057,7 +2001,7 @@ impl ChartServer {
     }
 
     #[tool(
-        description = "Render diagram source text explicitly as one of the 8 pure-Rust diagram languages (`mermaid`, `dot`, `dbml`, `wavedrom`, `svgbob`, `plantuml`, `c4`, `d2`) to an image (png, jpeg, webp), vector PDF (pdf embedded resource), or SVG text. Raster formats default to `scale: 2` (range `1.0..=4.0`), vector `pdf` defaults to `scale: 1`, and `allow_links` defaults to `false` for safety.",
+        description = "Normalize (optional repair + CJK default font auto-selection) and render diagram source text explicitly as one of the 8 pure-Rust diagram languages (`mermaid`, `dot`, `dbml`, `wavedrom`, `svgbob`, `plantuml`, `c4`, `d2`) to an image (png, jpeg, webp), vector PDF (pdf embedded resource), or SVG text. Raster formats default to `scale: 2` (range `1.0..=4.0`), vector `pdf` defaults to `scale: 1`, `allow_links` defaults to `false`, and `repair` defaults to `true`.",
         annotations(
             title = "Render diagram",
             read_only_hint = true,
@@ -2073,37 +2017,7 @@ impl ChartServer {
         let format: FormatType = params.format.into();
         let limits = must_new_render_limits();
 
-        let val = charts_rs::validate_diagram(lang, &params.source);
-        if !val.valid {
-            let mut font_obj = Map::new();
-            font_obj.insert("source".to_string(), Value::String(params.source.clone()));
-            if let Some(font) = &params.font_family {
-                font_obj.insert("font_family".to_string(), Value::String(font.clone()));
-            }
-            let payload = json!({
-                "valid": false,
-                "language": lang.as_str(),
-                "issue_count": val.issues.len(),
-                "issues": val.issues,
-                "warnings": collect_font_warnings(&Value::Object(font_obj)),
-            });
-            return Ok(CallToolResult::error(vec![ContentBlock::text(
-                serde_json::to_string_pretty(&payload).unwrap_or_default(),
-            )]));
-        }
-
-        let extra_warnings: Vec<String> = val
-            .issues
-            .iter()
-            .filter(|issue| issue.severity == charts_rs::DiagramSeverity::Warning)
-            .map(|issue| match issue.line {
-                Some(line) => format!("line {line}: {}", issue.message),
-                None => issue.message.clone(),
-            })
-            .collect();
-
         let mut options = Map::new();
-        options.insert("source".to_string(), Value::String(params.source));
         options.insert(
             "allow_links".to_string(),
             Value::Bool(params.allow_links.unwrap_or(false)),
@@ -2114,7 +2028,7 @@ impl ChartServer {
         if let Some(dark_theme) = params.dark_theme {
             options.insert("dark_theme".to_string(), Value::String(dark_theme));
         }
-        if let Some(font) = params.font_family {
+        if let Some(font) = params.font_family.filter(|s| !s.trim().is_empty()) {
             options.insert("font_family".to_string(), Value::String(font));
         }
         if let Some(width) = params.width {
@@ -2138,13 +2052,94 @@ impl ChartServer {
         if let Some(animation) = params.animation {
             options.insert("animation".to_string(), Value::Bool(animation));
         }
-        render_validated_options_with_warnings(
+
+        let (repaired_source, report, mut issues) = normalize_diagram_input_env(
+            lang,
+            &params.source,
+            &mut options,
+            &limits,
+            params.repair,
+            &self.normalize_env,
+        );
+        let (limit_field, max_source_bytes) = diagram_source_limit(lang, &limits);
+        if repaired_source.len() > max_source_bytes {
+            let mut font_obj = options.clone();
+            font_obj.insert("source".to_string(), Value::String(repaired_source.clone()));
+            let loaded = self.normalize_env.loaded_fonts();
+            let warnings = collect_font_warnings_with_fonts(&Value::Object(font_obj), &loaded);
+            let limit_issue = json!({
+                "severity": "error",
+                "code": "limit_exceeded",
+                "line": Value::Null,
+                "message": format!(
+                    "{} source ({} bytes) exceeds {limit_field} ({max_source_bytes})",
+                    lang.as_str(),
+                    repaired_source.len(),
+                ),
+                "suggestion": format!(
+                    "reduce source size to <= {max_source_bytes} bytes or increase {limit_field}"
+                ),
+            });
+            let mut all_issues: Vec<Value> = vec![limit_issue];
+            all_issues.extend(issues.iter().filter_map(|i| serde_json::to_value(i).ok()));
+            let payload = json!({
+                "valid": false,
+                "language": lang.as_str(),
+                "issue_count": all_issues.len(),
+                "issues": all_issues,
+                "warnings": warnings,
+            });
+            return Ok(CallToolResult::error(vec![ContentBlock::text(
+                serde_json::to_string_pretty(&payload).unwrap_or_default(),
+            )]));
+        }
+
+        let has_error = issues
+            .iter()
+            .any(|issue| issue.severity == charts_rs::DiagramSeverity::Error);
+        if has_error {
+            let mut font_obj = options;
+            font_obj.insert("source".to_string(), Value::String(repaired_source));
+            let loaded = self.normalize_env.loaded_fonts();
+            let mut payload = json!({
+                "valid": false,
+                "language": lang.as_str(),
+                "issue_count": issues.len(),
+                "issues": issues,
+                "warnings": collect_font_warnings_with_fonts(&Value::Object(font_obj), &loaded),
+            });
+            if !report.applied_fixes.is_empty()
+                && let Some(obj) = payload.as_object_mut()
+            {
+                obj.insert("applied_fixes".to_string(), json!(report.applied_fixes));
+            }
+            return Ok(CallToolResult::error(vec![ContentBlock::text(
+                serde_json::to_string_pretty(&payload).unwrap_or_default(),
+            )]));
+        }
+
+        let extra_warnings: Vec<String> = issues
+            .drain(..)
+            .filter(|issue| issue.severity == charts_rs::DiagramSeverity::Warning)
+            .map(|issue| match issue.line {
+                Some(line) => format!("line {line}: {}", issue.message),
+                None => issue.message,
+            })
+            .collect();
+
+        options.insert("source".to_string(), Value::String(repaired_source));
+        let loaded = self.normalize_env.loaded_fonts();
+        render_validated_options_with_metadata(
             lang.as_str(),
             Value::Object(options),
-            format,
-            params.scale,
-            limits,
-            extra_warnings,
+            McpRenderOptions {
+                format,
+                scale_override: params.scale,
+                limits,
+                extra_warnings,
+                report,
+                loaded_fonts: loaded,
+            },
         )
         .await
     }
@@ -2206,7 +2201,7 @@ impl ChartServer {
         if let Some(theme) = params.theme {
             options.insert("theme".to_string(), Value::String(theme));
         }
-        if let Some(font) = params.font_family {
+        if let Some(font) = params.font_family.filter(|s| !s.trim().is_empty()) {
             options.insert("font_family".to_string(), Value::String(font));
         }
         if let Some(title) = params.title_text {
@@ -2219,12 +2214,33 @@ impl ChartServer {
             options.insert("sketch".to_string(), Value::Bool(sketch));
         }
 
-        let mut res = render_validated_options(
+        let mut value = Value::Object(options);
+        let report = match normalize_chart_value_env(
             converted.language.as_str(),
-            Value::Object(options),
-            format,
-            params.scale,
-            limits,
+            &mut value,
+            &limits,
+            params.repair,
+            &self.normalize_env,
+        ) {
+            Ok(report) => report,
+            Err(err) => {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    err.to_string(),
+                )]));
+            }
+        };
+        let loaded = self.normalize_env.loaded_fonts();
+        let mut res = render_validated_options_with_metadata(
+            converted.language.as_str(),
+            value,
+            McpRenderOptions {
+                format,
+                scale_override: params.scale,
+                limits,
+                extra_warnings: Vec::new(),
+                report,
+                loaded_fonts: loaded,
+            },
         )
         .await?;
         if !res.is_error.unwrap_or(false) {
@@ -2296,7 +2312,7 @@ pub fn new_service() -> StreamableHttpService<ChartServer, NeverSessionManager> 
         .with_json_response(true)
         .with_allowed_hosts(mcp_config.allowed_hosts);
     StreamableHttpService::new(
-        || Ok(ChartServer),
+        || Ok(ChartServer::default()),
         Arc::new(NeverSessionManager::default()),
         config,
     )
@@ -2590,7 +2606,10 @@ mod tests {
         assert!(bar_essential["schema"].to_string().len() < bar_full["schema"].to_string().len());
         assert!(bar_essential["schema"]["properties"]["theme"]["oneOf"][0]["enum"].is_array());
         assert!(bar_essential["schema"]["properties"]["theme"]["enum"].is_null());
-        assert!(bar_full["schema"]["properties"]["theme"]["oneOf"][1]["properties"]["extends"]["enum"].is_array());
+        assert!(
+            bar_full["schema"]["properties"]["theme"]["oneOf"][1]["properties"]["extends"]["enum"]
+                .is_array()
+        );
         assert!(bar_full["schema"]["properties"]["dark_theme"]["oneOf"][0]["enum"].is_array());
         assert!(bar_full["schema"]["properties"]["dark_theme"]["oneOf"][1]["properties"]["extends"]["enum"].is_array());
         assert!(bar_essential["schema"]["properties"]["font_family"]["enum"].is_array());
@@ -2712,7 +2731,7 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_tools_validate_render_and_mermaid_allow_links() {
-        let server = ChartServer;
+        let server = ChartServer::default();
         let info = server.get_info();
         assert!(info.capabilities.tools.is_some());
         assert!(info.capabilities.resources.is_some());
@@ -2734,20 +2753,39 @@ mod tests {
         assert_eq!(val_json["valid"], false);
         assert!(val_json["issue_count"].as_u64().unwrap() >= 2);
 
-        // render_chart returns structured issues on invalid input
+        // render_chart repairs typo `lable_show` by default (leaving 1 issue: bad_theme),
+        // while explicit repair=false preserves both issues strictly.
         let err_res = server
             .render_chart(Parameters(RenderChartParams {
                 chart_type: ChartType::Bar,
-                options: bad_opts,
+                options: bad_opts.clone(),
                 format: ImageFormat::Svg,
                 scale: None,
+                repair: None,
             }))
             .await
             .unwrap();
         assert_eq!(err_res.is_error, Some(true));
         let err_json: Value =
             serde_json::from_str(err_res.content[0].as_text().unwrap().text.as_str()).unwrap();
-        assert!(err_json["issues"].as_array().unwrap().len() >= 2);
+        assert_eq!(err_json["issues"].as_array().unwrap().len(), 1);
+        assert_eq!(err_json["issues"][0]["code"], "unknown_theme");
+
+        let strict_err_res = server
+            .render_chart(Parameters(RenderChartParams {
+                chart_type: ChartType::Bar,
+                options: bad_opts,
+                format: ImageFormat::Svg,
+                scale: None,
+                repair: Some(false),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(strict_err_res.is_error, Some(true));
+        let strict_err_json: Value =
+            serde_json::from_str(strict_err_res.content[0].as_text().unwrap().text.as_str())
+                .unwrap();
+        assert!(strict_err_json["issues"].as_array().unwrap().len() >= 2);
 
         // render_chart defaults PNG raster scale to 2x and supports explicit scale=1
         let bar_opts = serde_json::from_str::<Map<String, Value>>(
@@ -2760,6 +2798,7 @@ mod tests {
                 options: bar_opts.clone(),
                 format: ImageFormat::Png,
                 scale: None,
+                repair: None,
             }))
             .await
             .unwrap();
@@ -2777,6 +2816,7 @@ mod tests {
                 options: bar_opts.clone(),
                 format: ImageFormat::Png,
                 scale: Some(1.0),
+                repair: None,
             }))
             .await
             .unwrap();
@@ -2794,6 +2834,7 @@ mod tests {
                 options: bar_opts,
                 format: ImageFormat::Png,
                 scale: Some(5.0),
+                repair: None,
             }))
             .await
             .unwrap();
@@ -2819,6 +2860,7 @@ mod tests {
                 allow_links: None,
                 format: ImageFormat::Svg,
                 scale: None,
+                repair: None,
             }))
             .await
             .unwrap();
@@ -2834,6 +2876,7 @@ mod tests {
                 options: raw_map,
                 format: ImageFormat::Svg,
                 scale: None,
+                repair: None,
             }))
             .await
             .unwrap();
@@ -2862,6 +2905,7 @@ mod tests {
                 allow_links: Some(true),
                 format: ImageFormat::Svg,
                 scale: None,
+                repair: None,
             }))
             .await
             .unwrap();
@@ -2894,6 +2938,7 @@ mod tests {
                     allow_links: None,
                     format: ImageFormat::Png,
                     scale: Some(2.0),
+                    repair: None,
                 }))
                 .await
                 .unwrap();
@@ -2959,6 +3004,7 @@ mod tests {
                 allow_links: None,
                 format: ImageFormat::Svg,
                 scale: None,
+                repair: None,
             }))
             .await
             .unwrap();
@@ -2988,6 +3034,7 @@ mod tests {
                 allow_links: Some(true),
                 format: ImageFormat::Svg,
                 scale: None,
+                repair: None,
             }))
             .await
             .unwrap();
@@ -3013,6 +3060,7 @@ mod tests {
                 scale: None,
                 compact: None,
                 sketch: None,
+                repair: None,
             }))
             .await
             .unwrap();
@@ -3034,6 +3082,7 @@ mod tests {
                 scale: Some(2.0),
                 compact: None,
                 sketch: None,
+                repair: None,
             }))
             .await
             .unwrap();
@@ -3059,6 +3108,7 @@ mod tests {
                 scale: None,
                 compact: Some(true),
                 sketch: Some(true),
+                repair: None,
             }))
             .await
             .unwrap();
@@ -3155,7 +3205,7 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_tools_support_charts_rs_2_7_features() {
-        let server = ChartServer;
+        let server = ChartServer::default();
 
         // 1. Venn diagram renders cleanly and rejects >3 distinct sets
         let venn_opts = serde_json::from_str::<Map<String, Value>>(
@@ -3168,6 +3218,7 @@ mod tests {
                 options: venn_opts,
                 format: ImageFormat::Svg,
                 scale: None,
+                repair: None,
             }))
             .await
             .unwrap();
@@ -3223,6 +3274,7 @@ mod tests {
                     allow_links: None,
                     format: ImageFormat::Svg,
                     scale: None,
+                    repair: None,
                 }))
                 .await
                 .unwrap();
@@ -3244,7 +3296,7 @@ mod tests {
                 .any(|f| f == "pdf")
         );
 
-        let server = ChartServer;
+        let server = ChartServer::default();
 
         let assert_pdf_block = |res: &CallToolResult, expected_uri: &str| {
             assert_ne!(res.is_error, Some(true));
@@ -3278,6 +3330,7 @@ mod tests {
                 options: bar_opts.clone(),
                 format: ImageFormat::Pdf,
                 scale: None,
+                repair: None,
             }))
             .await
             .unwrap();
@@ -3289,6 +3342,7 @@ mod tests {
                 options: bar_opts,
                 format: ImageFormat::Pdf,
                 scale: Some(2.0),
+                repair: None,
             }))
             .await
             .unwrap();
@@ -3312,6 +3366,7 @@ mod tests {
                 allow_links: None,
                 format: ImageFormat::Pdf,
                 scale: None,
+                repair: None,
             }))
             .await
             .unwrap();
@@ -3330,9 +3385,230 @@ mod tests {
                 scale: None,
                 compact: None,
                 sketch: None,
+                repair: None,
             }))
             .await
             .unwrap();
         assert_pdf_block(&pdf_source, "charts://rendered/mermaid.pdf");
+    }
+
+    #[tokio::test]
+    async fn mcp_ingress_normalization_repairs_injects_cjk_and_keeps_validation_strict() {
+        use crate::config::ChartsConfig;
+
+        let cjk_env = NormalizeEnv::Fixed {
+            config: ChartsConfig {
+                default_cjk_font: String::new(),
+                default_repair: true,
+            },
+            loaded_fonts: vec![
+                "Roboto".to_string(),
+                "Noto Sans SC".to_string(),
+                "Source Han Sans SC".to_string(),
+            ],
+        };
+        let server = ChartServer::with_normalize_env(cjk_env);
+
+        // 1. validate_chart and validate_diagram remain strictly non-repairing
+        let fenced_mermaid = "```mermaid\nflowchart LR\n  开始 --> 结束\n```";
+        let val_diag = server
+            .validate_diagram(Parameters(ValidateDiagramParams {
+                language: DiagramLanguageParam::Mermaid,
+                source: fenced_mermaid.to_string(),
+                font_family: None,
+            }))
+            .await
+            .unwrap();
+        let val_diag_json: Value =
+            serde_json::from_str(val_diag.content[0].as_text().unwrap().text.as_str()).unwrap();
+        assert_eq!(val_diag_json["valid"], false);
+        assert!(
+            !val_diag_json["warnings"].as_array().unwrap().is_empty(),
+            "strict validate_diagram should report CJK font warning"
+        );
+
+        let repairable_bar = serde_json::from_str::<Map<String, Value>>(
+            r#"{"width":"120","theme":"Dark","title_text":"月度销量","x_axis_data":["一月"],"series_list":[{"name":"销量","data":["120"]}]}"#,
+        )
+        .unwrap();
+        let val_chart = server
+            .validate_chart(Parameters(ValidateChartParams {
+                chart_type: ChartType::Bar,
+                options: repairable_bar.clone(),
+            }))
+            .await
+            .unwrap();
+        let val_chart_json: Value =
+            serde_json::from_str(val_chart.content[0].as_text().unwrap().text.as_str()).unwrap();
+        assert_eq!(val_chart_json["valid"], false);
+        assert!(val_chart_json["issue_count"].as_u64().unwrap() >= 3);
+
+        // 2. render_chart repairs numeric strings + theme casing + injects CJK font and reports metadata
+        let rendered_bar = server
+            .render_chart(Parameters(RenderChartParams {
+                chart_type: ChartType::Bar,
+                options: repairable_bar.clone(),
+                format: ImageFormat::Svg,
+                scale: None,
+                repair: None,
+            }))
+            .await
+            .unwrap();
+        assert_ne!(rendered_bar.is_error, Some(true));
+        let bar_svg = rendered_bar.content[0].as_text().unwrap().text.as_str();
+        assert!(bar_svg.contains("width=\"120\""));
+        assert!(bar_svg.contains("Noto Sans SC"));
+        let bar_meta: Value =
+            serde_json::from_str(rendered_bar.content[1].as_text().unwrap().text.as_str()).unwrap();
+        assert_eq!(bar_meta["applied_fixes_count"], 3);
+        assert_eq!(bar_meta["auto_font"], "Noto Sans SC");
+        assert!(bar_meta.get("warnings").is_none());
+
+        // PNG render mentions applied fixes and auto-selected CJK font in text summary
+        let rendered_png = server
+            .render_chart(Parameters(RenderChartParams {
+                chart_type: ChartType::Bar,
+                options: repairable_bar.clone(),
+                format: ImageFormat::Png,
+                scale: Some(1.0),
+                repair: None,
+            }))
+            .await
+            .unwrap();
+        assert_ne!(rendered_png.is_error, Some(true));
+        let png_summary = rendered_png.content[1].as_text().unwrap().text.as_str();
+        assert!(png_summary.contains("Applied fixes (3):"));
+        assert!(png_summary.contains("Auto-selected CJK font: Noto Sans SC"));
+
+        // repair: Some(false) disables repair in render_chart
+        let no_repair_bar = server
+            .render_chart(Parameters(RenderChartParams {
+                chart_type: ChartType::Bar,
+                options: repairable_bar,
+                format: ImageFormat::Svg,
+                scale: None,
+                repair: Some(false),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(no_repair_bar.is_error, Some(true));
+
+        // 3. multi.child_charts CJK auto-font injection + repair
+        let multi_opts = serde_json::from_str::<Map<String, Value>>(
+            r#"{"child_charts":[{"type":"Bar","width":"200","title_text":"中文子图","x_axis_data":["甲"],"series_list":[{"name":"S","data":["120"]}]},{"type":"line","title_text":"English","x_axis_data":["A"],"series_list":[{"name":"L","data":[10]}]}]}"#,
+        )
+        .unwrap();
+        let multi_res = server
+            .render_chart(Parameters(RenderChartParams {
+                chart_type: ChartType::Multi,
+                options: multi_opts,
+                format: ImageFormat::Svg,
+                scale: None,
+                repair: None,
+            }))
+            .await
+            .unwrap();
+        assert_ne!(multi_res.is_error, Some(true));
+        let multi_svg = multi_res.content[0].as_text().unwrap().text.as_str();
+        assert!(multi_svg.contains("Noto Sans SC"));
+        let multi_meta: Value =
+            serde_json::from_str(multi_res.content[1].as_text().unwrap().text.as_str()).unwrap();
+        assert_eq!(multi_meta["auto_font"], "Noto Sans SC");
+        assert!(multi_meta["applied_fixes_count"].as_u64().unwrap() >= 3);
+
+        // 4. render_diagram strips fenced Mermaid, injects CJK font, and fails when repair=false
+        let diag_ok = server
+            .render_diagram(Parameters(RenderDiagramParams {
+                language: DiagramLanguageParam::Mermaid,
+                source: fenced_mermaid.to_string(),
+                theme: None,
+                dark_theme: None,
+                font_family: None,
+                width: None,
+                height: None,
+                title_text: None,
+                compact: None,
+                sketch: None,
+                text_as_paths: None,
+                animation: None,
+                allow_links: None,
+                format: ImageFormat::Svg,
+                scale: None,
+                repair: None,
+            }))
+            .await
+            .unwrap();
+        assert_ne!(diag_ok.is_error, Some(true));
+        let diag_svg = diag_ok.content[0].as_text().unwrap().text.as_str();
+        assert!(diag_svg.contains("Noto Sans SC"));
+        let diag_meta: Value =
+            serde_json::from_str(diag_ok.content[1].as_text().unwrap().text.as_str()).unwrap();
+        assert_eq!(diag_meta["applied_fixes_count"], 1);
+        assert_eq!(
+            diag_meta["applied_fixes"][0]["code"],
+            "strip_markdown_fence"
+        );
+        assert_eq!(diag_meta["auto_font"], "Noto Sans SC");
+
+        let diag_no_repair = server
+            .render_diagram(Parameters(RenderDiagramParams {
+                language: DiagramLanguageParam::Mermaid,
+                source: fenced_mermaid.to_string(),
+                theme: None,
+                dark_theme: None,
+                font_family: None,
+                width: None,
+                height: None,
+                title_text: None,
+                compact: None,
+                sketch: None,
+                text_as_paths: None,
+                animation: None,
+                allow_links: None,
+                format: ImageFormat::Svg,
+                scale: None,
+                repair: Some(false),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(diag_no_repair.is_error, Some(true));
+
+        // 5. Custom preferred CJK font override (CHARTS_DEFAULTCJKFONT equivalent)
+        let custom_server = ChartServer::with_normalize_env(NormalizeEnv::Fixed {
+            config: ChartsConfig {
+                default_cjk_font: "Source Han Sans SC".to_string(),
+                default_repair: true,
+            },
+            loaded_fonts: vec![
+                "Roboto".to_string(),
+                "Noto Sans SC".to_string(),
+                "Source Han Sans SC".to_string(),
+            ],
+        });
+        let custom_diag = custom_server
+            .render_diagram(Parameters(RenderDiagramParams {
+                language: DiagramLanguageParam::Mermaid,
+                source: "flowchart LR\n  中文A --> 中文B".to_string(),
+                theme: None,
+                dark_theme: None,
+                font_family: None,
+                width: None,
+                height: None,
+                title_text: None,
+                compact: None,
+                sketch: None,
+                text_as_paths: None,
+                animation: None,
+                allow_links: None,
+                format: ImageFormat::Svg,
+                scale: None,
+                repair: None,
+            }))
+            .await
+            .unwrap();
+        assert_ne!(custom_diag.is_error, Some(true));
+        let custom_meta: Value =
+            serde_json::from_str(custom_diag.content[1].as_text().unwrap().text.as_str()).unwrap();
+        assert_eq!(custom_meta["auto_font"], "Source Han Sans SC");
     }
 }

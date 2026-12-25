@@ -217,7 +217,8 @@ impl ShortLinkStore for SqlxStore {
                          VALUES (?, ?, ?, ?, ?)",
                         self.table_name
                     );
-                    let created_naive = PrimitiveDateTime::new(created_dt.date(), created_dt.time());
+                    let created_naive =
+                        PrimitiveDateTime::new(created_dt.date(), created_dt.time());
                     match sqlx::query(AssertSqlSafe(sql))
                         .bind(id)
                         .bind(&record.format)
