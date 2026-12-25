@@ -33,6 +33,7 @@ mod middleware;
 mod normalize;
 mod pro_key;
 mod raster;
+mod report;
 mod short_link;
 mod template;
 mod util;
@@ -201,6 +202,7 @@ fn load_fonts(font_path: &str) {
     }
 
     charts_rs::add_font_files(&font_files).unwrap();
+    report::register_font_files(&font_files);
     cache::bump_runtime_epoch();
 }
 #[derive(Debug, PartialEq, Eq)]

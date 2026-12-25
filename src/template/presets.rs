@@ -337,6 +337,7 @@ fn builtin_presets() -> Vec<ReportPreset> {
         preset_daily_inspection(),
         preset_sql_insight(),
         preset_billing_statement(),
+        preset_weekly_report(),
     ]
 }
 
@@ -677,6 +678,106 @@ fn preset_billing_statement() -> ReportPreset {
     }
 }
 
+fn preset_weekly_report() -> ReportPreset {
+    ReportPreset {
+        id: "weekly_report".to_string(),
+        name: "Weekly Markdown Report".to_string(),
+        description: BilingualText {
+            en: "Multi-section Markdown report preset combining prose, KPI chart, table, and page break."
+                .to_string(),
+            zh: "周度图文 Markdown 报表预设，结合文字摘要、趋势图表、明细表格与分页符输出多页 PDF 或长图。".to_string(),
+        },
+        kind: TemplateKind::Markdown,
+        variables: vec![
+            PresetVariable {
+                name: "title".to_string(),
+                var_type: "string".to_string(),
+                required: true,
+                description: BilingualText {
+                    en: "Report document title".to_string(),
+                    zh: "报表标题".to_string(),
+                },
+                default: None,
+            },
+            PresetVariable {
+                name: "period".to_string(),
+                var_type: "string".to_string(),
+                required: true,
+                description: BilingualText {
+                    en: "Reporting period".to_string(),
+                    zh: "统计周期".to_string(),
+                },
+                default: None,
+            },
+            PresetVariable {
+                name: "periods".to_string(),
+                var_type: "array<string>".to_string(),
+                required: true,
+                description: BilingualText {
+                    en: "Chart X-axis labels".to_string(),
+                    zh: "趋势图 X 轴标签".to_string(),
+                },
+                default: None,
+            },
+            PresetVariable {
+                name: "series".to_string(),
+                var_type: "array<object>".to_string(),
+                required: true,
+                description: BilingualText {
+                    en: "Chart series list".to_string(),
+                    zh: "趋势图系列数组".to_string(),
+                },
+                default: None,
+            },
+            PresetVariable {
+                name: "rows".to_string(),
+                var_type: "array<object>".to_string(),
+                required: true,
+                description: BilingualText {
+                    en: "Breakdown rows with `name` and `value`".to_string(),
+                    zh: "明细行对象数组（含 `name` 和 `value`）".to_string(),
+                },
+                default: None,
+            },
+        ],
+        sample_data: json!({
+            "title": "Weekly Service Health Report",
+            "period": "2026-W18",
+            "periods": ["Mon", "Tue", "Wed", "Thu", "Fri"],
+            "series": [{ "name": "Requests (k)", "data": [42, 48, 53, 61, 58] }],
+            "rows": [
+                { "name": "Gateway", "value": "99.98%" },
+                { "name": "Render PDF", "value": "99.95%" }
+            ]
+        }),
+        template: TemplateSpec::Markdown(
+            r#"# {{title}}
+
+Reporting window: **{{period}}**.
+
+> [!NOTE]
+> Automated weekly summary generated from live telemetry.
+
+```bar
+{"width":480,"height":240,"x_axis_data":{{$json:periods}},"series_list":{{$json:series}}}
+```
+
+---
+
+## Service Breakdown
+
+| Service | Availability |
+| --- | ---: |
+{{#each rows}}
+| {{name}} | {{value}} |
+{{/each}}
+"#
+            .to_string(),
+        ),
+        source: "builtin".to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -793,6 +894,32 @@ mod tests {
             weekly_md.template,
             TemplateSpec::Markdown("# {{title}}\n".to_string())
         );
+
+        let weekly_report = catalog.get("weekly_report").unwrap();
+        assert_eq!(weekly_report.kind, TemplateKind::Markdown);
+        let TemplateSpec::Markdown(md_tpl) = &weekly_report.template else {
+            panic!("expected markdown template");
+        };
+        let bound_md =
+            crate::template::bind_markdown_template(md_tpl, &weekly_report.sample_data).unwrap();
+        let pdf_res = crate::report::render_markdown_report(
+            &crate::report::ReportRenderRequest {
+                markdown: &bound_md,
+                title: Some("Weekly"),
+                theme: Some("light"),
+                font_family: None,
+                format: crate::controller::FormatType::Pdf,
+                quality: 0,
+                scale: 1.0,
+                repair: true,
+                watermark_text: None,
+            },
+            &crate::config::must_new_render_limits(),
+            &crate::normalize::NormalizeEnv::Runtime,
+        )
+        .unwrap();
+        assert!(pdf_res.page_count >= 2);
+        assert!(pdf_res.bytes.starts_with(b"%PDF-"));
 
         let _ = fs::remove_dir_all(&dir);
     }

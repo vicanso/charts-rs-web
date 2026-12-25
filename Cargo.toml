@@ -26,6 +26,9 @@ hex = "0.4.3"
 http-body-util = "0.1.5"
 image = "0.25.10"
 jiff = "1.1.1"
+krilla = { version = "0.8.2", default-features = false }
+krilla-svg = "0.8.1"
+krilla_usvg = { package = "usvg", version = "0.47.0", default-features = false, features = ["text"] }
 mimalloc = "3.7.3"
 mime = "0.3.18"
 num_cpus = "1.17.0"

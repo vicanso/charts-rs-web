@@ -36,6 +36,7 @@ use crate::pro_key::{
 use crate::raster::{
     encode_svg_avif, encode_svg_jpeg, encode_svg_png, encode_svg_quantized_png, encode_svg_webp,
 };
+use crate::report::{self, ReportRenderRequest};
 use crate::short_link::{CreateShortLinkOptions, ShortLinkService};
 use crate::template::{self, TemplateSpec};
 use charts_rs::RenderLimits;
@@ -136,6 +137,7 @@ fn build_router(state: ControllerState) -> Router {
         .route("/s/{id}", get(preview_short_link))
         .route("/api/sources/convert", post(convert_source_http))
         .route("/api/templates/render", post(render_template_http))
+        .route("/api/reports/render", post(render_report_http))
         .route("/api/charts/svg", post(chart_svg))
         .route("/api/charts/pdf", post(chart_pdf))
         .route("/api/charts/png", post(chart_png))
@@ -1894,48 +1896,74 @@ async fn persist_short_link_from_value(
         .unwrap_or_default()
         .to_string();
     let norm_env = state.normalize_env.clone();
-    let (persisted_value, report) = tokio::task::spawn_blocking(move || -> HttpResult<_> {
-        maps::init_builtin_maps();
-        let canonical = normalize_chart_type(&chart_type);
-        let is_source = is_source_chart_type(canonical);
-        let (target_type, target_value) = resolve_render_target(canonical, &value, &limits)?;
-        let mut normalized = target_value.into_owned();
-        let report = normalize_chart_value_env(
-            target_type,
-            &mut normalized,
-            &limits,
-            repair_override,
-            &norm_env,
-        )?;
-        let issues = charts_rs::validate_chart_json_with_limits(target_type, &normalized, &limits)?;
-        if !issues.is_empty() {
-            let messages: Vec<String> = issues
-                .into_iter()
-                .map(|issue| format!("{}: {}", issue.path, issue.message))
-                .collect();
-            return Err(HttpError {
-                message: messages[0].clone(),
-                category: "charts".to_string(),
-                code: "validation_failed".to_string(),
-                extra: Some(messages),
-                ..Default::default()
-            });
-        }
-        // Trial-render SVG (and check raster scale bounds) before persisting so created links always render.
-        let svg =
-            charts_rs::render_chart_from_value_with_limits(target_type, &normalized, &limits)?;
-        if !matches!(format, FormatType::Svg) {
-            resolve_scaled_dimensions(&svg, scale, &limits)?;
-        }
-        if is_source {
-            merge_source_normalization(&mut value, &normalized);
-        } else {
-            value = normalized;
-        }
-        Ok((value, report))
-    })
-    .await
-    .map_err(|err| HttpError::new_with_category(&err.to_string(), "render_task"))??;
+    let (persisted_value, applied_fixes, auto_font) =
+        tokio::task::spawn_blocking(move || -> HttpResult<_> {
+            maps::init_builtin_maps();
+            let canonical = normalize_chart_type(&chart_type);
+            if canonical == "markdown_report" {
+                let quality = value
+                    .get("quality")
+                    .and_then(|item| item.as_u64())
+                    .map(|q| q.min(100) as u8)
+                    .unwrap_or(0);
+                let mut report_val = value.clone();
+                if let Some(r) = repair_override
+                    && let Some(obj) = report_val.as_object_mut()
+                {
+                    obj.insert("repair".to_string(), serde_json::json!(r));
+                }
+                let rendered = report::render_markdown_report_from_value(
+                    &report_val,
+                    format,
+                    quality,
+                    scale,
+                    &limits,
+                    None,
+                    &norm_env,
+                )?;
+                return Ok((report_val, rendered.applied_fixes, rendered.auto_font));
+            }
+            let is_source = is_source_chart_type(canonical);
+            let (target_type, target_value) = resolve_render_target(canonical, &value, &limits)?;
+            let mut normalized = target_value.into_owned();
+            let report = normalize_chart_value_env(
+                target_type,
+                &mut normalized,
+                &limits,
+                repair_override,
+                &norm_env,
+            )?;
+            let issues =
+                charts_rs::validate_chart_json_with_limits(target_type, &normalized, &limits)?;
+            if !issues.is_empty() {
+                let messages: Vec<String> = issues
+                    .into_iter()
+                    .map(|issue| format!("{}: {}", issue.path, issue.message))
+                    .collect();
+                return Err(HttpError {
+                    message: messages[0].clone(),
+                    category: "charts".to_string(),
+                    code: "validation_failed".to_string(),
+                    extra: Some(messages),
+                    ..Default::default()
+                });
+            }
+            // Trial-render SVG (and check raster scale bounds) before persisting so created links always render.
+            let svg =
+                charts_rs::render_chart_from_value_with_limits(target_type, &normalized, &limits)?;
+            if !matches!(format, FormatType::Svg) {
+                resolve_scaled_dimensions(&svg, scale, &limits)?;
+            }
+            if is_source {
+                merge_source_normalization(&mut value, &normalized);
+            } else {
+                value = normalized;
+            }
+            let fixes = report.applied_fix_count();
+            Ok((value, fixes, report.auto_font))
+        })
+        .await
+        .map_err(|err| HttpError::new_with_category(&err.to_string(), "render_task"))??;
 
     let created = state
         .short_links
@@ -1972,8 +2000,8 @@ async fn persist_short_link_from_value(
         scale: created.scale,
         ttl: created.ttl,
         expires_at: created.expires_at,
-        applied_fixes: report.applied_fix_count(),
-        auto_font: report.auto_font,
+        applied_fixes,
+        auto_font,
         watermarked: created.watermarked,
         expose_meta: created.expose_meta,
         signed_read: created.require_read_sig,
@@ -2152,20 +2180,39 @@ async fn render_template_http(
         });
     }
 
-    let format = FormatType::from_str_strict(payload.format.as_deref().unwrap_or("png"))?;
+    let default_fmt = match spec {
+        TemplateSpec::Markdown(_) => "pdf",
+        TemplateSpec::ChartJson(_) => "png",
+    };
+    let format = FormatType::from_str_strict(payload.format.as_deref().unwrap_or(default_fmt))?;
 
     let mut bound = match spec {
         TemplateSpec::ChartJson(tpl) => template::bind_chart_template(&tpl, &payload.data)?,
         TemplateSpec::Markdown(md_tpl) => {
-            let _bound_md = template::bind_markdown_template(&md_tpl, &payload.data)?;
-            return Err(HttpError {
-                message: "Markdown report rendering is not yet enabled; Chart JSON templates are supported"
-                    .to_string(),
-                category: "template".to_string(),
-                code: "unsupported_template_kind".to_string(),
-                status: 400,
-                extra: None,
-            });
+            let bound_md = template::bind_markdown_template(&md_tpl, &payload.data)?;
+            let scale = match payload.scale {
+                Some(s) => validate_scale(s)?,
+                None => DEFAULT_HTTP_SCALE,
+            };
+            return execute_markdown_report_http(MarkdownReportExecParams {
+                state: &state,
+                headers: &headers,
+                tier,
+                limits,
+                markdown: bound_md,
+                title: None,
+                theme: None,
+                font_family: None,
+                format,
+                scale,
+                quality: payload.quality.unwrap_or(0).min(100),
+                repair_override: payload.repair,
+                output_mode: &output_mode,
+                ttl: payload.ttl,
+                expose_meta: payload.expose_meta,
+                signed_read: payload.signed_read.unwrap_or(false),
+            })
+            .await;
         }
     };
 
@@ -2238,6 +2285,298 @@ async fn render_template_http(
         rendered.auto_font.as_deref(),
     );
     Ok(resp)
+}
+
+#[derive(Deserialize, Default)]
+struct RenderReportQuery {
+    title: Option<String>,
+    theme: Option<String>,
+    font_family: Option<String>,
+    format: Option<String>,
+    scale: Option<f32>,
+    quality: Option<u8>,
+    repair: Option<bool>,
+    output: Option<String>,
+    ttl: Option<u64>,
+    signed_read: Option<bool>,
+    expose_meta: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct RenderReportRequest {
+    markdown: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    theme: Option<String>,
+    #[serde(default)]
+    font_family: Option<String>,
+    #[serde(default)]
+    format: Option<String>,
+    #[serde(default)]
+    scale: Option<f32>,
+    #[serde(default)]
+    quality: Option<u8>,
+    #[serde(default)]
+    repair: Option<bool>,
+    #[serde(default)]
+    output: Option<String>,
+    #[serde(default)]
+    ttl: Option<u64>,
+    #[serde(default)]
+    signed_read: Option<bool>,
+    #[serde(default)]
+    expose_meta: Option<bool>,
+}
+
+struct MarkdownReportExecParams<'a> {
+    state: &'a ControllerState,
+    headers: &'a HeaderMap,
+    tier: AuthTier,
+    limits: RenderLimits,
+    markdown: String,
+    title: Option<String>,
+    theme: Option<String>,
+    font_family: Option<String>,
+    format: FormatType,
+    scale: f32,
+    quality: u8,
+    repair_override: Option<bool>,
+    output_mode: &'a str,
+    ttl: Option<u64>,
+    expose_meta: Option<bool>,
+    signed_read: bool,
+}
+
+async fn execute_markdown_report_http(
+    params: MarkdownReportExecParams<'_>,
+) -> HttpResult<Response> {
+    let MarkdownReportExecParams {
+        state,
+        headers,
+        tier,
+        limits,
+        markdown,
+        title,
+        theme,
+        font_family,
+        format,
+        scale,
+        quality,
+        repair_override,
+        output_mode,
+        ttl,
+        expose_meta,
+        signed_read,
+    } = params;
+
+    if output_mode == "short_link" {
+        let mut obj = serde_json::Map::new();
+        obj.insert("type".to_string(), serde_json::json!("markdown_report"));
+        obj.insert("markdown".to_string(), serde_json::Value::String(markdown));
+        if let Some(t) = title
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            obj.insert("title".to_string(), serde_json::Value::String(t));
+        }
+        if let Some(th) = theme
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            obj.insert("theme".to_string(), serde_json::Value::String(th));
+        }
+        if let Some(ff) = font_family
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            obj.insert("font_family".to_string(), serde_json::Value::String(ff));
+        }
+        if let Some(r) = repair_override {
+            obj.insert("repair".to_string(), serde_json::json!(r));
+        }
+        obj.insert("quality".to_string(), serde_json::json!(quality.min(100)));
+
+        let created = persist_short_link_from_value(PersistShortLinkParams {
+            state,
+            headers,
+            tier,
+            value: serde_json::Value::Object(obj),
+            format,
+            scale,
+            limits,
+            repair_override,
+            ttl,
+            expose_meta,
+            signed_read,
+        })
+        .await?;
+        return Ok(Json(created).into_response());
+    }
+
+    let watermark_text = effective_watermark_text(&state.watermark, &tier);
+    let norm_env = state.normalize_env.clone();
+    let repair = repair_override.unwrap_or_else(|| norm_env.config().default_repair);
+    let rendered = tokio::task::spawn_blocking(move || {
+        report::render_markdown_report(
+            &ReportRenderRequest {
+                markdown: &markdown,
+                title: title.as_deref(),
+                theme: theme.as_deref(),
+                font_family: font_family.as_deref(),
+                format,
+                quality: quality.min(100),
+                scale,
+                repair,
+                watermark_text: watermark_text.as_deref(),
+            },
+            &limits,
+            &norm_env,
+        )
+    })
+    .await
+    .map_err(|err| HttpError::new_with_category(&err.to_string(), "render_task"))??;
+
+    let mut resp = (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static(format.mime()),
+        )],
+        rendered.bytes,
+    )
+        .into_response();
+    append_normalization_headers(
+        resp.headers_mut(),
+        rendered.applied_fixes,
+        rendered.auto_font.as_deref(),
+    );
+    if matches!(format, FormatType::Pdf)
+        && let Ok(val) = HeaderValue::from_str(&rendered.page_count.to_string())
+    {
+        resp.headers_mut()
+            .insert(HeaderName::from_static("x-charts-page-count"), val);
+    }
+    Ok(resp)
+}
+
+async fn render_report_http(
+    State(state): State<ControllerState>,
+    Query(query): Query<RenderReportQuery>,
+    headers: HeaderMap,
+    req: Request<Body>,
+) -> HttpResult<Response> {
+    let tier = req
+        .extensions()
+        .get::<AuthTier>()
+        .cloned()
+        .unwrap_or(AuthTier::Free);
+    let limits = render_limits_for_tier(&tier, state.pro_keys.config());
+    let is_raw_markdown = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            let lower = ct.to_ascii_lowercase();
+            lower.starts_with("text/markdown") || lower.starts_with("text/plain")
+        });
+    let buf =
+        read_http_body_with_limit(req, limits.max_json_bytes, "report", "Report payload").await?;
+
+    let (
+        markdown,
+        title,
+        theme,
+        font_family,
+        format_raw,
+        scale_opt,
+        quality,
+        repair_override,
+        output_raw,
+        ttl,
+        signed_read,
+        expose_meta,
+    ) = if is_raw_markdown {
+        let md = std::string::String::from_utf8(buf.to_vec()).map_err(|err| HttpError {
+            message: format!("invalid UTF-8 markdown payload: {err}"),
+            category: "report".to_string(),
+            code: "invalid_utf8".to_string(),
+            status: 400,
+            extra: None,
+        })?;
+        (
+            md,
+            query.title,
+            query.theme,
+            query.font_family,
+            query.format,
+            query.scale,
+            query.quality.unwrap_or(0),
+            query.repair,
+            query.output,
+            query.ttl,
+            query.signed_read.unwrap_or(false),
+            query.expose_meta,
+        )
+    } else {
+        let payload: RenderReportRequest = serde_json::from_slice(&buf)?;
+        (
+            payload.markdown,
+            payload.title.or(query.title),
+            payload.theme.or(query.theme),
+            payload.font_family.or(query.font_family),
+            payload.format.or(query.format),
+            payload.scale.or(query.scale),
+            payload.quality.or(query.quality).unwrap_or(0),
+            payload.repair.or(query.repair),
+            payload.output.or(query.output),
+            payload.ttl.or(query.ttl),
+            payload.signed_read.or(query.signed_read).unwrap_or(false),
+            payload.expose_meta.or(query.expose_meta),
+        )
+    };
+
+    let output_mode = output_raw
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("binary")
+        .to_ascii_lowercase();
+    if output_mode != "binary" && output_mode != "short_link" {
+        return Err(HttpError {
+            message: format!(
+                "unsupported output `{output_mode}`; expected `binary` or `short_link`"
+            ),
+            category: "report".to_string(),
+            code: "invalid_output".to_string(),
+            status: 400,
+            extra: None,
+        });
+    }
+
+    let format = FormatType::from_str_strict(format_raw.as_deref().unwrap_or("pdf"))?;
+    let scale = match scale_opt {
+        Some(s) => validate_scale(s)?,
+        None => DEFAULT_HTTP_SCALE,
+    };
+
+    execute_markdown_report_http(MarkdownReportExecParams {
+        state: &state,
+        headers: &headers,
+        tier,
+        limits,
+        markdown,
+        title,
+        theme,
+        font_family,
+        format,
+        scale,
+        quality,
+        repair_override,
+        output_mode: &output_mode,
+        ttl,
+        expose_meta,
+        signed_read,
+    })
+    .await
 }
 
 async fn create_signed_url(
@@ -2555,6 +2894,7 @@ async fn preview_short_link(
     }
 
     let pro_max_json_bytes = state.pro_keys.config().pro_max_json_bytes;
+    let norm_env = state.normalize_env.clone();
     let render_fn = move || {
         let mut limits = must_new_render_limits();
         limits.max_json_bytes = limits.max_json_bytes.max(pro_max_json_bytes);
@@ -2569,6 +2909,18 @@ async fn preview_short_link(
             .and_then(|item| item.as_u64())
             .map(|q| q.min(100) as u8)
             .unwrap_or(0);
+        if chart_type == "markdown_report" {
+            return report::render_markdown_report_from_value(
+                &record.options,
+                format,
+                quality,
+                scale,
+                &limits,
+                watermark_text.as_deref(),
+                &norm_env,
+            )
+            .map(|res| res.bytes);
+        }
         render_chart_value_with_watermark(
             chart_type,
             &record.options,
@@ -7063,6 +7415,7 @@ mod tests {
         let pro_sl_id = pro_sl["id"].as_str().unwrap();
 
         let pro_sl_png = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri(format!("/s/{pro_sl_id}.png"))
@@ -7078,5 +7431,390 @@ mod tests {
             .to_bytes();
         assert!(pro_sl_png.starts_with(b"\x89PNG"));
         assert_ne!(signed_free_png, pro_sl_png);
+    }
+
+    #[tokio::test]
+    async fn markdown_report_endpoints_pdf_tall_cards_templates_and_short_links_end_to_end() {
+        use crate::config::{ChartsConfig, ProKeyConfig, ShortLinkConfig, WatermarkConfig};
+        use crate::pro_key::ProKeyService;
+        use crate::short_link::{MemoryStore, ShortLinkStore};
+        use tower::ServiceExt;
+
+        let pro_keys = Arc::new(ProKeyService::new_memory(ProKeyConfig {
+            master_secret: "f6-report-master".to_string(),
+            free_rpm: 0,
+            pro_rpm: 0,
+            ..Default::default()
+        }));
+        let store: Arc<dyn ShortLinkStore> = Arc::new(MemoryStore::new(64));
+        let short_links = Arc::new(ShortLinkService::new(store, ShortLinkConfig::default()));
+        let app = new_router_with_all(
+            short_links,
+            pro_keys.clone(),
+            NormalizeEnv::Fixed {
+                config: ChartsConfig::default(),
+                loaded_fonts: vec!["Roboto".to_string(), "Noto Sans SC".to_string()],
+            },
+            WatermarkConfig {
+                enabled: true,
+                text: "vicanso".to_string(),
+            },
+        );
+        let pro = pro_keys
+            .issue(Some("rep_pro"), "Rep Pro", 30)
+            .await
+            .unwrap();
+
+        let report_md = r#"# 季度研发运维报告
+
+核心总结：**稳定运行**，*延迟可控*，`P99 < 45ms`。
+
+> [!IMPORTANT]
+> 本季度全部服务满足 SLA 指标。
+
+```bar
+{"width":420,"height":240,"x_axis_data":["一月","二月","三月"],"series_list":[{"name":"请求量","data":[120,180,240]}]}
+```
+
+| 服务 | 状态 | 延迟 |
+| --- | :---: | ---: |
+| gateway | OK | 12ms |
+| report | OK | 35ms |
+
+---
+
+## 系统拓扑
+
+```mermaid
+flowchart LR
+  User --> API --> Engine
+```
+"#;
+
+        // 1. Multi-page PDF Free vs Pro watermark
+        let free_pdf_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/reports/render")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "markdown": report_md,
+                            "title": "Q2 Ops Report",
+                            "format": "pdf"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(free_pdf_res.status(), StatusCode::OK);
+        assert_eq!(
+            free_pdf_res.headers().get(header::CONTENT_TYPE).unwrap(),
+            mime::APPLICATION_PDF.as_ref()
+        );
+        assert_eq!(
+            free_pdf_res.headers().get("x-charts-auto-font").unwrap(),
+            "Noto Sans SC"
+        );
+        let free_pages: usize = free_pdf_res
+            .headers()
+            .get("x-charts-page-count")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(free_pages >= 2);
+        let free_pdf = free_pdf_res.into_body().collect().await.unwrap().to_bytes();
+        assert!(free_pdf.starts_with(b"%PDF-"));
+        assert!(
+            free_pdf
+                .windows(b"/Type /Page\n".len())
+                .filter(|w| *w == b"/Type /Page\n")
+                .count()
+                >= 2
+                || free_pdf
+                    .windows(b"/Type /Page ".len())
+                    .filter(|w| *w == b"/Type /Page ")
+                    .count()
+                    >= 2
+                || free_pdf
+                    .windows(b"/Count 2".len())
+                    .any(|w| w == b"/Count 2")
+        );
+
+        let pro_pdf_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/reports/render")
+                    .header("X-Pro-Key", pro.pro_key.as_str())
+                    .body(Body::from(
+                        serde_json::json!({
+                            "markdown": report_md,
+                            "title": "Q2 Ops Report",
+                            "format": "pdf"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pro_pdf_res.status(), StatusCode::OK);
+        let pro_pdf = pro_pdf_res.into_body().collect().await.unwrap().to_bytes();
+        assert!(pro_pdf.starts_with(b"%PDF-"));
+        assert_ne!(free_pdf, pro_pdf);
+
+        // 2. Continuous tall card PNG & SVG (raw text/markdown Content-Type supported)
+        let free_svg_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/reports/render?format=svg&title=RawCard")
+                    .header(header::CONTENT_TYPE, "text/markdown; charset=utf-8")
+                    .body(Body::from(report_md))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(free_svg_res.status(), StatusCode::OK);
+        let free_svg = String::from_utf8(
+            free_svg_res
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(free_svg.contains("class=\"charts-wm\""));
+        assert!(free_svg.contains("id=\"rep_c0\""));
+        assert!(free_svg.contains("id=\"rep_c1\""));
+        assert!(free_svg.contains("id=\"rep_c2\""));
+
+        let free_png = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/reports/render?format=png")
+                    .header(header::CONTENT_TYPE, "text/markdown")
+                    .body(Body::from(report_md))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let pro_png = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/reports/render?format=png")
+                    .header(header::CONTENT_TYPE, "text/markdown")
+                    .header("X-Pro-Key", pro.pro_key.as_str())
+                    .body(Body::from(report_md))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        assert!(free_png.starts_with(b"\x89PNG"));
+        assert!(pro_png.starts_with(b"\x89PNG"));
+        assert_ne!(free_png, pro_png);
+
+        // 3. Raw HTML rejected with 400 unsupported_report_syntax & 1-based line number
+        let bad_html_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/reports/render")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "markdown": "# Ok\n\nStill ok\n<div id=\"bad\">nope</div>\n"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_html_res.status(), StatusCode::BAD_REQUEST);
+        let bad_html_json: serde_json::Value =
+            serde_json::from_slice(&bad_html_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(bad_html_json["code"], "unsupported_report_syntax");
+        assert!(
+            bad_html_json["message"]
+                .as_str()
+                .unwrap()
+                .contains("line 4")
+        );
+
+        // 4. Exceeding max charts (> 24) returns 400 limit_exceeded
+        let mut too_many_charts = String::from("# Overflow\n\n");
+        for i in 0..25 {
+            too_many_charts.push_str(&format!(
+                "```mermaid\nflowchart LR\n  A{i} --> B{i}\n```\n\n"
+            ));
+        }
+        let limit_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/reports/render")
+                    .body(Body::from(
+                        serde_json::json!({ "markdown": too_many_charts }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(limit_res.status(), StatusCode::BAD_REQUEST);
+        let limit_json: serde_json::Value =
+            serde_json::from_slice(&limit_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(limit_json["code"], "limit_exceeded");
+
+        // 5. Short-link report creation -> /s/{id}.pdf & /s/{id}.png honor expose_meta & signed_read
+        let sl_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/reports/render")
+                    .header("X-Pro-Key", pro.pro_key.as_str())
+                    .body(Body::from(
+                        serde_json::json!({
+                            "markdown": report_md,
+                            "title": "ShortLink Report",
+                            "format": "pdf",
+                            "output": "short_link",
+                            "signed_read": true,
+                            "expose_meta": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sl_res.status(), StatusCode::OK);
+        let sl_json: serde_json::Value =
+            serde_json::from_slice(&sl_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(sl_json["watermarked"], false);
+        assert_eq!(sl_json["expose_meta"], false);
+        assert_eq!(sl_json["signed_read"], true);
+        let sl_id = sl_json["id"].as_str().unwrap();
+        let sl_q = sl_json["path"].as_str().unwrap().split_once('?').unwrap().1;
+
+        // Metadata privacy enforced for anonymous, allowed for owner
+        let meta_deny = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/charts/short-links/{sl_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(meta_deny.status(), StatusCode::FORBIDDEN);
+
+        let sl_pdf = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/s/{sl_id}.pdf?{sl_q}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sl_pdf.status(), StatusCode::OK);
+        assert!(
+            sl_pdf
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .starts_with(b"%PDF-")
+        );
+
+        let sl_png = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/s/{sl_id}.png?{sl_q}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sl_png.status(), StatusCode::OK);
+        assert!(
+            sl_png
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .starts_with(b"\x89PNG")
+        );
+
+        // 6. POST /api/templates/render with inline Markdown template -> multi-page PDF
+        let inline_md_tpl = "# {{title}}\n\n```bar\n{\"width\":380,\"height\":220,\"x_axis_data\":{{$json:x}},\"series_list\":{{$json:s}}}\n```\n\n---\n\n## Details\n\n| K | V |\n|---|---:|\n{{#each rows}}\n| {{k}} | {{v}} |\n{{/each}}\n";
+        let tpl_pdf_res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/templates/render")
+                    .header("X-Pro-Key", pro.pro_key.as_str())
+                    .body(Body::from(
+                        serde_json::json!({
+                            "template": inline_md_tpl,
+                            "data": {
+                                "title": "Template PDF Report",
+                                "x": ["A", "B"],
+                                "s": [{ "name": "Hits", "data": [10, 20] }],
+                                "rows": [{ "k": "cpu", "v": "42%" }]
+                            },
+                            "format": "pdf"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tpl_pdf_res.status(), StatusCode::OK);
+        assert!(
+            tpl_pdf_res
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .starts_with(b"%PDF-")
+        );
     }
 }
