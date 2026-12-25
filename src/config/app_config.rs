@@ -354,6 +354,33 @@ pub fn must_new_pro_key_config() -> ProKeyConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatermarkConfig {
+    pub enabled: bool,
+    pub text: String,
+}
+
+impl Default for WatermarkConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            text: "vicanso".to_string(),
+        }
+    }
+}
+
+pub fn must_new_watermark_config() -> WatermarkConfig {
+    let config = must_new_config().set_prefix("watermark");
+    let enabled = config.get_bool_value_default("enabled", true);
+    let raw_text = config.get_value_from_env_first("text");
+    let text = if raw_text.trim().is_empty() {
+        "vicanso".to_string()
+    } else {
+        raw_text.trim().to_string()
+    };
+    WatermarkConfig { enabled, text }
+}
+
 #[derive(Debug, Clone, Default)]
 #[cfg_attr(not(feature = "redis-store"), allow(dead_code))]
 pub struct RedisConfig {
@@ -439,5 +466,9 @@ mod tests {
         assert_eq!(pk_cfg.free_rpm, 60);
         assert_eq!(pk_cfg.pro_rpm, 600);
         assert_eq!(pk_cfg.pro_max_json_bytes, 4_194_304);
+
+        let wm_cfg = must_new_watermark_config();
+        assert!(wm_cfg.enabled);
+        assert_eq!(wm_cfg.text, "vicanso");
     }
 }

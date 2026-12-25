@@ -35,6 +35,7 @@ mod pro_key;
 mod raster;
 mod short_link;
 mod util;
+mod watermark;
 
 fn init_logger() {
     let mut level = Level::INFO;
@@ -85,7 +86,7 @@ async fn shutdown_signal() {
     info!("signal received, starting graceful shutdown");
 }
 
-async fn run() {
+async fn run(watermark: config::WatermarkConfig) {
     let short_links = match short_link::ShortLinkService::from_env_config().await {
         Ok(svc) => {
             info!(store = svc.backend_name(), "short-link store initialized");
@@ -115,8 +116,12 @@ async fn run() {
 
     // build our application with a route
     let app = Router::new()
-        .merge(controller::new_router_with_services(short_links, pro_keys))
-        .nest_service("/mcp", mcp::new_service())
+        .merge(controller::new_router_with_services_and_watermark(
+            short_links,
+            pro_keys,
+            watermark.clone(),
+        ))
+        .nest_service("/mcp", mcp::new_service_with_watermark(watermark))
         .layer(
             ServiceBuilder::new()
                 .layer(HandleErrorLayer::new(error::handle_error))
@@ -335,18 +340,43 @@ async fn execute_key_cli_with_service(
     }
 }
 
-fn maybe_run_cli() -> Option<i32> {
-    let args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty() {
-        return None;
+#[derive(Debug, PartialEq, Eq)]
+enum CliAction {
+    RunServer { watermark: config::WatermarkConfig },
+    Key(KeyCliCommand),
+}
+
+fn parse_startup_cli_args(
+    args: &[String],
+    mut watermark: config::WatermarkConfig,
+) -> Result<CliAction, String> {
+    if args.first().map(String::as_str) == Some("key") {
+        return parse_key_cli_command(args).map(CliAction::Key);
     }
-    let cmd = match parse_key_cli_command(&args) {
-        Ok(cmd) => cmd,
-        Err(err) => {
-            eprintln!("error: {err}");
-            return Some(2);
+
+    let mut idx = 0usize;
+    while idx < args.len() {
+        if args[idx] == "--no-watermark" {
+            watermark.enabled = false;
+            idx += 1;
+        } else if let Some(text) = take_cli_flag(args, &mut idx, "--watermark-text")? {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Err("--watermark-text must not be empty".to_string());
+            }
+            watermark.text = trimmed.to_string();
+        } else {
+            return Err(format!(
+                "unknown option `{}`; expected `--no-watermark`, `--watermark-text <text>`, or `key <issue|extend|inspect>`",
+                args[idx]
+            ));
         }
-    };
+    }
+
+    Ok(CliAction::RunServer { watermark })
+}
+
+fn run_key_cli_blocking(cmd: KeyCliCommand) -> i32 {
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -354,7 +384,7 @@ fn maybe_run_cli() -> Option<i32> {
         Ok(rt) => rt,
         Err(err) => {
             eprintln!("error: failed to initialize runtime: {err}");
-            return Some(1);
+            return 1;
         }
     };
     let output = rt.block_on(async {
@@ -364,22 +394,36 @@ fn maybe_run_cli() -> Option<i32> {
     match output {
         Ok(json) => {
             println!("{json}");
-            Some(0)
+            0
         }
         Err(err) => {
             eprintln!("error: {err}");
-            Some(1)
+            1
         }
     }
 }
 
 fn main() {
-    if let Some(exit_code) = maybe_run_cli() {
-        if exit_code != 0 {
-            std::process::exit(exit_code);
+    let args: Vec<String> = env::args().skip(1).collect();
+    let base_watermark = if args.first().map(String::as_str) == Some("key") {
+        config::WatermarkConfig::default()
+    } else {
+        config::must_new_watermark_config()
+    };
+    let watermark = match parse_startup_cli_args(&args, base_watermark) {
+        Ok(CliAction::Key(cmd)) => {
+            let exit_code = run_key_cli_blocking(cmd);
+            if exit_code != 0 {
+                std::process::exit(exit_code);
+            }
+            return;
         }
-        return;
-    }
+        Ok(CliAction::RunServer { watermark }) => watermark,
+        Err(err) => {
+            eprintln!("error: {err}");
+            std::process::exit(2);
+        }
+    };
     init_logger();
     if let Ok(font_path) = env::var("CHARTS_FONT_PATH") {
         info!(font_path, "loading fonts");
@@ -418,6 +462,8 @@ fn main() {
         families = families.join(","),
         themes = themes.join(","),
         maps = map_names.join(","),
+        watermark_enabled = watermark.enabled,
+        watermark_text = %watermark.text,
         "get charts theme, family and maps"
     );
     let num_cpus = num_cpus::get();
@@ -431,7 +477,7 @@ fn main() {
         .worker_threads(cpus)
         .build()
         .unwrap()
-        .block_on(run());
+        .block_on(run(watermark));
 }
 
 #[cfg(test)]
@@ -574,5 +620,71 @@ mod tests {
         .unwrap();
         assert_eq!(inspected_json["valid"], true);
         assert_eq!(inspected_json["key_id"], "cli_user");
+    }
+
+    #[test]
+    fn startup_cli_flags_override_watermark_and_keep_key_subcommands() {
+        let to_args =
+            |items: &[&str]| -> Vec<String> { items.iter().map(|s| (*s).to_string()).collect() };
+        let base = config::WatermarkConfig {
+            enabled: true,
+            text: "vicanso".to_string(),
+        };
+
+        // Zero-arg startup keeps base config untouched.
+        assert_eq!(
+            parse_startup_cli_args(&[], base.clone()).unwrap(),
+            CliAction::RunServer {
+                watermark: base.clone()
+            }
+        );
+
+        // --no-watermark disables watermark.
+        assert_eq!(
+            parse_startup_cli_args(&to_args(&["--no-watermark"]), base.clone()).unwrap(),
+            CliAction::RunServer {
+                watermark: config::WatermarkConfig {
+                    enabled: false,
+                    text: "vicanso".to_string(),
+                }
+            }
+        );
+
+        // --watermark-text supports both space and equals forms.
+        assert_eq!(
+            parse_startup_cli_args(&to_args(&["--watermark-text", "Acme Corp"]), base.clone())
+                .unwrap(),
+            CliAction::RunServer {
+                watermark: config::WatermarkConfig {
+                    enabled: true,
+                    text: "Acme Corp".to_string(),
+                }
+            }
+        );
+        assert_eq!(
+            parse_startup_cli_args(
+                &to_args(&["--watermark-text=Beta", "--no-watermark"]),
+                base.clone(),
+            )
+            .unwrap(),
+            CliAction::RunServer {
+                watermark: config::WatermarkConfig {
+                    enabled: false,
+                    text: "Beta".to_string(),
+                }
+            }
+        );
+
+        // Empty text or unknown flags are rejected.
+        assert!(
+            parse_startup_cli_args(&to_args(&["--watermark-text", "   "]), base.clone()).is_err()
+        );
+        assert!(parse_startup_cli_args(&to_args(&["--bogus-flag"]), base.clone()).is_err());
+
+        // Key CLI subcommands still route cleanly.
+        assert!(matches!(
+            parse_startup_cli_args(&to_args(&["key", "issue", "--days", "7"]), base).unwrap(),
+            CliAction::Key(KeyCliCommand::Issue { days: 7, .. })
+        ));
     }
 }

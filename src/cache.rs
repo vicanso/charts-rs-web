@@ -66,6 +66,7 @@ pub fn raw_request_key(
     query_scale: Option<f32>,
     repair: bool,
     preferred_cjk_font: &str,
+    watermark_text: Option<&str>,
     raw_body: &[u8],
 ) -> RenderKey {
     let fingerprint = charts_rs::render_fingerprint();
@@ -78,6 +79,16 @@ pub fn raw_request_key(
     hasher.update([format_code(format), u8::from(repair)]);
     hasher.update((preferred_cjk_font.len() as u64).to_le_bytes());
     hasher.update(preferred_cjk_font.as_bytes());
+    match watermark_text {
+        Some(text) => {
+            hasher.update([1u8]);
+            hasher.update((text.len() as u64).to_le_bytes());
+            hasher.update(text.as_bytes());
+        }
+        None => {
+            hasher.update([0u8]);
+        }
+    }
     match query_scale {
         Some(s) if !matches!(format, FormatType::Svg) => {
             hasher.update([1u8]);
@@ -330,18 +341,60 @@ mod tests {
 
     #[test]
     fn render_keys_and_etags_are_deterministic_and_svg_ignores_scale() {
-        let svg_a = raw_request_key(FormatType::Svg, None, true, "", b"sample");
-        let svg_b = raw_request_key(FormatType::Svg, Some(2.0), true, "", b"sample");
+        let svg_a = raw_request_key(FormatType::Svg, None, true, "", Some("vicanso"), b"sample");
+        let svg_b = raw_request_key(
+            FormatType::Svg,
+            Some(2.0),
+            true,
+            "",
+            Some("vicanso"),
+            b"sample",
+        );
         assert_eq!(etag_from_digest(&svg_a), etag_from_digest(&svg_b));
 
-        let svg_no_repair = raw_request_key(FormatType::Svg, None, false, "", b"sample");
+        let svg_no_watermark = raw_request_key(FormatType::Svg, None, true, "", None, b"sample");
+        assert_ne!(
+            etag_from_digest(&svg_a),
+            etag_from_digest(&svg_no_watermark)
+        );
+
+        let svg_custom_watermark =
+            raw_request_key(FormatType::Svg, None, true, "", Some("acme"), b"sample");
+        assert_ne!(
+            etag_from_digest(&svg_a),
+            etag_from_digest(&svg_custom_watermark)
+        );
+
+        let svg_no_repair =
+            raw_request_key(FormatType::Svg, None, false, "", Some("vicanso"), b"sample");
         assert_ne!(etag_from_digest(&svg_a), etag_from_digest(&svg_no_repair));
 
-        let svg_cjk_font = raw_request_key(FormatType::Svg, None, true, "Noto Sans SC", b"sample");
+        let svg_cjk_font = raw_request_key(
+            FormatType::Svg,
+            None,
+            true,
+            "Noto Sans SC",
+            Some("vicanso"),
+            b"sample",
+        );
         assert_ne!(etag_from_digest(&svg_a), etag_from_digest(&svg_cjk_font));
 
-        let png_1x = raw_request_key(FormatType::Png, Some(1.0), true, "", b"sample");
-        let png_2x = raw_request_key(FormatType::Png, Some(2.0), true, "", b"sample");
+        let png_1x = raw_request_key(
+            FormatType::Png,
+            Some(1.0),
+            true,
+            "",
+            Some("vicanso"),
+            b"sample",
+        );
+        let png_2x = raw_request_key(
+            FormatType::Png,
+            Some(2.0),
+            true,
+            "",
+            Some("vicanso"),
+            b"sample",
+        );
         assert_ne!(etag_from_digest(&png_1x), etag_from_digest(&png_2x));
 
         let link_svg_1x = short_link_key("abc123", 1_700_000_000, FormatType::Svg, 1.0);
@@ -358,8 +411,22 @@ mod tests {
             etag_from_digest(&link_png_2x)
         );
 
-        let pdf_1x = raw_request_key(FormatType::Pdf, Some(1.0), true, "", b"sample");
-        let pdf_2x = raw_request_key(FormatType::Pdf, Some(2.0), true, "", b"sample");
+        let pdf_1x = raw_request_key(
+            FormatType::Pdf,
+            Some(1.0),
+            true,
+            "",
+            Some("vicanso"),
+            b"sample",
+        );
+        let pdf_2x = raw_request_key(
+            FormatType::Pdf,
+            Some(2.0),
+            true,
+            "",
+            Some("vicanso"),
+            b"sample",
+        );
         assert_ne!(etag_from_digest(&pdf_1x), etag_from_digest(&svg_a));
         assert_ne!(etag_from_digest(&pdf_1x), etag_from_digest(&png_1x));
         assert_ne!(etag_from_digest(&pdf_1x), etag_from_digest(&pdf_2x));

@@ -40,3 +40,6 @@ proKey:
   freeRpm: "60"
   proRpm: "600"
   proMaxJsonBytes: "4194304"
+watermark:
+  enabled: "true"
+  text: "vicanso"

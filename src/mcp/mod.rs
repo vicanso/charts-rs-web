@@ -19,8 +19,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use crate::cache;
-use crate::config::must_new_mcp_config;
-use crate::config::must_new_render_limits;
+use crate::config::{
+    WatermarkConfig, must_new_mcp_config, must_new_render_limits, must_new_watermark_config,
+};
 use crate::controller::{
     DEFAULT_MCP_SCALE, FormatType, encode_svg_owned, extract_and_strip_scale, normalize_chart_type,
     validate_scale,
@@ -1451,6 +1452,7 @@ struct McpRenderOptions {
     extra_warnings: Vec<String>,
     report: NormalizationReport,
     loaded_fonts: Vec<String>,
+    watermark: WatermarkConfig,
 }
 
 async fn render_validated_options_with_metadata(
@@ -1465,6 +1467,7 @@ async fn render_validated_options_with_metadata(
         extra_warnings,
         report,
         loaded_fonts,
+        watermark,
     } = opts;
     let body_scale = match extract_and_strip_scale(&mut options) {
         Ok(s) => s,
@@ -1506,16 +1509,23 @@ async fn render_validated_options_with_metadata(
         .unwrap_or(0);
 
     let data = if matches!(format, FormatType::Svg) {
-        let svg = charts_rs::render_chart_from_value_with_limits(chart_type, &options, &limits)
+        let mut svg = charts_rs::render_chart_from_value_with_limits(chart_type, &options, &limits)
             .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        if watermark.enabled {
+            svg = crate::watermark::apply_watermark(&svg, &watermark.text);
+        }
         match encode_svg_owned(svg, format, quality, scale, &limits) {
             Ok(bytes) => bytes,
             Err(err) => return Ok(CallToolResult::error(vec![ContentBlock::text(err.message)])),
         }
     } else {
         let rendered = tokio::task::spawn_blocking(move || {
-            let svg = charts_rs::render_chart_from_value_with_limits(chart_type, &options, &limits)
-                .map_err(|e| e.to_string())?;
+            let mut svg =
+                charts_rs::render_chart_from_value_with_limits(chart_type, &options, &limits)
+                    .map_err(|e| e.to_string())?;
+            if watermark.enabled {
+                svg = crate::watermark::apply_watermark(&svg, &watermark.text);
+            }
             encode_svg_owned(svg, format, quality, scale, &limits).map_err(|e| e.message)
         })
         .await;
@@ -1757,6 +1767,7 @@ fn read_resource_value(uri: &str) -> Result<Value, ErrorData> {
 #[derive(Clone, Default)]
 pub struct ChartServer {
     normalize_env: NormalizeEnv,
+    watermark: WatermarkConfig,
 }
 
 impl std::fmt::Debug for ChartServer {
@@ -1766,9 +1777,27 @@ impl std::fmt::Debug for ChartServer {
 }
 
 impl ChartServer {
+    pub(crate) fn new(normalize_env: NormalizeEnv, watermark: WatermarkConfig) -> Self {
+        Self {
+            normalize_env,
+            watermark,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn with_normalize_env(normalize_env: NormalizeEnv) -> Self {
-        Self { normalize_env }
+        Self {
+            normalize_env,
+            watermark: WatermarkConfig::default(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_watermark(watermark: WatermarkConfig) -> Self {
+        Self {
+            normalize_env: NormalizeEnv::Runtime,
+            watermark,
+        }
     }
 }
 
@@ -1933,6 +1962,7 @@ impl ChartServer {
                 extra_warnings: Vec::new(),
                 report,
                 loaded_fonts: loaded,
+                watermark: self.watermark.clone(),
             },
         )
         .await
@@ -2139,6 +2169,7 @@ impl ChartServer {
                 extra_warnings,
                 report,
                 loaded_fonts: loaded,
+                watermark: self.watermark.clone(),
             },
         )
         .await
@@ -2240,6 +2271,7 @@ impl ChartServer {
                 extra_warnings: Vec::new(),
                 report,
                 loaded_fonts: loaded,
+                watermark: self.watermark.clone(),
             },
         )
         .await?;
@@ -2305,14 +2337,22 @@ impl ServerHandler for ChartServer {
 }
 
 /// 创建MCP服务(Streamable HTTP)，无状态且以json响应
+#[allow(dead_code)]
 pub fn new_service() -> StreamableHttpService<ChartServer, NeverSessionManager> {
+    new_service_with_watermark(must_new_watermark_config())
+}
+
+/// 创建带指定水印配置的 MCP 服务
+pub fn new_service_with_watermark(
+    watermark: WatermarkConfig,
+) -> StreamableHttpService<ChartServer, NeverSessionManager> {
     let mcp_config = must_new_mcp_config();
     let config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
         .with_json_response(true)
         .with_allowed_hosts(mcp_config.allowed_hosts);
     StreamableHttpService::new(
-        || Ok(ChartServer::default()),
+        move || Ok(ChartServer::new(NormalizeEnv::Runtime, watermark.clone())),
         Arc::new(NeverSessionManager::default()),
         config,
     )
@@ -3610,5 +3650,122 @@ mod tests {
         let custom_meta: Value =
             serde_json::from_str(custom_diag.content[1].as_text().unwrap().text.as_str()).unwrap();
         assert_eq!(custom_meta["auto_font"], "Source Han Sans SC");
+    }
+
+    #[tokio::test]
+    async fn mcp_watermark_toggle_applies_path_badge_on_render_tools() {
+        let wm_on = ChartServer::with_watermark(WatermarkConfig {
+            enabled: true,
+            text: "vicanso".to_string(),
+        });
+        let wm_off = ChartServer::with_watermark(WatermarkConfig {
+            enabled: false,
+            text: "vicanso".to_string(),
+        });
+
+        let bar_opts = json!({
+            "x_axis_data": ["Jan", "Feb"],
+            "series_list": [{ "name": "S", "data": [10, 20] }]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let on_chart = wm_on
+            .render_chart(Parameters(RenderChartParams {
+                chart_type: ChartType::Bar,
+                options: bar_opts.clone(),
+                format: ImageFormat::Svg,
+                scale: None,
+                repair: None,
+            }))
+            .await
+            .unwrap();
+        let on_svg = on_chart.content[0].as_text().unwrap().text.as_str();
+        assert!(on_svg.contains("class=\"charts-wm\""));
+        assert!(on_svg.contains("<path "));
+        assert!(!on_svg.contains(">vicanso<"));
+
+        let off_chart = wm_off
+            .render_chart(Parameters(RenderChartParams {
+                chart_type: ChartType::Bar,
+                options: bar_opts.clone(),
+                format: ImageFormat::Svg,
+                scale: None,
+                repair: None,
+            }))
+            .await
+            .unwrap();
+        let off_svg = off_chart.content[0].as_text().unwrap().text.as_str();
+        assert!(!off_svg.contains("charts-wm"));
+
+        let on_diag = wm_on
+            .render_diagram(Parameters(RenderDiagramParams {
+                language: DiagramLanguageParam::Mermaid,
+                source: "flowchart LR\n  A --> B".to_string(),
+                theme: None,
+                dark_theme: None,
+                font_family: None,
+                width: None,
+                height: None,
+                title_text: None,
+                compact: None,
+                sketch: None,
+                text_as_paths: None,
+                animation: None,
+                allow_links: None,
+                format: ImageFormat::Svg,
+                scale: None,
+                repair: None,
+            }))
+            .await
+            .unwrap();
+        let diag_svg = on_diag.content[0].as_text().unwrap().text.as_str();
+        assert!(diag_svg.contains("class=\"charts-wm\""));
+
+        let on_src = wm_on
+            .convert_source(Parameters(ConvertSourceParams {
+                source_format: SourceFormatParam::SqlDdl,
+                input: "CREATE TABLE users (id INT PRIMARY KEY, name TEXT);".to_string(),
+                render: Some(true),
+                format: ImageFormat::Svg,
+                scale: None,
+                theme: None,
+                font_family: None,
+                title_text: None,
+                compact: None,
+                sketch: None,
+                repair: None,
+            }))
+            .await
+            .unwrap();
+        let src_svg = on_src.content[0].as_text().unwrap().text.as_str();
+        assert!(src_svg.contains("class=\"charts-wm\""));
+
+        let on_png = wm_on
+            .render_chart(Parameters(RenderChartParams {
+                chart_type: ChartType::Bar,
+                options: bar_opts.clone(),
+                format: ImageFormat::Png,
+                scale: Some(1.0),
+                repair: None,
+            }))
+            .await
+            .unwrap();
+        assert_ne!(on_png.is_error, Some(true));
+        let off_png = wm_off
+            .render_chart(Parameters(RenderChartParams {
+                chart_type: ChartType::Bar,
+                options: bar_opts,
+                format: ImageFormat::Png,
+                scale: Some(1.0),
+                repair: None,
+            }))
+            .await
+            .unwrap();
+        assert_ne!(off_png.is_error, Some(true));
+        assert_ne!(
+            on_png.content[0].as_image().unwrap().data,
+            off_png.content[0].as_image().unwrap().data
+        );
     }
 }

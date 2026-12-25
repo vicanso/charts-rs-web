@@ -1,7 +1,7 @@
 use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, Extension, Path, Query, State};
 use axum::http::{
-    Extensions, HeaderMap, HeaderName, HeaderValue, Request, StatusCode, Uri, header,
+    Extensions, HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Uri, header,
 };
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
@@ -18,7 +18,10 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 
 use crate::cache::{self, CachedHttpPayload};
-use crate::config::{ProKeyConfig, must_new_pro_key_config, must_new_render_limits};
+use crate::config::{
+    ProKeyConfig, WatermarkConfig, must_new_pro_key_config, must_new_render_limits,
+    must_new_watermark_config,
+};
 use crate::dist::get_static_response;
 use crate::error::{HttpError, HttpResult};
 use crate::examples;
@@ -26,8 +29,9 @@ use crate::llms;
 use crate::maps;
 use crate::normalize::{NormalizeEnv, collect_font_warnings_with_fonts, normalize_chart_value_env};
 use crate::pro_key::{
-    AuthTier, ProKeyService, RateLimitDecision, RateLimiter, WebhookAction, constant_time_eq,
-    parse_sponsor_webhook, verify_webhook_signature,
+    AuthTier, ProKeyAuthError, ProKeyService, RateLimitDecision, RateLimiter, WebhookAction,
+    constant_time_eq, parse_sponsor_webhook, sign_url_hmac, verify_signed_url_hmac,
+    verify_webhook_signature,
 };
 use crate::raster::{
     encode_svg_avif, encode_svg_jpeg, encode_svg_png, encode_svg_quantized_png, encode_svg_webp,
@@ -51,6 +55,7 @@ struct ControllerState {
     pro_keys: Arc<ProKeyService>,
     rate_limiter: Arc<RateLimiter>,
     normalize_env: NormalizeEnv,
+    watermark: WatermarkConfig,
 }
 
 #[allow(dead_code)]
@@ -59,15 +64,25 @@ pub fn new_router_with_short_links(short_links: Arc<ShortLinkService>) -> Router
     new_router_with_services(short_links, pro_keys)
 }
 
+#[allow(dead_code)]
 pub fn new_router_with_services(
     short_links: Arc<ShortLinkService>,
     pro_keys: Arc<ProKeyService>,
+) -> Router {
+    new_router_with_services_and_watermark(short_links, pro_keys, must_new_watermark_config())
+}
+
+pub fn new_router_with_services_and_watermark(
+    short_links: Arc<ShortLinkService>,
+    pro_keys: Arc<ProKeyService>,
+    watermark: WatermarkConfig,
 ) -> Router {
     build_router(ControllerState {
         short_links,
         pro_keys,
         rate_limiter: Arc::new(RateLimiter::default()),
         normalize_env: NormalizeEnv::Runtime,
+        watermark,
     })
 }
 
@@ -86,11 +101,27 @@ pub(crate) fn new_router_with_services_and_env(
     pro_keys: Arc<ProKeyService>,
     normalize_env: NormalizeEnv,
 ) -> Router {
+    new_router_with_all(
+        short_links,
+        pro_keys,
+        normalize_env,
+        must_new_watermark_config(),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn new_router_with_all(
+    short_links: Arc<ShortLinkService>,
+    pro_keys: Arc<ProKeyService>,
+    normalize_env: NormalizeEnv,
+    watermark: WatermarkConfig,
+) -> Router {
     build_router(ControllerState {
         short_links,
         pro_keys,
         rate_limiter: Arc::new(RateLimiter::default()),
         normalize_env,
+        watermark,
     })
 }
 
@@ -99,6 +130,7 @@ fn build_router(state: ControllerState) -> Router {
         .route("/api/charts", get(preview))
         .route("/api/charts/validate", post(validate_chart_http))
         .route("/api/charts/short-links", post(create_short_link))
+        .route("/api/charts/signed-url", post(create_signed_url))
         .route("/api/charts/short-links/{id}", get(get_short_link_meta))
         .route("/s/{id}", get(preview_short_link))
         .route("/api/sources/convert", post(convert_source_http))
@@ -185,18 +217,188 @@ fn render_limits_for_tier(tier: &AuthTier, pro_cfg: &ProKeyConfig) -> RenderLimi
     limits
 }
 
+#[derive(Clone, Copy)]
+struct SignedUrlExpiry(pub i64);
+
+#[derive(Deserialize, Default)]
+struct SignedUrlQueryProbe {
+    opts: Option<String>,
+    format: Option<String>,
+    scale: Option<String>,
+    repair: Option<String>,
+    pk: Option<String>,
+    exp: Option<String>,
+    sig: Option<String>,
+}
+
+fn signed_url_error(message: &str, code: &str, status: u16) -> HttpError {
+    HttpError {
+        message: message.to_string(),
+        category: "auth".to_string(),
+        code: code.to_string(),
+        status,
+        extra: None,
+    }
+}
+
+fn effective_watermark_text(watermark: &WatermarkConfig, tier: &AuthTier) -> Option<String> {
+    if tier.is_pro() || !watermark.enabled {
+        return None;
+    }
+    let trimmed = watermark.text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+async fn authenticate_signed_url_request(
+    state: &ControllerState,
+    method: &Method,
+    uri: &Uri,
+) -> Result<Option<(AuthTier, i64)>, HttpError> {
+    if method != Method::GET || uri.path() != "/api/charts" {
+        return Ok(None);
+    }
+
+    let probe = match Query::<SignedUrlQueryProbe>::try_from_uri(uri) {
+        Ok(Query(probe)) => probe,
+        Err(_) => {
+            let has_sig_param = uri.query().is_some_and(|q| {
+                q.split('&').any(|pair| {
+                    let key = pair.split_once('=').map(|(k, _)| k).unwrap_or(pair);
+                    matches!(key, "pk" | "exp" | "sig")
+                })
+            });
+            if has_sig_param {
+                return Err(signed_url_error(
+                    "malformed signed URL query parameters",
+                    "invalid_signature",
+                    401,
+                ));
+            }
+            return Ok(None);
+        }
+    };
+
+    if probe.pk.is_none() && probe.exp.is_none() && probe.sig.is_none() {
+        return Ok(None);
+    }
+
+    let pk = probe
+        .pk
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| signed_url_error("missing `pk` in signed URL", "invalid_signature", 401))?;
+    let raw_exp = probe
+        .exp
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| signed_url_error("missing `exp` in signed URL", "invalid_signature", 401))?;
+    let exp: i64 = raw_exp.parse().map_err(|_| {
+        signed_url_error(
+            "invalid `exp` timestamp in signed URL",
+            "invalid_signature",
+            401,
+        )
+    })?;
+    let sig = probe
+        .sig
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| signed_url_error("missing `sig` in signed URL", "invalid_signature", 401))?;
+    let opts = probe.opts.as_deref().ok_or_else(|| {
+        signed_url_error("missing `opts` in signed URL", "invalid_signature", 401)
+    })?;
+
+    let format = match probe.format.as_deref() {
+        Some(raw) => FormatType::from_str_strict(raw).map_err(|_| {
+            signed_url_error("invalid `format` in signed URL", "invalid_signature", 401)
+        })?,
+        None => FormatType::Svg,
+    };
+    let scale = match probe.scale.as_deref() {
+        Some(raw) => raw.trim().parse::<f32>().map_err(|_| {
+            signed_url_error("invalid `scale` in signed URL", "invalid_signature", 401)
+        })?,
+        None => DEFAULT_HTTP_SCALE,
+    };
+    let repair = match probe.repair.as_deref() {
+        Some(raw) => raw.trim().parse::<bool>().map_err(|_| {
+            signed_url_error("invalid `repair` in signed URL", "invalid_signature", 401)
+        })?,
+        None => state.normalize_env.config().default_repair,
+    };
+
+    let (signing_secret, key_expires_at) = match state.pro_keys.active_signing_secret(pk).await {
+        Ok(res) => res,
+        Err(ProKeyAuthError::Expired) => {
+            return Err(signed_url_error(
+                "signing Pro Key has expired",
+                "expired_signature",
+                401,
+            ));
+        }
+        Err(ProKeyAuthError::Invalid(_)) => {
+            return Err(signed_url_error(
+                "invalid or revoked signing Pro Key",
+                "invalid_signature",
+                401,
+            ));
+        }
+        Err(err @ ProKeyAuthError::Backend(_)) => return Err(HttpError::from(err)),
+    };
+
+    if !verify_signed_url_hmac(
+        &signing_secret,
+        sig,
+        opts,
+        format.as_str(),
+        scale,
+        repair,
+        exp,
+    ) {
+        return Err(signed_url_error(
+            "invalid signed URL signature",
+            "invalid_signature",
+            401,
+        ));
+    }
+
+    let now = Timestamp::now().as_second();
+    if now >= exp || key_expires_at.is_some_and(|key_exp| now >= key_exp) {
+        return Err(signed_url_error(
+            "signed URL has expired",
+            "expired_signature",
+            401,
+        ));
+    }
+
+    Ok(Some((
+        AuthTier::Pro {
+            key_id: pk.to_string(),
+        },
+        exp,
+    )))
+}
+
 async fn pro_auth_and_rate_limit(
     State(state): State<ControllerState>,
     mut req: Request<Body>,
     next: Next,
 ) -> Response {
-    let tier = match extract_pro_key_from_request(req.headers(), req.uri()) {
-        None => AuthTier::Free,
-        Some(raw_key) => match state.pro_keys.authenticate(&raw_key).await {
-            Ok(tier) => tier,
-            Err(err) => return HttpError::from(err).into_response(),
-        },
-    };
+    let (tier, signed_exp) =
+        match authenticate_signed_url_request(&state, req.method(), req.uri()).await {
+            Ok(Some((tier, exp))) => (tier, Some(exp)),
+            Ok(None) => match extract_pro_key_from_request(req.headers(), req.uri()) {
+                None => (AuthTier::Free, None),
+                Some(raw_key) => match state.pro_keys.authenticate(&raw_key).await {
+                    Ok(tier) => (tier, None),
+                    Err(err) => return HttpError::from(err).into_response(),
+                },
+            },
+            Err(err) => return err.into_response(),
+        };
 
     let (bucket_key, rpm) = match &tier {
         AuthTier::Pro { key_id } => (format!("key:{key_id}"), state.pro_keys.config().pro_rpm),
@@ -224,6 +426,9 @@ async fn pro_auth_and_rate_limit(
     }
 
     req.extensions_mut().insert(tier);
+    if let Some(exp) = signed_exp {
+        req.extensions_mut().insert(SignedUrlExpiry(exp));
+    }
     next.run(req).await
 }
 
@@ -266,6 +471,7 @@ fn append_normalization_headers(
 async fn preview(
     State(state): State<ControllerState>,
     tier: Option<Extension<AuthTier>>,
+    signed_exp: Option<Extension<SignedUrlExpiry>>,
     headers: HeaderMap,
     Query(params): Query<PrevieParams>,
 ) -> HttpResult<Response> {
@@ -290,14 +496,25 @@ async fn preview(
     validate_render_input_with_limits(&raw_bytes, params.scale, &limits)?;
     let cfg = state.normalize_env.config();
     let repair = params.repair.unwrap_or(cfg.default_repair);
+    let watermark_text = effective_watermark_text(&state.watermark, &tier);
     let etag = cache::etag_from_digest(&cache::raw_request_key(
         format,
         params.scale,
         repair,
         &cfg.default_cjk_font,
+        watermark_text.as_deref(),
         &raw_bytes,
     ));
-    let cache_control = HeaderValue::from_static("public, max-age=3600, s-maxage=86400");
+    let cache_control = match signed_exp {
+        Some(Extension(SignedUrlExpiry(exp))) => {
+            let remaining = (exp - Timestamp::now().as_second()).clamp(1, 86_400);
+            HeaderValue::from_str(&format!(
+                "public, max-age={remaining}, s-maxage={remaining}"
+            ))
+            .unwrap_or_else(|_| HeaderValue::from_static("public, max-age=60"))
+        }
+        None => HeaderValue::from_static("public, max-age=3600, s-maxage=86400"),
+    };
     if cache::matches_if_none_match(&headers, &etag) {
         return Ok((
             StatusCode::NOT_MODIFIED,
@@ -311,6 +528,7 @@ async fn preview(
         params.scale,
         limits,
         Some(repair),
+        watermark_text,
         state.normalize_env,
     )
     .await?;
@@ -807,6 +1025,7 @@ async fn render_from_bdoy(
         .cloned()
         .unwrap_or(AuthTier::Free);
     let limits = render_limits_for_tier(&tier, state.pro_keys.config());
+    let watermark_text = effective_watermark_text(&state.watermark, &tier);
     let buf =
         read_http_body_with_limit(req, limits.max_json_bytes, "charts", "JSON payload").await?;
     render_with_env(
@@ -815,6 +1034,7 @@ async fn render_from_bdoy(
         query.scale,
         limits,
         query.repair,
+        watermark_text,
         state.normalize_env,
     )
     .await
@@ -1026,6 +1246,7 @@ struct RenderSpec<'a> {
     scale: f32,
     limits: &'a RenderLimits,
     repair_override: Option<bool>,
+    watermark_text: Option<&'a str>,
     norm_env: &'a NormalizeEnv,
 }
 
@@ -1052,8 +1273,11 @@ fn render_chart_value_with_env(
             .map(|q| q.min(100) as u8)
             .unwrap_or(0)
     });
-    let svg =
+    let mut svg =
         charts_rs::render_chart_from_value_with_limits(target_type, &normalized, spec.limits)?;
+    if let Some(wm_text) = spec.watermark_text {
+        svg = crate::watermark::apply_watermark(&svg, wm_text);
+    }
     let bytes = encode_svg_owned(svg, spec.format, quality, spec.scale, spec.limits)?;
     Ok(RenderedOutput {
         bytes,
@@ -1091,6 +1315,7 @@ async fn render_bytes_with_env(
     query_scale: Option<f32>,
     limits: RenderLimits,
     repair_override: Option<bool>,
+    watermark_text: Option<String>,
     norm_env: NormalizeEnv,
 ) -> HttpResult<RenderedOutput> {
     validate_render_input_with_limits(&params, query_scale, &limits)?;
@@ -1101,6 +1326,7 @@ async fn render_bytes_with_env(
             query_scale,
             &limits,
             repair_override,
+            watermark_text.as_deref(),
             &norm_env,
         )
     } else {
@@ -1111,6 +1337,7 @@ async fn render_bytes_with_env(
                 query_scale,
                 &limits,
                 repair_override,
+                watermark_text.as_deref(),
                 &norm_env,
             )
         })
@@ -1125,6 +1352,7 @@ async fn render_with_env(
     query_scale: Option<f32>,
     limits: RenderLimits,
     repair_override: Option<bool>,
+    watermark_text: Option<String>,
     norm_env: NormalizeEnv,
 ) -> HttpResult<Response> {
     let content_type = HeaderValue::from_static(format.mime());
@@ -1134,6 +1362,7 @@ async fn render_with_env(
         query_scale,
         limits,
         repair_override,
+        watermark_text,
         norm_env,
     )
     .await?;
@@ -1165,6 +1394,7 @@ pub fn render_chart_with_scale(
         query_scale,
         &limits,
         None,
+        None,
         &NormalizeEnv::Runtime,
     )
     .map(|out| out.bytes)
@@ -1176,6 +1406,7 @@ fn render_chart_with_options(
     query_scale: Option<f32>,
     limits: &RenderLimits,
     repair_override: Option<bool>,
+    watermark_text: Option<&str>,
     norm_env: &NormalizeEnv,
 ) -> HttpResult<RenderedOutput> {
     validate_render_input_with_limits(params, query_scale, limits)?;
@@ -1194,6 +1425,7 @@ fn render_chart_with_options(
         scale,
         limits,
         repair_override,
+        watermark_text,
         norm_env,
     };
     render_chart_value_with_env(&chart_type, &value, &spec)
@@ -1433,6 +1665,7 @@ async fn convert_source_http(
         }
         let value = serde_json::Value::Object(opts);
         let norm_env = state.normalize_env;
+        let watermark_text = effective_watermark_text(&state.watermark, &tier);
         let rendered = tokio::task::spawn_blocking(move || {
             let spec = RenderSpec {
                 format: out_format,
@@ -1440,6 +1673,7 @@ async fn convert_source_http(
                 scale,
                 limits: &limits,
                 repair_override: repair_opt,
+                watermark_text: watermark_text.as_deref(),
                 norm_env: &norm_env,
             };
             render_chart_value_with_env(lang, &value, &spec)
@@ -1476,6 +1710,23 @@ struct CreateShortLinkQuery {
     scale: Option<f32>,
     ttl: Option<u64>,
     repair: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+struct CreateSignedUrlQuery {
+    format: Option<String>,
+    scale: Option<f32>,
+    ttl: Option<u64>,
+    repair: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct CreateSignedUrlResponse {
+    url: String,
+    path: String,
+    format: String,
+    scale: f32,
+    expires_at: i64,
 }
 
 #[derive(Deserialize, Default)]
@@ -1663,6 +1914,158 @@ async fn create_short_link(
         expires_at: created.expires_at,
         applied_fixes: report.applied_fix_count(),
         auto_font: report.auto_font,
+    }))
+}
+
+async fn create_signed_url(
+    State(state): State<ControllerState>,
+    Query(query): Query<CreateSignedUrlQuery>,
+    headers: HeaderMap,
+    req: Request<Body>,
+) -> HttpResult<Json<CreateSignedUrlResponse>> {
+    const DEFAULT_SIGNED_URL_TTL_SECS: u64 = 86_400;
+
+    let tier = req
+        .extensions()
+        .get::<AuthTier>()
+        .cloned()
+        .unwrap_or(AuthTier::Free);
+    let key_id = match &tier {
+        AuthTier::Pro { key_id } => key_id.clone(),
+        AuthTier::Free => {
+            return Err(HttpError {
+                message: "valid Pro Key required to create signed URLs".to_string(),
+                category: "auth".to_string(),
+                code: "pro_key_required".to_string(),
+                status: 401,
+                extra: None,
+            });
+        }
+    };
+
+    let format = FormatType::from_str_strict(query.format.as_deref().unwrap_or("svg"))?;
+    let ttl_secs = match query.ttl {
+        Some(0) => {
+            return Err(HttpError {
+                message: "ttl must be greater than 0".to_string(),
+                category: "signed_url".to_string(),
+                code: "invalid_ttl".to_string(),
+                status: 400,
+                extra: None,
+            });
+        }
+        Some(val) => val,
+        None => DEFAULT_SIGNED_URL_TTL_SECS,
+    };
+
+    let limits = render_limits_for_tier(&tier, state.pro_keys.config());
+    let buf =
+        read_http_body_with_limit(req, limits.max_json_bytes, "charts", "JSON payload").await?;
+    let json = std::string::String::from_utf8_lossy(&buf);
+    let mut value: serde_json::Value = serde_json::from_str(&json)?;
+    let body_scale = extract_and_strip_scale(&mut value)?;
+    let scale = match query.scale {
+        Some(q) => validate_scale(q)?,
+        None => body_scale.unwrap_or(DEFAULT_HTTP_SCALE),
+    };
+
+    let repair = query
+        .repair
+        .unwrap_or(state.normalize_env.config().default_repair);
+    let chart_type = value
+        .get("type")
+        .and_then(|item| item.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let norm_env = state.normalize_env;
+    let limits_for_render = limits.clone();
+    let canonical_value = tokio::task::spawn_blocking(move || -> HttpResult<serde_json::Value> {
+        maps::init_builtin_maps();
+        let canonical = normalize_chart_type(&chart_type);
+        let (target_type, target_value) =
+            resolve_render_target(canonical, &value, &limits_for_render)?;
+        let mut normalized = target_value.into_owned();
+        normalize_chart_value_env(
+            target_type,
+            &mut normalized,
+            &limits_for_render,
+            Some(repair),
+            &norm_env,
+        )?;
+        let issues = charts_rs::validate_chart_json_with_limits(
+            target_type,
+            &normalized,
+            &limits_for_render,
+        )?;
+        if !issues.is_empty() {
+            let messages: Vec<String> = issues
+                .into_iter()
+                .map(|issue| format!("{}: {}", issue.path, issue.message))
+                .collect();
+            return Err(HttpError {
+                message: messages[0].clone(),
+                category: "charts".to_string(),
+                code: "validation_failed".to_string(),
+                extra: Some(messages),
+                ..Default::default()
+            });
+        }
+        let svg = charts_rs::render_chart_from_value_with_limits(
+            target_type,
+            &normalized,
+            &limits_for_render,
+        )?;
+        if !matches!(format, FormatType::Svg) {
+            resolve_scaled_dimensions(&svg, scale, &limits_for_render)?;
+        }
+        Ok(normalized)
+    })
+    .await
+    .map_err(|err| HttpError::new_with_category(&err.to_string(), "render_task"))??;
+
+    let canonical_opts = serde_json::to_string(&canonical_value)?;
+    validate_render_input_with_limits(canonical_opts.as_bytes(), Some(scale), &limits)?;
+
+    let (signing_secret, key_expires_at) = state.pro_keys.active_signing_secret(&key_id).await?;
+    let now = Timestamp::now().as_second();
+    let delta = i64::try_from(ttl_secs).unwrap_or(i64::MAX / 2);
+    let requested_exp = now.saturating_add(delta);
+    let expires_at = match key_expires_at {
+        Some(key_exp) => {
+            if key_exp <= now {
+                return Err(HttpError::from(ProKeyAuthError::Expired));
+            }
+            requested_exp.min(key_exp)
+        }
+        None => requested_exp,
+    };
+
+    let sig = sign_url_hmac(
+        &signing_secret,
+        &canonical_opts,
+        format.as_str(),
+        scale,
+        repair,
+        expires_at,
+    );
+    let path = format!(
+        "/api/charts?opts={}&format={}&scale={}&repair={}&pk={}&exp={}&sig={}",
+        urlencoding::encode(&canonical_opts),
+        urlencoding::encode(format.as_str()),
+        scale,
+        repair,
+        urlencoding::encode(&key_id),
+        expires_at,
+        sig,
+    );
+    let url = build_short_link_url(state.short_links.base_url(), &headers, &path);
+
+    Ok(Json(CreateSignedUrlResponse {
+        url,
+        path,
+        format: format.as_str().to_string(),
+        scale,
+        expires_at,
     }))
 }
 
@@ -4805,5 +5208,565 @@ mod tests {
         )
         .unwrap();
         assert_eq!(pro_too_large_json["code"], "limit_exceeded");
+    }
+
+    #[tokio::test]
+    async fn watermark_badge_and_signed_url_end_to_end() {
+        use crate::config::{ProKeyConfig, ShortLinkConfig, WatermarkConfig};
+        use crate::pro_key::{ProKeyService, derive_signing_secret, sign_url_hmac};
+        use crate::short_link::{MemoryStore, ShortLinkService};
+        use tower::ServiceExt;
+
+        let master = "f3-signed-url-master-secret".to_string();
+        let pro_cfg = ProKeyConfig {
+            master_secret: master.clone(),
+            static_keys: vec!["pro-static-f3".to_string()],
+            free_rpm: 0,
+            pro_rpm: 0,
+            pro_max_json_bytes: 4_194_304,
+            ..Default::default()
+        };
+        let short_links = Arc::new(ShortLinkService::new(
+            Arc::new(MemoryStore::new(64)),
+            ShortLinkConfig::default(),
+        ));
+        let pro_keys = Arc::new(ProKeyService::new_memory(pro_cfg.clone()));
+
+        let app_wm_on = new_router_with_all(
+            short_links.clone(),
+            pro_keys.clone(),
+            NormalizeEnv::Runtime,
+            WatermarkConfig {
+                enabled: true,
+                text: "vicanso".to_string(),
+            },
+        );
+        let app_wm_off = new_router_with_all(
+            short_links.clone(),
+            pro_keys.clone(),
+            NormalizeEnv::Runtime,
+            WatermarkConfig {
+                enabled: false,
+                text: "vicanso".to_string(),
+            },
+        );
+        let app_wm_custom = new_router_with_all(
+            short_links,
+            pro_keys.clone(),
+            NormalizeEnv::Runtime,
+            WatermarkConfig {
+                enabled: true,
+                text: "AcmeBI".to_string(),
+            },
+        );
+
+        let bar_json = r#"{"type":"bar","width":400,"height":300,"x_axis_data":["Mon","Tue"],"series_list":[{"name":"S","data":[10,25]}]}"#;
+
+        // 1. Free POST /api/charts/svg includes vector <path> watermark without literal >vicanso<
+        let free_svg_res = app_wm_on
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/svg")
+                    .body(Body::from(bar_json))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(free_svg_res.status(), StatusCode::OK);
+        let free_svg = String::from_utf8(
+            free_svg_res
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(free_svg.contains("<g class=\"charts-wm\""));
+        assert!(free_svg.contains("<path "));
+        assert!(!free_svg.contains(">vicanso<"));
+
+        // Watermark disabled (--no-watermark / enabled=false) omits badge
+        let off_svg_res = app_wm_off
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/svg")
+                    .body(Body::from(bar_json))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(off_svg_res.status(), StatusCode::OK);
+        let off_svg = String::from_utf8(
+            off_svg_res
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!off_svg.contains("charts-wm"));
+
+        // Custom watermark text uses outline paths, never literal >AcmeBI<
+        let custom_svg_res = app_wm_custom
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/svg")
+                    .body(Body::from(bar_json))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(custom_svg_res.status(), StatusCode::OK);
+        let custom_svg = String::from_utf8(
+            custom_svg_res
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(custom_svg.contains("class=\"charts-wm\""));
+        assert!(!custom_svg.contains(">AcmeBI<"));
+
+        // Free POST /api/sources/convert?render=svg includes watermark; Pro omits it
+        let sql_body = serde_json::json!({
+            "format": "sql_ddl",
+            "input": "CREATE TABLE items (id INT PRIMARY KEY, name TEXT);",
+            "render": "svg"
+        })
+        .to_string();
+        let free_src_res = app_wm_on
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/sources/convert")
+                    .body(Body::from(sql_body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(free_src_res.status(), StatusCode::OK);
+        let free_src_svg = String::from_utf8(
+            free_src_res
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(free_src_svg.contains("class=\"charts-wm\""));
+
+        let pro_src_res = app_wm_on
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/sources/convert")
+                    .header("X-Pro-Key", "pro-static-f3")
+                    .body(Body::from(sql_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pro_src_res.status(), StatusCode::OK);
+        let pro_src_svg = String::from_utf8(
+            pro_src_res
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!pro_src_svg.contains("charts-wm"));
+
+        // 2. Pro Key renders unwatermarked SVG/PNG/PDF; Free PNG/PDF differ from Pro PNG/PDF
+        let issued = pro_keys.issue(Some("pro_f3"), "F3 User", 2).await.unwrap();
+        let pro_key = issued.pro_key.clone();
+
+        let pro_svg_res = app_wm_on
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/svg")
+                    .header("Authorization", format!("Bearer {pro_key}"))
+                    .body(Body::from(bar_json))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pro_svg_res.status(), StatusCode::OK);
+        let pro_svg = String::from_utf8(
+            pro_svg_res
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!pro_svg.contains("charts-wm"));
+
+        let free_png = app_wm_on
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/png")
+                    .body(Body::from(bar_json))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let pro_png = app_wm_on
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/png")
+                    .header("X-Pro-Key", pro_key.as_str())
+                    .body(Body::from(bar_json))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        assert!(free_png.starts_with(b"\x89PNG"));
+        assert!(pro_png.starts_with(b"\x89PNG"));
+        assert_ne!(free_png, pro_png);
+
+        let free_pdf = app_wm_on
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/pdf")
+                    .body(Body::from(bar_json))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let pro_pdf = app_wm_on
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/pdf")
+                    .header("X-Pro-Key", pro_key.as_str())
+                    .body(Body::from(bar_json))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        assert!(free_pdf.starts_with(b"%PDF"));
+        assert!(pro_pdf.starts_with(b"%PDF"));
+        assert_ne!(free_pdf, pro_pdf);
+
+        // 3. GET /api/charts ETag reflects watermark state (Free vs Pro vs disabled)
+        let encoded_opts = urlencoding::encode(bar_json);
+        let preview_uri = format!("/api/charts?opts={encoded_opts}&format=svg");
+        let get_free = app_wm_on
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(preview_uri.as_str())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_free.status(), StatusCode::OK);
+        let etag_free = get_free.headers().get(header::ETAG).unwrap().clone();
+        let get_free_svg = String::from_utf8(
+            get_free
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(get_free_svg.contains("class=\"charts-wm\""));
+
+        let get_pro = app_wm_on
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(preview_uri.as_str())
+                    .header("X-Pro-Key", pro_key.as_str())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_pro.status(), StatusCode::OK);
+        let etag_pro = get_pro.headers().get(header::ETAG).unwrap().clone();
+        let get_pro_svg = String::from_utf8(
+            get_pro
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!get_pro_svg.contains("charts-wm"));
+        assert_ne!(etag_free, etag_pro);
+
+        let get_off = app_wm_off
+            .oneshot(
+                Request::builder()
+                    .uri(preview_uri.as_str())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_off.status(), StatusCode::OK);
+        assert_eq!(get_off.headers().get(header::ETAG).unwrap(), &etag_pro);
+
+        // 4. Stateless Signed URLs: anonymous minting rejected with 401 pro_key_required
+        let anon_sign = app_wm_on
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/signed-url")
+                    .body(Body::from(bar_json))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(anon_sign.status(), StatusCode::UNAUTHORIZED);
+        let anon_json: serde_json::Value =
+            serde_json::from_slice(&anon_sign.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(anon_json["code"], "pro_key_required");
+
+        // Pro Key mints SVG Signed URL with ttl capped by key's expires_at
+        let mint_svg = app_wm_on
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/signed-url?format=svg&ttl=999999999")
+                    .header("Host", "charts.example.com")
+                    .header("X-Pro-Key", pro_key.as_str())
+                    .body(Body::from(bar_json))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mint_svg.status(), StatusCode::OK);
+        let mint_json: serde_json::Value =
+            serde_json::from_slice(&mint_svg.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let signed_path = mint_json["path"].as_str().unwrap().to_string();
+        let signed_url = mint_json["url"].as_str().unwrap().to_string();
+        assert!(signed_url.starts_with("http://charts.example.com/api/charts?"));
+        assert_eq!(mint_json["format"], "svg");
+        assert_eq!(mint_json["scale"], 1.0);
+        assert!(mint_json["expires_at"].as_i64().unwrap() <= issued.expires_at);
+
+        // Unauthenticated GET of signed path renders clean unwatermarked SVG with CDN Cache-Control
+        let signed_get = app_wm_on
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(signed_path.as_str())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(signed_get.status(), StatusCode::OK);
+        let signed_cc = signed_get
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(signed_cc.contains("public"));
+        assert!(signed_cc.contains("s-maxage="));
+        let signed_etag = signed_get.headers().get(header::ETAG).unwrap().clone();
+        assert_ne!(signed_etag, etag_free);
+        let signed_svg = String::from_utf8(
+            signed_get
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!signed_svg.contains("charts-wm"));
+
+        // Pro Key mints PNG@2x Signed URL and fetches unwatermarked PNG matching Pro PNG@2x
+        let mint_png = app_wm_on
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/signed-url?format=png&scale=2&ttl=300")
+                    .header("X-Pro-Key", "pro-static-f3")
+                    .body(Body::from(bar_json))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mint_png.status(), StatusCode::OK);
+        let mint_png_json: serde_json::Value =
+            serde_json::from_slice(&mint_png.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(mint_png_json["format"], "png");
+        assert_eq!(mint_png_json["scale"], 2.0);
+        let signed_png_path = mint_png_json["path"].as_str().unwrap();
+        let signed_png_res = app_wm_on
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(signed_png_path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(signed_png_res.status(), StatusCode::OK);
+        let signed_png_bytes = signed_png_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let img = load(Cursor::new(&signed_png_bytes), ImageFormat::Png).unwrap();
+        assert_eq!((img.width(), img.height()), (800, 600));
+        let pro_png_2x = app_wm_on
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/png?scale=2")
+                    .header("X-Pro-Key", "pro-static-f3")
+                    .body(Body::from(bar_json))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(signed_png_bytes, pro_png_2x);
+
+        // 5. Tampered signed URL parameters rejected with 401 invalid_signature
+        let tamper_cases = [
+            signed_path.replace("format=svg", "format=png"),
+            signed_path.replace("scale=1", "scale=2"),
+            signed_path.replace("repair=true", "repair=false"),
+            signed_path.replace("Mon", "Wed"),
+        ];
+        for tampered in tamper_cases {
+            let res = app_wm_on
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(&tampered)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::UNAUTHORIZED,
+                "tampered `{tampered}` must fail"
+            );
+            let err_json: serde_json::Value =
+                serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(err_json["code"], "invalid_signature");
+        }
+
+        // Expired signature (validly signed past `exp`) rejected with 401 expired_signature
+        let secret = derive_signing_secret(&master, "pro_f3").unwrap();
+        let past_exp = jiff::Timestamp::now().as_second() - 120;
+        let expired_sig = sign_url_hmac(&secret, bar_json, "svg", 1.0, true, past_exp);
+        let expired_uri = format!(
+            "/api/charts?opts={}&format=svg&scale=1&repair=true&pk=pro_f3&exp={past_exp}&sig={expired_sig}",
+            urlencoding::encode(bar_json)
+        );
+        let expired_res = app_wm_on
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&expired_uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(expired_res.status(), StatusCode::UNAUTHORIZED);
+        let expired_json: serde_json::Value =
+            serde_json::from_slice(&expired_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(expired_json["code"], "expired_signature");
+
+        // Revoked signing key renders existing signed URL invalid immediately
+        pro_keys.revoke("pro_f3").await.unwrap();
+        let revoked_res = app_wm_on
+            .oneshot(
+                Request::builder()
+                    .uri(signed_path.as_str())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(revoked_res.status(), StatusCode::UNAUTHORIZED);
+        let revoked_json: serde_json::Value =
+            serde_json::from_slice(&revoked_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(revoked_json["code"], "invalid_signature");
     }
 }

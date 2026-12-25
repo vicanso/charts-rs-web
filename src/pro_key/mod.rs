@@ -146,6 +146,55 @@ pub fn deterministic_webhook_key_id(provider: &str, external_id: &str) -> String
     format!("sp_{}", &hex::encode(digest)[..16])
 }
 
+/// Build the canonical string signed by stateless Signed URLs (`签名直链`).
+pub fn canonical_signed_url_message(
+    opts: &str,
+    format: &str,
+    scale: f32,
+    repair: bool,
+    exp: i64,
+) -> String {
+    format!(
+        "v1\n{}\n{}\n{}\n{}\n{}",
+        format.trim().to_ascii_lowercase(),
+        scale,
+        repair,
+        exp,
+        opts
+    )
+}
+
+/// Compute hex-encoded HMAC-SHA256 signature for a stateless Signed URL.
+pub fn sign_url_hmac(
+    signing_secret: &str,
+    opts: &str,
+    format: &str,
+    scale: f32,
+    repair: bool,
+    exp: i64,
+) -> String {
+    let msg = canonical_signed_url_message(opts, format, scale, repair, exp);
+    hex::encode(hmac_sha256(signing_secret.as_bytes(), msg.as_bytes()))
+}
+
+/// Verify a stateless Signed URL hex signature in constant time.
+pub fn verify_signed_url_hmac(
+    signing_secret: &str,
+    sig_hex: &str,
+    opts: &str,
+    format: &str,
+    scale: f32,
+    repair: bool,
+    exp: i64,
+) -> bool {
+    let Ok(provided) = hex::decode(sig_hex.trim()) else {
+        return false;
+    };
+    let msg = canonical_signed_url_message(opts, format, scale, repair, exp);
+    let expected = hmac_sha256(signing_secret.as_bytes(), msg.as_bytes());
+    constant_time_eq(&provided, &expected)
+}
+
 /// Verify `X-Webhook-Signature` (raw hex or `sha256=<hex>`) against `webhook_secret` and `body`.
 pub fn verify_webhook_signature(secret: &str, signature_header: &str, body: &[u8]) -> bool {
     if secret.is_empty() {
@@ -465,6 +514,61 @@ impl ProKeyService {
             .find(|candidate| constant_time_eq(raw_key.as_bytes(), candidate.as_bytes()))?;
         let digest = Sha256::digest(matched.as_bytes());
         Some(format!("static_{}", &hex::encode(digest)[..12]))
+    }
+
+    fn is_active_static_key_id(&self, key_id: &str) -> bool {
+        self.config.static_keys.iter().any(|candidate| {
+            let digest = Sha256::digest(candidate.as_bytes());
+            let expected = format!("static_{}", &hex::encode(digest)[..12]);
+            constant_time_eq(key_id.as_bytes(), expected.as_bytes())
+        })
+    }
+
+    /// Resolve `(signing_secret, optional_key_expires_at)` for an active `key_id`
+    /// (`AuthTier::Pro { key_id }`), rejecting revoked or expired keys.
+    pub async fn active_signing_secret(
+        &self,
+        key_id: &str,
+    ) -> Result<(String, Option<i64>), ProKeyAuthError> {
+        let clean_id = key_id.trim();
+        if clean_id.is_empty() {
+            return Err(ProKeyAuthError::Invalid("invalid pro key".to_string()));
+        }
+        if self.config.master_secret.is_empty() {
+            return Err(ProKeyAuthError::Invalid(
+                "PROKEY_MASTERSECRET is not configured".to_string(),
+            ));
+        }
+
+        if self.is_active_static_key_id(clean_id) {
+            let secret = derive_signing_secret(&self.config.master_secret, clean_id)
+                .map_err(ProKeyAuthError::Invalid)?;
+            return Ok((secret, None));
+        }
+
+        let Some(record) = self
+            .store
+            .get(clean_id)
+            .await
+            .map_err(ProKeyAuthError::Backend)?
+        else {
+            return Err(ProKeyAuthError::Invalid("invalid pro key".to_string()));
+        };
+
+        if record.revoked {
+            return Err(ProKeyAuthError::Invalid(
+                "pro key has been revoked".to_string(),
+            ));
+        }
+
+        let now = Timestamp::now().as_second();
+        if now >= record.expires_at {
+            return Err(ProKeyAuthError::Expired);
+        }
+
+        let secret = derive_signing_secret(&self.config.master_secret, &record.key_id)
+            .map_err(ProKeyAuthError::Invalid)?;
+        Ok((secret, Some(record.expires_at)))
     }
 
     pub async fn authenticate(&self, raw_key: &str) -> Result<AuthTier, ProKeyAuthError> {
