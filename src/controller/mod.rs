@@ -30,13 +30,13 @@ use crate::maps;
 use crate::normalize::{NormalizeEnv, collect_font_warnings_with_fonts, normalize_chart_value_env};
 use crate::pro_key::{
     AuthTier, ProKeyAuthError, ProKeyService, RateLimitDecision, RateLimiter, WebhookAction,
-    constant_time_eq, parse_sponsor_webhook, sign_url_hmac, verify_signed_url_hmac,
-    verify_webhook_signature,
+    constant_time_eq, parse_sponsor_webhook, short_link_read_secret, sign_short_link_read_hmac,
+    sign_url_hmac, verify_short_link_read_hmac, verify_signed_url_hmac, verify_webhook_signature,
 };
 use crate::raster::{
     encode_svg_avif, encode_svg_jpeg, encode_svg_png, encode_svg_quantized_png, encode_svg_webp,
 };
-use crate::short_link::ShortLinkService;
+use crate::short_link::{CreateShortLinkOptions, ShortLinkService};
 use charts_rs::RenderLimits;
 
 #[cfg(test)]
@@ -1225,6 +1225,7 @@ pub struct RenderedOutput {
     pub auto_font: Option<String>,
 }
 
+#[allow(dead_code)]
 pub fn render_chart_value(
     chart_type: &str,
     value: &serde_json::Value,
@@ -1233,10 +1234,26 @@ pub fn render_chart_value(
     scale: f32,
     limits: &RenderLimits,
 ) -> HttpResult<Bytes> {
+    render_chart_value_with_watermark(chart_type, value, format, quality, scale, limits, None)
+}
+
+fn render_chart_value_with_watermark(
+    chart_type: &str,
+    value: &serde_json::Value,
+    format: FormatType,
+    quality: u8,
+    scale: f32,
+    limits: &RenderLimits,
+    watermark_text: Option<&str>,
+) -> HttpResult<Bytes> {
     maps::init_builtin_maps();
     let canonical = normalize_chart_type(chart_type);
     let (target_type, target_value) = resolve_render_target(canonical, value, limits)?;
-    let svg = charts_rs::render_chart_from_value_with_limits(target_type, &target_value, limits)?;
+    let mut svg =
+        charts_rs::render_chart_from_value_with_limits(target_type, &target_value, limits)?;
+    if let Some(wm) = watermark_text {
+        svg = crate::watermark::apply_watermark(&svg, wm);
+    }
     encode_svg_owned(svg, format, quality, scale, limits)
 }
 
@@ -1710,6 +1727,8 @@ struct CreateShortLinkQuery {
     scale: Option<f32>,
     ttl: Option<u64>,
     repair: Option<bool>,
+    expose_meta: Option<bool>,
+    signed_read: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -1733,6 +1752,8 @@ struct CreateSignedUrlResponse {
 struct PreviewShortLinkQuery {
     format: Option<String>,
     scale: Option<f32>,
+    exp: Option<String>,
+    sig: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1747,6 +1768,9 @@ struct CreateShortLinkResponse {
     applied_fixes: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     auto_font: Option<String>,
+    watermarked: bool,
+    expose_meta: bool,
+    signed_read: bool,
 }
 
 #[derive(Serialize)]
@@ -1758,6 +1782,9 @@ struct ShortLinkMetaResponse {
     options: serde_json::Value,
     created_at: i64,
     expires_at: Option<i64>,
+    watermarked: bool,
+    expose_meta: bool,
+    signed_read: bool,
 }
 
 fn short_link_not_found() -> HttpError {
@@ -1831,12 +1858,14 @@ async fn create_short_link(
     req: Request<Body>,
 ) -> HttpResult<Json<CreateShortLinkResponse>> {
     let format = FormatType::from_str_strict(query.format.as_deref().unwrap_or("svg"))?;
-    state.short_links.resolve_ttl(query.ttl)?;
     let tier = req
         .extensions()
         .get::<AuthTier>()
         .cloned()
         .unwrap_or(AuthTier::Free);
+    state.short_links.resolve_ttl_for_tier(&tier, query.ttl)?;
+    let watermarked = !tier.is_pro() && state.watermark.enabled;
+    let require_read_sig = query.signed_read.unwrap_or(false);
     let limits = render_limits_for_tier(&tier, state.pro_keys.config());
     let buf =
         read_http_body_with_limit(req, limits.max_json_bytes, "charts", "JSON payload").await?;
@@ -1900,13 +1929,34 @@ async fn create_short_link(
 
     let created = state
         .short_links
-        .create(format.as_str(), scale, persisted_value, query.ttl)
+        .create_with_options(
+            format.as_str(),
+            scale,
+            persisted_value,
+            CreateShortLinkOptions {
+                ttl: query.ttl,
+                tier,
+                watermarked,
+                expose_meta: query.expose_meta,
+                require_read_sig,
+            },
+        )
         .await?;
-    let url = build_short_link_url(state.short_links.base_url(), &headers, &created.path);
+    let path = if created.require_read_sig {
+        let read_exp = created
+            .expires_at
+            .unwrap_or_else(|| created.created_at + 86_400);
+        let secret = short_link_read_secret(&state.pro_keys.config().master_secret);
+        let sig = sign_short_link_read_hmac(&secret, &created.id, read_exp);
+        format!("{}?exp={read_exp}&sig={sig}", created.path)
+    } else {
+        created.path.clone()
+    };
+    let url = build_short_link_url(state.short_links.base_url(), &headers, &path);
 
     Ok(Json(CreateShortLinkResponse {
         id: created.id,
-        path: created.path,
+        path,
         url,
         format: created.format,
         scale: created.scale,
@@ -1914,6 +1964,9 @@ async fn create_short_link(
         expires_at: created.expires_at,
         applied_fixes: report.applied_fix_count(),
         auto_font: report.auto_font,
+        watermarked: created.watermarked,
+        expose_meta: created.expose_meta,
+        signed_read: created.require_read_sig,
     }))
 }
 
@@ -2071,6 +2124,7 @@ async fn create_signed_url(
 
 async fn get_short_link_meta(
     State(state): State<ControllerState>,
+    tier: Option<Extension<AuthTier>>,
     Path(raw_id): Path<String>,
 ) -> HttpResult<Json<ShortLinkMetaResponse>> {
     let (clean_id, ext_format) = parse_short_link_id_and_ext(&raw_id);
@@ -2079,6 +2133,22 @@ async fn get_short_link_meta(
         .get(clean_id)
         .await?
         .ok_or_else(short_link_not_found)?;
+    if !record.expose_meta {
+        let is_owner = matches!(
+            (tier.as_ref().map(|Extension(t)| t), &record.owner_key_id),
+            (Some(AuthTier::Pro { key_id }), Some(owner))
+                if constant_time_eq(key_id.as_bytes(), owner.as_bytes())
+        );
+        if !is_owner {
+            return Err(HttpError {
+                message: "short link metadata is private".to_string(),
+                category: "short_link".to_string(),
+                code: "short_link_meta_private".to_string(),
+                status: 403,
+                extra: None,
+            });
+        }
+    }
     let format = ext_format
         .map(|fmt| fmt.as_str().to_string())
         .unwrap_or(record.format);
@@ -2090,6 +2160,9 @@ async fn get_short_link_meta(
         options: record.options,
         created_at: record.created_at,
         expires_at: record.expires_at,
+        watermarked: record.watermarked,
+        expose_meta: record.expose_meta,
+        signed_read: record.require_read_sig,
     }))
 }
 
@@ -2105,6 +2178,58 @@ async fn preview_short_link(
         .get_arc(id)
         .await?
         .ok_or_else(short_link_not_found)?;
+    let verified_read_exp = if record.require_read_sig {
+        let raw_exp = query
+            .exp
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                signed_url_error(
+                    "signed read token `exp` required for this short link",
+                    "invalid_signature",
+                    403,
+                )
+            })?;
+        let read_exp: i64 = raw_exp.parse().map_err(|_| {
+            signed_url_error(
+                "invalid signed read `exp` timestamp",
+                "invalid_signature",
+                403,
+            )
+        })?;
+        let sig = query
+            .sig
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                signed_url_error(
+                    "signed read token `sig` required for this short link",
+                    "invalid_signature",
+                    403,
+                )
+            })?;
+        let secret = short_link_read_secret(&state.pro_keys.config().master_secret);
+        if !verify_short_link_read_hmac(&secret, sig, id, read_exp) {
+            return Err(signed_url_error(
+                "invalid short-link read signature",
+                "invalid_signature",
+                403,
+            ));
+        }
+        if Timestamp::now().as_second() >= read_exp {
+            return Err(signed_url_error(
+                "short-link read signature has expired",
+                "expired_signature",
+                403,
+            ));
+        }
+        Some(read_exp)
+    } else {
+        None
+    };
+
     let format = match query
         .format
         .as_deref()
@@ -2121,7 +2246,13 @@ async fn preview_short_link(
         Some(s) => validate_scale(s)?,
         None => record.scale,
     };
-    let cache_control = match record.expires_at {
+    let effective_exp = match (record.expires_at, verified_read_exp) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    let cache_control = match effective_exp {
         None => HeaderValue::from_static("public, max-age=86400, s-maxage=604800, immutable"),
         Some(exp) => {
             let remaining_ttl = (exp - Timestamp::now().as_second()).clamp(1, 86_400);
@@ -2131,7 +2262,19 @@ async fn preview_short_link(
     };
 
     maps::init_builtin_maps();
-    let cache_key = cache::short_link_key(id, record.created_at, format, scale);
+    let watermark_text = if record.watermarked && state.watermark.enabled {
+        let trimmed = state.watermark.text.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    } else {
+        None
+    };
+    let cache_key = cache::short_link_key(
+        id,
+        record.created_at,
+        format,
+        scale,
+        watermark_text.as_deref(),
+    );
     let etag = cache::etag_from_digest(&cache_key);
     if cache::matches_if_none_match(&headers, &etag) {
         return Ok((
@@ -2156,7 +2299,15 @@ async fn preview_short_link(
             .and_then(|item| item.as_u64())
             .map(|q| q.min(100) as u8)
             .unwrap_or(0);
-        render_chart_value(chart_type, &record.options, format, quality, scale, &limits)
+        render_chart_value_with_watermark(
+            chart_type,
+            &record.options,
+            format,
+            quality,
+            scale,
+            &limits,
+            watermark_text.as_deref(),
+        )
     };
     let data = if matches!(format, FormatType::Svg) {
         render_fn()?
@@ -2641,8 +2792,10 @@ mod tests {
                 store: String::new(),
                 default_ttl: 3600,
                 max_ttl: 7200,
+                free_max_ttl: 7200,
                 max_entries: 32,
                 base_url: "https://charts.example.com".to_string(),
+                ..Default::default()
             },
         ));
         let app = new_router_with_short_links(svc);
@@ -2727,7 +2880,7 @@ mod tests {
             assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
         }
 
-        // Invalid options or oversized TTL fail pre-validation with 400.
+        // Invalid options or ttl=0 fail pre-validation with 400; oversized Free ttl clamps to free_max_ttl.
         let bad_chart_res = app
             .clone()
             .oneshot(
@@ -2741,7 +2894,20 @@ mod tests {
             .unwrap();
         assert_eq!(bad_chart_res.status(), StatusCode::BAD_REQUEST);
 
-        let bad_ttl_res = app
+        let zero_ttl_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/short-links?ttl=0")
+                    .body(Body::from(chart_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(zero_ttl_res.status(), StatusCode::BAD_REQUEST);
+
+        let clamped_ttl_res = app
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -2751,38 +2917,48 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(bad_ttl_res.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(clamped_ttl_res.status(), StatusCode::OK);
+        let clamped_json: serde_json::Value = serde_json::from_slice(
+            &clamped_ttl_res
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(clamped_json["ttl"], 7200);
     }
 
     #[tokio::test]
-    async fn short_link_routes_handle_permanent_store_without_ttl() {
+    async fn short_link_routes_sql_store_enforces_ttl_and_purge() {
         use crate::config::ShortLinkConfig;
         use crate::short_link::{MemoryStore, ShortLinkRecord, ShortLinkStore, StoreFuture};
         use axum::http::StatusCode;
         use std::time::Duration;
         use tower::ServiceExt;
 
-        struct PermanentMockStore {
+        struct SqlMockStore {
             inner: MemoryStore,
         }
 
-        impl ShortLinkStore for PermanentMockStore {
+        impl ShortLinkStore for SqlMockStore {
             fn backend_name(&self) -> &'static str {
                 "postgres"
             }
 
             fn supports_ttl(&self) -> bool {
-                false
+                true
             }
 
             fn insert<'a>(
                 &'a self,
                 id: &'a str,
                 record: &'a ShortLinkRecord,
-                ttl: Option<Duration>,
+                _ttl: Option<Duration>,
             ) -> StoreFuture<'a, Result<bool, String>> {
-                assert!(ttl.is_none());
-                assert!(record.expires_at.is_none());
+                assert!(record.expires_at.is_some());
+                // Retain row without timer eviction to simulate SQL storage + explicit purge_expired.
                 self.inner.insert(id, record, None)
             }
 
@@ -2790,24 +2966,34 @@ mod tests {
                 &'a self,
                 id: &'a str,
             ) -> StoreFuture<'a, Result<Option<ShortLinkRecord>, String>> {
-                self.inner.get(id)
+                Box::pin(async move {
+                    let now = Timestamp::now().as_second();
+                    let found = self.inner.get(id).await?;
+                    Ok(found.filter(|r| r.expires_at.is_none_or(|exp| exp > now)))
+                })
+            }
+
+            fn purge_expired<'a>(&'a self) -> StoreFuture<'a, Result<u64, String>> {
+                self.inner.purge_expired()
             }
         }
 
-        let store: Arc<dyn ShortLinkStore> = Arc::new(PermanentMockStore {
+        let store = Arc::new(SqlMockStore {
             inner: MemoryStore::new(16),
         });
         let svc = Arc::new(ShortLinkService::new(
-            store,
+            store.clone(),
             ShortLinkConfig {
                 store: "postgres".to_string(),
                 default_ttl: 3600,
                 max_ttl: 7200,
+                free_max_ttl: 7200,
                 max_entries: 16,
                 base_url: String::new(),
+                ..Default::default()
             },
         ));
-        let app = new_router_with_short_links(svc);
+        let app = new_router_with_short_links(svc.clone());
 
         let chart_body = r#"{"type":"bar","width":80,"height":48,"x_axis_data":["a","b"],"series_list":[{"name":"A","data":[1,3]}]}"#;
         let create_res = app
@@ -2824,8 +3010,8 @@ mod tests {
         assert_eq!(create_res.status(), StatusCode::OK);
         let create_bytes = create_res.into_body().collect().await.unwrap().to_bytes();
         let created: serde_json::Value = serde_json::from_slice(&create_bytes).unwrap();
-        assert!(created["ttl"].is_null());
-        assert!(created["expires_at"].is_null());
+        assert_eq!(created["ttl"], 7200);
+        assert!(created["expires_at"].is_i64());
 
         let id = created["id"].as_str().unwrap();
         let meta_res = app
@@ -2841,7 +3027,7 @@ mod tests {
         assert_eq!(meta_res.status(), StatusCode::OK);
         let meta_bytes = meta_res.into_body().collect().await.unwrap().to_bytes();
         let meta: serde_json::Value = serde_json::from_slice(&meta_bytes).unwrap();
-        assert!(meta["expires_at"].is_null());
+        assert_eq!(meta["expires_at"], created["expires_at"]);
 
         let svg_res = app
             .oneshot(
@@ -2853,10 +3039,29 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(svg_res.status(), StatusCode::OK);
-        assert_eq!(
-            svg_res.headers().get(header::CACHE_CONTROL).unwrap(),
-            "public, max-age=86400, s-maxage=604800, immutable"
-        );
+        let cc = svg_res
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(cc.starts_with("public, max-age="));
+
+        // Insert a pre-expired record directly to verify SQL-style query filtering and physical purge.
+        let expired_rec = crate::short_link::ShortLinkRecord {
+            format: "svg".to_string(),
+            scale: 1.0,
+            options: serde_json::json!({"type": "bar"}),
+            created_at: Timestamp::now().as_second() - 120,
+            expires_at: Some(Timestamp::now().as_second() - 10),
+            ..Default::default()
+        };
+        store
+            .insert("sqlExpired", &expired_rec, None)
+            .await
+            .unwrap();
+        assert!(svc.get("sqlExpired").await.unwrap().is_none());
+        assert_eq!(svc.purge_expired().await.unwrap(), 1);
     }
 
     #[tokio::test]
@@ -2904,6 +3109,7 @@ mod tests {
                 max_ttl: 7200,
                 max_entries: 16,
                 base_url: String::new(),
+                ..Default::default()
             },
         ));
         let app = new_router_with_short_links(svc);
@@ -3089,6 +3295,7 @@ mod tests {
                 max_ttl: 7200,
                 max_entries: 16,
                 base_url: String::new(),
+                ..Default::default()
             },
         ));
         let app = new_router_with_short_links(svc);
@@ -3550,6 +3757,7 @@ mod tests {
                 max_ttl: 7200,
                 max_entries: 16,
                 base_url: String::new(),
+                ..Default::default()
             },
         ));
         let app = new_router_with_short_links(svc);
@@ -3730,6 +3938,7 @@ mod tests {
                 max_ttl: 7200,
                 max_entries: 16,
                 base_url: String::new(),
+                ..Default::default()
             },
         ));
         let app = new_router_with_short_links(svc);
@@ -3991,6 +4200,7 @@ mod tests {
                 max_ttl: 7200,
                 max_entries: 16,
                 base_url: String::new(),
+                ..Default::default()
             },
         ));
         let app = new_router_with_short_links(svc);
@@ -4222,6 +4432,7 @@ mod tests {
                 max_ttl: 7200,
                 max_entries: 32,
                 base_url: String::new(),
+                ..Default::default()
             },
         ));
         let norm_env = NormalizeEnv::Fixed {
@@ -5768,5 +5979,435 @@ mod tests {
             serde_json::from_slice(&revoked_res.into_body().collect().await.unwrap().to_bytes())
                 .unwrap();
         assert_eq!(revoked_json["code"], "invalid_signature");
+    }
+
+    #[tokio::test]
+    async fn short_link_f4_tiered_ttl_watermark_signed_read_and_privacy_end_to_end() {
+        use crate::config::{ProKeyConfig, ShortLinkConfig, WatermarkConfig};
+        use crate::pro_key::{ProKeyService, short_link_read_secret, sign_short_link_read_hmac};
+        use crate::short_link::{MemoryStore, ShortLinkStore};
+        use tower::ServiceExt;
+
+        let master = "f4-short-link-master".to_string();
+        let pro_keys = Arc::new(ProKeyService::new_memory(ProKeyConfig {
+            master_secret: master.clone(),
+            static_keys: vec!["pro-f4-static".to_string()],
+            free_rpm: 0,
+            pro_rpm: 0,
+            ..Default::default()
+        }));
+        let store: Arc<dyn ShortLinkStore> = Arc::new(MemoryStore::new(64));
+        let sl_cfg = ShortLinkConfig::default(); // freeMaxTtl=86400, proDefaultTtl=2592000, proMaxTtl=7776000
+        let short_links = Arc::new(ShortLinkService::new(store.clone(), sl_cfg));
+
+        let wm_on = WatermarkConfig {
+            enabled: true,
+            text: "vicanso".to_string(),
+        };
+        let app = new_router_with_all(
+            short_links.clone(),
+            pro_keys.clone(),
+            NormalizeEnv::Runtime,
+            wm_on,
+        );
+
+        let key_owner = pro_keys.issue(Some("owner_1"), "Owner", 120).await.unwrap();
+        let key_other = pro_keys.issue(Some("other_1"), "Other", 120).await.unwrap();
+        let chart_body = r#"{"type":"bar","width":320,"height":200,"x_axis_data":["Q1","Q2"],"series_list":[{"name":"Rev","data":[42,84]}]}"#;
+
+        // 1. Tiered TTL + creation-time watermark capture + default expose_meta
+        let free_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/short-links?format=svg&ttl=99999999")
+                    .body(Body::from(chart_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(free_res.status(), StatusCode::OK);
+        let free_created: serde_json::Value =
+            serde_json::from_slice(&free_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(free_created["ttl"], 86_400);
+        assert_eq!(free_created["watermarked"], true);
+        assert_eq!(free_created["expose_meta"], true);
+        assert_eq!(free_created["signed_read"], false);
+        let free_id = free_created["id"].as_str().unwrap().to_string();
+
+        // Pro default TTL = 30d (2_592_000) and default expose_meta = false, watermarked = false
+        let pro_default_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/short-links?format=svg")
+                    .header("X-Pro-Key", key_owner.pro_key.as_str())
+                    .body(Body::from(chart_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pro_default_res.status(), StatusCode::OK);
+        let pro_created: serde_json::Value = serde_json::from_slice(
+            &pro_default_res
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(pro_created["ttl"], 2_592_000);
+        assert_eq!(pro_created["watermarked"], false);
+        assert_eq!(pro_created["expose_meta"], false);
+        let pro_id = pro_created["id"].as_str().unwrap().to_string();
+
+        // Pro requested TTL > 90d clamps to proMaxTtl = 7_776_000
+        let pro_clamp_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/short-links?format=svg&ttl=99999999")
+                    .header("X-Pro-Key", key_owner.pro_key.as_str())
+                    .body(Body::from(chart_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pro_clamp_res.status(), StatusCode::OK);
+        let pro_clamped: serde_json::Value = serde_json::from_slice(
+            &pro_clamp_res
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(pro_clamped["ttl"], 7_776_000);
+
+        // 2. Watermark persisted on GET /s/{id}.svg & .png and reflected in ETag
+        let free_svg_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/s/{free_id}.svg"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let free_etag = free_svg_res.headers().get(header::ETAG).unwrap().clone();
+        let free_svg = String::from_utf8(
+            free_svg_res
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(free_svg.contains("class=\"charts-wm\""));
+        assert!(free_svg.contains("<path "));
+        assert!(!free_svg.contains(">vicanso<"));
+
+        let pro_svg_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/s/{pro_id}.svg"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let pro_etag = pro_svg_res.headers().get(header::ETAG).unwrap().clone();
+        let pro_svg = String::from_utf8(
+            pro_svg_res
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!pro_svg.contains("charts-wm"));
+        assert_ne!(free_etag, pro_etag);
+
+        let free_png = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/s/{free_id}.png"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let pro_png = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/s/{pro_id}.png"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        assert!(free_png.starts_with(b"\x89PNG"));
+        assert!(pro_png.starts_with(b"\x89PNG"));
+        assert_ne!(free_png, pro_png);
+
+        // 3. Metadata privacy (`expose_meta`)
+        // Free default is public
+        let free_meta_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/charts/short-links/{free_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(free_meta_res.status(), StatusCode::OK);
+
+        // Pro default (expose_meta=false): anonymous and other Pro Key blocked (403); owner succeeds (200)
+        for req in [
+            Request::builder()
+                .uri(format!("/api/charts/short-links/{pro_id}"))
+                .body(Body::empty())
+                .unwrap(),
+            Request::builder()
+                .uri(format!("/api/charts/short-links/{pro_id}"))
+                .header("X-Pro-Key", key_other.pro_key.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        ] {
+            let deny_res = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(deny_res.status(), StatusCode::FORBIDDEN);
+            let deny_json: serde_json::Value =
+                serde_json::from_slice(&deny_res.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(deny_json["code"], "short_link_meta_private");
+        }
+
+        let owner_meta_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/charts/short-links/{pro_id}"))
+                    .header("X-Pro-Key", key_owner.pro_key.as_str())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(owner_meta_res.status(), StatusCode::OK);
+
+        // Free with ?expose_meta=false blocks even anonymous/Pro Key metadata access
+        let free_priv_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/short-links?expose_meta=false")
+                    .body(Body::from(chart_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(free_priv_res.status(), StatusCode::OK);
+        let free_priv: serde_json::Value = serde_json::from_slice(
+            &free_priv_res
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        let priv_id = free_priv["id"].as_str().unwrap();
+        let priv_meta_deny = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/charts/short-links/{priv_id}"))
+                    .header("X-Pro-Key", key_owner.pro_key.as_str())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(priv_meta_deny.status(), StatusCode::FORBIDDEN);
+
+        // 4. Signed reads (`?signed_read=true`)
+        let sr_create_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/short-links?format=png&signed_read=true&ttl=300")
+                    .header("Host", "cdn.charts.local")
+                    .header("X-Pro-Key", key_owner.pro_key.as_str())
+                    .body(Body::from(chart_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sr_create_res.status(), StatusCode::OK);
+        let sr_created: serde_json::Value = serde_json::from_slice(
+            &sr_create_res
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(sr_created["signed_read"], true);
+        let sr_id = sr_created["id"].as_str().unwrap();
+        let sr_path = sr_created["path"].as_str().unwrap();
+        assert!(sr_path.contains("exp=") && sr_path.contains("sig="));
+        assert!(
+            sr_created["url"]
+                .as_str()
+                .unwrap()
+                .starts_with("http://cdn.charts.local/s/")
+        );
+
+        let query_suffix = sr_path.split_once('?').unwrap().1;
+        let valid_png_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/s/{sr_id}.png?{query_suffix}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(valid_png_res.status(), StatusCode::OK);
+        let sr_png_bytes = valid_png_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        assert!(sr_png_bytes.starts_with(b"\x89PNG"));
+
+        // Missing or tampered read signatures return 403 invalid_signature
+        for bad_path in [
+            format!("/s/{sr_id}.png"),
+            format!("/s/{sr_id}.png?exp=9999999999&sig=0000"),
+            format!(
+                "/s/{sr_id}.png?{}",
+                query_suffix.replacen("sig=", "sig=ff", 1)
+            ),
+        ] {
+            let bad_res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(&bad_path)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                bad_res.status(),
+                StatusCode::FORBIDDEN,
+                "expected 403 for {bad_path}"
+            );
+            let bad_json: serde_json::Value =
+                serde_json::from_slice(&bad_res.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(bad_json["code"], "invalid_signature");
+        }
+
+        // Valid signature over past `exp` returns 403 expired_signature
+        let secret = short_link_read_secret(&master);
+        let past_exp = Timestamp::now().as_second() - 30;
+        let expired_sig = sign_short_link_read_hmac(&secret, sr_id, past_exp);
+        let exp_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/s/{sr_id}.png?exp={past_exp}&sig={expired_sig}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exp_res.status(), StatusCode::FORBIDDEN);
+        let exp_json: serde_json::Value =
+            serde_json::from_slice(&exp_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(exp_json["code"], "expired_signature");
+
+        // 5. Expired record returns 404 on both /s/{id} and /api/charts/short-links/{id},
+        // and purge_expired physically deletes unvisited expired entries.
+        let mut short_ids = Vec::new();
+        for _ in 0..2 {
+            let short_lived_res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/charts/short-links?ttl=1&expose_meta=false")
+                        .body(Body::from(chart_body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let short_lived: serde_json::Value = serde_json::from_slice(
+                &short_lived_res
+                    .into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes(),
+            )
+            .unwrap();
+            short_ids.push(short_lived["id"].as_str().unwrap().to_string());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1150)).await;
+
+        let sl_id = &short_ids[0];
+        for expired_endpoint in [
+            format!("/s/{sl_id}"),
+            format!("/api/charts/short-links/{sl_id}"),
+        ] {
+            let nf = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(&expired_endpoint)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(nf.status(), StatusCode::NOT_FOUND);
+        }
+        assert_eq!(short_links.purge_expired().await.unwrap(), 1);
+        assert!(store.get(&short_ids[1]).await.unwrap().is_none());
     }
 }

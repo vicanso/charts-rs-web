@@ -51,9 +51,32 @@ pub(crate) fn postgres_create_table_sql(table: &str) -> String {
             format VARCHAR(16) NOT NULL,
             scale REAL NOT NULL,
             options JSONB NOT NULL,
-            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            expires_at TIMESTAMPTZ NULL,
+            watermarked BOOLEAN NOT NULL DEFAULT FALSE,
+            owner_key_id VARCHAR(128) NULL,
+            expose_meta BOOLEAN NOT NULL DEFAULT TRUE,
+            require_read_sig BOOLEAN NOT NULL DEFAULT FALSE
         )"
     )
+}
+
+#[allow(dead_code)]
+pub(crate) fn postgres_alter_column_sqls(table: &str) -> Vec<String> {
+    vec![
+        format!("ALTER TABLE {table} ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ NULL"),
+        format!(
+            "ALTER TABLE {table} ADD COLUMN IF NOT EXISTS watermarked BOOLEAN NOT NULL DEFAULT FALSE"
+        ),
+        format!("ALTER TABLE {table} ADD COLUMN IF NOT EXISTS owner_key_id VARCHAR(128) NULL"),
+        format!(
+            "ALTER TABLE {table} ADD COLUMN IF NOT EXISTS expose_meta BOOLEAN NOT NULL DEFAULT TRUE"
+        ),
+        format!(
+            "ALTER TABLE {table} ADD COLUMN IF NOT EXISTS require_read_sig BOOLEAN NOT NULL DEFAULT FALSE"
+        ),
+        format!("CREATE INDEX IF NOT EXISTS idx_{table}_expires_at ON {table} (expires_at)"),
+    ]
 }
 
 #[allow(dead_code)]
@@ -66,9 +89,80 @@ pub(crate) fn mysql_create_table_sql(table: &str) -> String {
             `scale` FLOAT NOT NULL,
             `options` JSON NOT NULL,
             `created_at` DATETIME NOT NULL,
-            UNIQUE KEY `uk_short_id` (`short_id`)
+            `expires_at` DATETIME NULL,
+            `watermarked` BOOLEAN NOT NULL DEFAULT FALSE,
+            `owner_key_id` VARCHAR(128) NULL,
+            `expose_meta` BOOLEAN NOT NULL DEFAULT TRUE,
+            `require_read_sig` BOOLEAN NOT NULL DEFAULT FALSE,
+            UNIQUE KEY `uk_short_id` (`short_id`),
+            KEY `idx_expires_at` (`expires_at`)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
     )
+}
+
+#[allow(dead_code)]
+pub(crate) fn mysql_alter_column_specs(table: &str) -> Vec<(&'static str, String)> {
+    vec![
+        (
+            "expires_at",
+            format!("ALTER TABLE `{table}` ADD COLUMN `expires_at` DATETIME NULL"),
+        ),
+        (
+            "watermarked",
+            format!(
+                "ALTER TABLE `{table}` ADD COLUMN `watermarked` BOOLEAN NOT NULL DEFAULT FALSE"
+            ),
+        ),
+        (
+            "owner_key_id",
+            format!("ALTER TABLE `{table}` ADD COLUMN `owner_key_id` VARCHAR(128) NULL"),
+        ),
+        (
+            "expose_meta",
+            format!("ALTER TABLE `{table}` ADD COLUMN `expose_meta` BOOLEAN NOT NULL DEFAULT TRUE"),
+        ),
+        (
+            "require_read_sig",
+            format!(
+                "ALTER TABLE `{table}` ADD COLUMN `require_read_sig` BOOLEAN NOT NULL DEFAULT FALSE"
+            ),
+        ),
+    ]
+}
+
+#[allow(dead_code)]
+pub(crate) fn mysql_create_expires_index_sql(table: &str) -> String {
+    format!("ALTER TABLE `{table}` ADD INDEX `idx_expires_at` (`expires_at`)")
+}
+
+#[allow(dead_code)]
+pub(crate) fn postgres_select_sql(table: &str) -> String {
+    format!(
+        "SELECT format, scale, options, created_at, expires_at, watermarked, owner_key_id, expose_meta, require_read_sig
+         FROM {table}
+         WHERE short_id = $1 AND (expires_at IS NULL OR expires_at > $2)
+         LIMIT 1"
+    )
+}
+
+#[allow(dead_code)]
+pub(crate) fn mysql_select_sql(table: &str) -> String {
+    format!(
+        "SELECT `format`, `scale`, `options`, `created_at`, `expires_at`, `watermarked`, `owner_key_id`, `expose_meta`, `require_read_sig`
+         FROM `{table}`
+         WHERE `short_id` = ? AND (`expires_at` IS NULL OR `expires_at` > ?)
+         LIMIT 1"
+    )
+}
+
+#[allow(dead_code)]
+pub(crate) fn postgres_purge_expired_sql(table: &str) -> String {
+    format!("DELETE FROM {table} WHERE expires_at IS NOT NULL AND expires_at <= $1")
+}
+
+#[allow(dead_code)]
+pub(crate) fn mysql_purge_expired_sql(table: &str) -> String {
+    format!("DELETE FROM `{table}` WHERE `expires_at` IS NOT NULL AND `expires_at` <= ?")
 }
 
 enum SqlPool {
@@ -107,6 +201,12 @@ impl SqlxStore {
                             .execute(&pool)
                             .await
                             .map_err(|e| format!("failed to initialize PostgreSQL table: {e}"))?;
+                        for alter_sql in postgres_alter_column_sqls(&cfg.table_name) {
+                            sqlx::query(AssertSqlSafe(alter_sql))
+                                .execute(&pool)
+                                .await
+                                .map_err(|e| format!("failed to migrate PostgreSQL table: {e}"))?;
+                        }
                     } else {
                         sqlx::query("SELECT 1")
                             .execute(&pool)
@@ -143,6 +243,40 @@ impl SqlxStore {
                             .execute(&pool)
                             .await
                             .map_err(|e| format!("failed to initialize MySQL table: {e}"))?;
+                        for (col_name, alter_sql) in mysql_alter_column_specs(&cfg.table_name) {
+                            let exists: (i64,) = sqlx::query_as(
+                                "SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?",
+                            )
+                            .bind(&cfg.table_name)
+                            .bind(col_name)
+                            .fetch_one(&pool)
+                            .await
+                            .map_err(|e| format!("failed to inspect MySQL schema for `{col_name}`: {e}"))?;
+                            if exists.0 == 0 {
+                                sqlx::query(AssertSqlSafe(alter_sql))
+                                    .execute(&pool)
+                                    .await
+                                    .map_err(|e| {
+                                        format!("failed to migrate MySQL column `{col_name}`: {e}")
+                                    })?;
+                            }
+                        }
+                        let idx_exists: (i64,) = sqlx::query_as(
+                            "SELECT COUNT(*) FROM INFORMATION_SCHEMA.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND INDEX_NAME = 'idx_expires_at'",
+                        )
+                        .bind(&cfg.table_name)
+                        .fetch_one(&pool)
+                        .await
+                        .map_err(|e| format!("failed to inspect MySQL expires_at index: {e}"))?;
+                        if idx_exists.0 == 0 {
+                            let idx_sql = mysql_create_expires_index_sql(&cfg.table_name);
+                            sqlx::query(AssertSqlSafe(idx_sql))
+                                .execute(&pool)
+                                .await
+                                .map_err(|e| {
+                                    format!("failed to create MySQL expires_at index: {e}")
+                                })?;
+                        }
                     } else {
                         sqlx::query("SELECT 1")
                             .execute(&pool)
@@ -175,7 +309,7 @@ impl ShortLinkStore for SqlxStore {
     }
 
     fn supports_ttl(&self) -> bool {
-        false
+        true
     }
 
     fn insert<'a>(
@@ -189,13 +323,16 @@ impl ShortLinkStore for SqlxStore {
                 Timestamp::from_second(record.created_at).unwrap_or_else(|_| Timestamp::now());
             let created_dt = OffsetDateTime::from_unix_timestamp(created_ts.as_second())
                 .unwrap_or(OffsetDateTime::UNIX_EPOCH);
+            let expires_dt = record
+                .expires_at
+                .and_then(|ts| OffsetDateTime::from_unix_timestamp(ts).ok());
 
             match &self.pool {
                 #[cfg(feature = "postgres-store")]
                 SqlPool::Postgres(pool) => {
                     let sql = format!(
-                        "INSERT INTO {} (short_id, format, scale, options, created_at)
-                         VALUES ($1, $2, $3, $4, $5)
+                        "INSERT INTO {} (short_id, format, scale, options, created_at, expires_at, watermarked, owner_key_id, expose_meta, require_read_sig)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
                          ON CONFLICT (short_id) DO NOTHING",
                         self.table_name
                     );
@@ -205,6 +342,11 @@ impl ShortLinkStore for SqlxStore {
                         .bind(record.scale)
                         .bind(Json(&record.options))
                         .bind(created_dt)
+                        .bind(expires_dt)
+                        .bind(record.watermarked)
+                        .bind(record.owner_key_id.as_deref())
+                        .bind(record.expose_meta)
+                        .bind(record.require_read_sig)
                         .execute(pool)
                         .await
                         .map_err(|e| format!("PostgreSQL short-link insert failed: {e}"))?;
@@ -213,18 +355,25 @@ impl ShortLinkStore for SqlxStore {
                 #[cfg(feature = "mysql-store")]
                 SqlPool::MySql(pool) => {
                     let sql = format!(
-                        "INSERT INTO `{}` (`short_id`, `format`, `scale`, `options`, `created_at`)
-                         VALUES (?, ?, ?, ?, ?)",
+                        "INSERT INTO `{}` (`short_id`, `format`, `scale`, `options`, `created_at`, `expires_at`, `watermarked`, `owner_key_id`, `expose_meta`, `require_read_sig`)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         self.table_name
                     );
                     let created_naive =
                         PrimitiveDateTime::new(created_dt.date(), created_dt.time());
+                    let expires_naive =
+                        expires_dt.map(|dt| PrimitiveDateTime::new(dt.date(), dt.time()));
                     match sqlx::query(AssertSqlSafe(sql))
                         .bind(id)
                         .bind(&record.format)
                         .bind(record.scale)
                         .bind(Json(&record.options))
                         .bind(created_naive)
+                        .bind(expires_naive)
+                        .bind(record.watermarked)
+                        .bind(record.owner_key_id.as_deref())
+                        .bind(record.expose_meta)
+                        .bind(record.require_read_sig)
                         .execute(pool)
                         .await
                     {
@@ -241,56 +390,127 @@ impl ShortLinkStore for SqlxStore {
 
     fn get<'a>(&'a self, id: &'a str) -> StoreFuture<'a, Result<Option<ShortLinkRecord>, String>> {
         Box::pin(async move {
+            let now_dt = OffsetDateTime::from_unix_timestamp(Timestamp::now().as_second())
+                .unwrap_or(OffsetDateTime::UNIX_EPOCH);
             match &self.pool {
                 #[cfg(feature = "postgres-store")]
                 SqlPool::Postgres(pool) => {
-                    let sql = format!(
-                        "SELECT format, scale, options, created_at
-                         FROM {}
-                         WHERE short_id = $1
-                         LIMIT 1",
-                        self.table_name
-                    );
-                    let row: Option<(String, f32, Json<Value>, OffsetDateTime)> =
-                        sqlx::query_as(AssertSqlSafe(sql))
-                            .bind(id)
-                            .fetch_optional(pool)
-                            .await
-                            .map_err(|e| format!("PostgreSQL short-link query failed: {e}"))?;
-                    Ok(
-                        row.map(|(format, scale, options, created_at)| ShortLinkRecord {
+                    let sql = postgres_select_sql(&self.table_name);
+                    #[allow(clippy::type_complexity)]
+                    let row: Option<(
+                        String,
+                        f32,
+                        Json<Value>,
+                        OffsetDateTime,
+                        Option<OffsetDateTime>,
+                        bool,
+                        Option<String>,
+                        bool,
+                        bool,
+                    )> = sqlx::query_as(AssertSqlSafe(sql))
+                        .bind(id)
+                        .bind(now_dt)
+                        .fetch_optional(pool)
+                        .await
+                        .map_err(|e| format!("PostgreSQL short-link query failed: {e}"))?;
+                    Ok(row.map(
+                        |(
+                            format,
+                            scale,
+                            options,
+                            created_at,
+                            expires_at,
+                            watermarked,
+                            owner_key_id,
+                            expose_meta,
+                            require_read_sig,
+                        )| ShortLinkRecord {
                             format,
                             scale,
                             options: options.0,
                             created_at: created_at.unix_timestamp(),
-                            expires_at: None,
-                        }),
-                    )
+                            expires_at: expires_at.map(|dt| dt.unix_timestamp()),
+                            watermarked,
+                            owner_key_id,
+                            expose_meta,
+                            require_read_sig,
+                        },
+                    ))
                 }
                 #[cfg(feature = "mysql-store")]
                 SqlPool::MySql(pool) => {
-                    let sql = format!(
-                        "SELECT `format`, `scale`, `options`, `created_at`
-                         FROM `{}`
-                         WHERE `short_id` = ?
-                         LIMIT 1",
-                        self.table_name
-                    );
-                    let row: Option<(String, f32, Json<Value>, PrimitiveDateTime)> =
-                        sqlx::query_as(AssertSqlSafe(sql))
-                            .bind(id)
-                            .fetch_optional(pool)
-                            .await
-                            .map_err(|e| format!("MySQL short-link query failed: {e}"))?;
-                    Ok(
-                        row.map(|(format, scale, options, created_at)| ShortLinkRecord {
+                    let sql = mysql_select_sql(&self.table_name);
+                    let now_naive = PrimitiveDateTime::new(now_dt.date(), now_dt.time());
+                    #[allow(clippy::type_complexity)]
+                    let row: Option<(
+                        String,
+                        f32,
+                        Json<Value>,
+                        PrimitiveDateTime,
+                        Option<PrimitiveDateTime>,
+                        bool,
+                        Option<String>,
+                        bool,
+                        bool,
+                    )> = sqlx::query_as(AssertSqlSafe(sql))
+                        .bind(id)
+                        .bind(now_naive)
+                        .fetch_optional(pool)
+                        .await
+                        .map_err(|e| format!("MySQL short-link query failed: {e}"))?;
+                    Ok(row.map(
+                        |(
+                            format,
+                            scale,
+                            options,
+                            created_at,
+                            expires_at,
+                            watermarked,
+                            owner_key_id,
+                            expose_meta,
+                            require_read_sig,
+                        )| ShortLinkRecord {
                             format,
                             scale,
                             options: options.0,
                             created_at: created_at.assume_utc().unix_timestamp(),
-                            expires_at: None,
-                        }),
-                    )
+                            expires_at: expires_at.map(|dt| dt.assume_utc().unix_timestamp()),
+                            watermarked,
+                            owner_key_id,
+                            expose_meta,
+                            require_read_sig,
+                        },
+                    ))
+                }
+            }
+        })
+    }
+
+    fn purge_expired<'a>(&'a self) -> StoreFuture<'a, Result<u64, String>> {
+        Box::pin(async move {
+            let now_dt = OffsetDateTime::from_unix_timestamp(Timestamp::now().as_second())
+                .unwrap_or(OffsetDateTime::UNIX_EPOCH);
+            match &self.pool {
+                #[cfg(feature = "postgres-store")]
+                SqlPool::Postgres(pool) => {
+                    let sql = postgres_purge_expired_sql(&self.table_name);
+                    let res = sqlx::query(AssertSqlSafe(sql))
+                        .bind(now_dt)
+                        .execute(pool)
+                        .await
+                        .map_err(|e| format!("PostgreSQL short-link purge failed: {e}"))?;
+                    Ok(res.rows_affected())
+                }
+                #[cfg(feature = "mysql-store")]
+                SqlPool::MySql(pool) => {
+                    let sql = mysql_purge_expired_sql(&self.table_name);
+                    let now_naive = PrimitiveDateTime::new(now_dt.date(), now_dt.time());
+                    let res = sqlx::query(AssertSqlSafe(sql))
+                        .bind(now_naive)
+                        .execute(pool)
+                        .await
+                        .map_err(|e| format!("MySQL short-link purge failed: {e}"))?;
+                    Ok(res.rows_affected())
                 }
             }
         })
@@ -321,7 +541,52 @@ mod tests {
         assert!(pg.contains("short_id VARCHAR(64) NOT NULL UNIQUE"));
         assert!(pg.contains("options JSONB NOT NULL"));
         assert!(pg.contains("created_at TIMESTAMPTZ NOT NULL"));
-        assert!(!pg.contains("expires_at"));
+        assert!(pg.contains("expires_at TIMESTAMPTZ NULL"));
+        assert!(pg.contains("watermarked BOOLEAN NOT NULL DEFAULT FALSE"));
+        assert!(pg.contains("owner_key_id VARCHAR(128) NULL"));
+        assert!(pg.contains("expose_meta BOOLEAN NOT NULL DEFAULT TRUE"));
+        assert!(pg.contains("require_read_sig BOOLEAN NOT NULL DEFAULT FALSE"));
+
+        let pg_alters = postgres_alter_column_sqls("chart_short_links");
+        assert_eq!(pg_alters.len(), 6);
+        assert!(
+            pg_alters
+                .iter()
+                .any(|s| s.contains("ADD COLUMN IF NOT EXISTS expires_at"))
+        );
+        assert!(
+            pg_alters
+                .iter()
+                .any(|s| s.contains("ADD COLUMN IF NOT EXISTS watermarked"))
+        );
+        assert!(
+            pg_alters
+                .iter()
+                .any(|s| s.contains("ADD COLUMN IF NOT EXISTS owner_key_id"))
+        );
+        assert!(
+            pg_alters
+                .iter()
+                .any(|s| s.contains("ADD COLUMN IF NOT EXISTS expose_meta"))
+        );
+        assert!(
+            pg_alters
+                .iter()
+                .any(|s| s.contains("ADD COLUMN IF NOT EXISTS require_read_sig"))
+        );
+        assert!(
+            pg_alters
+                .iter()
+                .any(|s| s.contains("CREATE INDEX IF NOT EXISTS idx_chart_short_links_expires_at"))
+        );
+
+        let pg_sel = postgres_select_sql("chart_short_links");
+        assert!(pg_sel.contains("expires_at IS NULL OR expires_at > $2"));
+        assert!(pg_sel.contains("require_read_sig"));
+        assert_eq!(
+            postgres_purge_expired_sql("chart_short_links"),
+            "DELETE FROM chart_short_links WHERE expires_at IS NOT NULL AND expires_at <= $1"
+        );
 
         let my = mysql_create_table_sql("chart_short_links");
         assert!(my.contains("CREATE TABLE IF NOT EXISTS `chart_short_links`"));
@@ -330,6 +595,31 @@ mod tests {
         assert!(my.contains("UNIQUE KEY `uk_short_id` (`short_id`)"));
         assert!(my.contains("`options` JSON NOT NULL"));
         assert!(my.contains("`created_at` DATETIME NOT NULL"));
-        assert!(!my.contains("expires_at"));
+        assert!(my.contains("`expires_at` DATETIME NULL"));
+        assert!(my.contains("`watermarked` BOOLEAN NOT NULL DEFAULT FALSE"));
+        assert!(my.contains("`owner_key_id` VARCHAR(128) NULL"));
+        assert!(my.contains("`expose_meta` BOOLEAN NOT NULL DEFAULT TRUE"));
+        assert!(my.contains("`require_read_sig` BOOLEAN NOT NULL DEFAULT FALSE"));
+
+        let my_alters = mysql_alter_column_specs("chart_short_links");
+        assert_eq!(my_alters.len(), 5);
+        assert_eq!(my_alters[0].0, "expires_at");
+        assert!(
+            my_alters[0]
+                .1
+                .contains("ADD COLUMN `expires_at` DATETIME NULL")
+        );
+        assert!(
+            mysql_create_expires_index_sql("chart_short_links")
+                .contains("ADD INDEX `idx_expires_at`")
+        );
+
+        let my_sel = mysql_select_sql("chart_short_links");
+        assert!(my_sel.contains("`expires_at` IS NULL OR `expires_at` > ?"));
+        assert!(my_sel.contains("`require_read_sig`"));
+        assert_eq!(
+            mysql_purge_expired_sql("chart_short_links"),
+            "DELETE FROM `chart_short_links` WHERE `expires_at` IS NOT NULL AND `expires_at` <= ?"
+        );
     }
 }

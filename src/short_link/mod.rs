@@ -12,6 +12,7 @@ use crate::config::{
     must_new_short_link_config,
 };
 use crate::error::{HttpError, HttpResult};
+use crate::pro_key::AuthTier;
 
 #[cfg(feature = "redis-store")]
 pub mod redis_store;
@@ -53,6 +54,11 @@ pub trait ShortLinkStore: Send + Sync {
         id: &'a str,
     ) -> StoreFuture<'a, Result<Option<Arc<ShortLinkRecord>>, String>> {
         Box::pin(async move { Ok(self.get(id).await?.map(Arc::new)) })
+    }
+
+    /// Physically delete expired rows/entries when the backend retains expired records.
+    fn purge_expired<'a>(&'a self) -> StoreFuture<'a, Result<u64, String>> {
+        Box::pin(async move { Ok(0) })
     }
 }
 
@@ -270,6 +276,23 @@ impl ShortLinkStore for MemoryStore {
             Ok(None)
         })
     }
+
+    fn purge_expired<'a>(&'a self) -> StoreFuture<'a, Result<u64, String>> {
+        Box::pin(async move {
+            let mut map = self
+                .entries
+                .write()
+                .map_err(|_| "memory store lock poisoned".to_string())?;
+            let now = Instant::now();
+            let now_secs = Timestamp::now().as_second();
+            let before = map.len();
+            map.retain(|_, entry| {
+                entry.expires_at.is_none_or(|exp| exp > now)
+                    && entry.record.expires_at.is_none_or(|exp| exp > now_secs)
+            });
+            Ok((before - map.len()) as u64)
+        })
+    }
 }
 
 pub fn generate_nanoid(len: usize) -> Result<String, String> {
@@ -286,6 +309,10 @@ pub fn is_valid_id(id: &str) -> bool {
     (1..=64).contains(&id.len()) && id.as_bytes().iter().all(|b| NANOID_ALPHABET.contains(b))
 }
 
+fn default_expose_meta() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ShortLinkRecord {
     pub format: String,
@@ -294,6 +321,48 @@ pub struct ShortLinkRecord {
     pub created_at: i64,
     #[serde(default)]
     pub expires_at: Option<i64>,
+    #[serde(default)]
+    pub watermarked: bool,
+    #[serde(default)]
+    pub owner_key_id: Option<String>,
+    #[serde(default = "default_expose_meta")]
+    pub expose_meta: bool,
+    #[serde(default)]
+    pub require_read_sig: bool,
+}
+
+impl Default for ShortLinkRecord {
+    fn default() -> Self {
+        Self {
+            format: "svg".to_string(),
+            scale: 1.0,
+            options: Value::Null,
+            created_at: 0,
+            expires_at: None,
+            watermarked: false,
+            owner_key_id: None,
+            expose_meta: true,
+            require_read_sig: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CreateShortLinkOptions {
+    pub ttl: Option<u64>,
+    pub tier: AuthTier,
+    pub watermarked: bool,
+    pub expose_meta: Option<bool>,
+    pub require_read_sig: bool,
+}
+
+impl CreateShortLinkOptions {
+    fn owner_key_id(&self) -> Option<String> {
+        match &self.tier {
+            AuthTier::Pro { key_id } => Some(key_id.clone()),
+            AuthTier::Free => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -305,6 +374,9 @@ pub struct CreatedShortLink {
     pub ttl: Option<u64>,
     pub created_at: i64,
     pub expires_at: Option<i64>,
+    pub watermarked: bool,
+    pub expose_meta: bool,
+    pub require_read_sig: bool,
 }
 
 pub struct ShortLinkService {
@@ -377,31 +449,31 @@ impl ShortLinkService {
         &self.config.base_url
     }
 
-    pub fn resolve_ttl(&self, ttl_secs: Option<u64>) -> HttpResult<Option<u64>> {
-        if !self.store.supports_ttl() {
-            return Ok(None);
-        }
-        match ttl_secs {
-            Some(0) => Err(HttpError {
+    pub fn resolve_ttl_for_tier(&self, tier: &AuthTier, ttl_secs: Option<u64>) -> HttpResult<u64> {
+        if matches!(ttl_secs, Some(0)) {
+            return Err(HttpError {
                 message: "ttl must be greater than 0 seconds".to_string(),
                 category: "short_link".to_string(),
                 code: "invalid_ttl".to_string(),
                 ..Default::default()
-            }),
-            Some(v) if v > self.config.max_ttl => Err(HttpError {
-                message: format!(
-                    "ttl must not exceed {} seconds (got {v})",
-                    self.config.max_ttl
-                ),
-                category: "short_link".to_string(),
-                code: "invalid_ttl".to_string(),
-                ..Default::default()
-            }),
-            Some(v) => Ok(Some(v)),
-            None => Ok(Some(self.config.default_ttl)),
+            });
         }
+        let effective = match tier {
+            AuthTier::Pro { .. } => {
+                let max_ttl = self.config.pro_max_ttl.max(1);
+                let default_ttl = self.config.pro_default_ttl.min(max_ttl).max(1);
+                ttl_secs.unwrap_or(default_ttl).min(max_ttl)
+            }
+            AuthTier::Free => {
+                let max_ttl = self.config.free_max_ttl.max(1);
+                let default_ttl = self.config.default_ttl.min(max_ttl).max(1);
+                ttl_secs.unwrap_or(default_ttl).min(max_ttl)
+            }
+        };
+        Ok(effective)
     }
 
+    #[cfg(test)]
     pub async fn create(
         &self,
         format: &str,
@@ -409,17 +481,47 @@ impl ShortLinkService {
         options: Value,
         ttl_secs: Option<u64>,
     ) -> HttpResult<CreatedShortLink> {
-        let ttl = self.resolve_ttl(ttl_secs)?;
+        self.create_with_options(
+            format,
+            scale,
+            options,
+            CreateShortLinkOptions {
+                ttl: ttl_secs,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    pub async fn create_with_options(
+        &self,
+        format: &str,
+        scale: f32,
+        options: Value,
+        opts: CreateShortLinkOptions,
+    ) -> HttpResult<CreatedShortLink> {
+        let effective_ttl = self.resolve_ttl_for_tier(&opts.tier, opts.ttl)?;
         let created_at = Timestamp::now().as_second();
-        let expires_at = ttl.map(|t| created_at + t as i64);
+        let expires_at =
+            created_at.saturating_add(i64::try_from(effective_ttl).unwrap_or(i64::MAX / 2));
+        let owner_key_id = opts.owner_key_id();
+        let expose_meta = opts.expose_meta.unwrap_or(!opts.tier.is_pro());
         let record = ShortLinkRecord {
             format: format.to_string(),
             scale,
             options,
             created_at,
-            expires_at,
+            expires_at: Some(expires_at),
+            watermarked: opts.watermarked,
+            owner_key_id,
+            expose_meta,
+            require_read_sig: opts.require_read_sig,
         };
-        let ttl_duration = ttl.map(Duration::from_secs);
+        let store_ttl = if self.store.supports_ttl() {
+            Some(Duration::from_secs(effective_ttl))
+        } else {
+            None
+        };
 
         let mut id = String::new();
         for _ in 0..MAX_ID_ALLOCATION_ATTEMPTS {
@@ -427,7 +529,7 @@ impl ShortLinkService {
                 .map_err(|msg| HttpError::new_with_category(&msg, "short_link"))?;
             let inserted = self
                 .store
-                .insert(&candidate, &record, ttl_duration)
+                .insert(&candidate, &record, store_ttl)
                 .await
                 .map_err(|msg| HttpError::new_with_category(&msg, "short_link"))?;
             if inserted {
@@ -448,9 +550,37 @@ impl ShortLinkService {
             id,
             format: format.to_string(),
             scale,
-            ttl,
+            ttl: Some(effective_ttl),
             created_at,
-            expires_at,
+            expires_at: Some(expires_at),
+            watermarked: record.watermarked,
+            expose_meta: record.expose_meta,
+            require_read_sig: record.require_read_sig,
+        })
+    }
+
+    pub async fn purge_expired(&self) -> Result<u64, String> {
+        self.store.purge_expired().await
+    }
+
+    pub fn spawn_cleanup_task(self: &Arc<Self>, interval: Duration) -> tokio::task::JoinHandle<()> {
+        let svc = Arc::clone(self);
+        let period = interval.max(Duration::from_secs(1));
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(period);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                match svc.purge_expired().await {
+                    Ok(removed) if removed > 0 => {
+                        tracing::info!(removed, "purged expired short links");
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::warn!(error = %err, "short-link expiry cleanup failed");
+                    }
+                }
+            }
         })
     }
 
@@ -508,6 +638,7 @@ mod tests {
             options: json!({"type": "bar"}),
             created_at: Timestamp::now().as_second(),
             expires_at,
+            ..Default::default()
         }
     }
 
@@ -698,6 +829,9 @@ mod tests {
             store: String::new(),
             default_ttl: 120,
             max_ttl: 300,
+            free_max_ttl: 300,
+            pro_default_ttl: 1_000,
+            pro_max_ttl: 2_000,
             max_entries: 16,
             base_url: "https://charts.example.com".to_string(),
         };
@@ -709,11 +843,48 @@ mod tests {
             .unwrap_err();
         assert_eq!(zero_err.code, "invalid_ttl");
 
-        let max_err = svc
-            .create("png", 2.0, json!({"type": "bar"}), Some(301))
+        // Free tier clamps requested TTL at free_max_ttl (300s).
+        let free_clamped = svc
+            .create("png", 2.0, json!({"type": "bar"}), Some(999))
             .await
-            .unwrap_err();
-        assert_eq!(max_err.code, "invalid_ttl");
+            .unwrap();
+        assert_eq!(free_clamped.ttl, Some(300));
+        assert!(free_clamped.expose_meta);
+
+        // Pro tier defaults to pro_default_ttl and clamps at pro_max_ttl.
+        let pro_default = svc
+            .create_with_options(
+                "svg",
+                1.0,
+                json!({"type": "bar"}),
+                CreateShortLinkOptions {
+                    tier: AuthTier::Pro {
+                        key_id: "pk_1".to_string(),
+                    },
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(pro_default.ttl, Some(1_000));
+        assert!(!pro_default.expose_meta);
+
+        let pro_clamped = svc
+            .create_with_options(
+                "svg",
+                1.0,
+                json!({"type": "bar"}),
+                CreateShortLinkOptions {
+                    ttl: Some(9_999),
+                    tier: AuthTier::Pro {
+                        key_id: "pk_1".to_string(),
+                    },
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(pro_clamped.ttl, Some(2_000));
 
         let created = svc
             .create("png", 2.0, json!({"type": "bar", "theme": "ant"}), None)
@@ -728,6 +899,38 @@ mod tests {
         assert_eq!(loaded.scale, 2.0);
         assert_eq!(loaded.options["theme"], "ant");
         assert!(svc.get("../etc/passwd").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn legacy_short_link_json_defaults_and_purge_expired() {
+        // Legacy pre-F4 JSON omits watermarked/owner_key_id/expose_meta/require_read_sig.
+        let legacy_json = r#"{
+            "format": "svg",
+            "scale": 1.0,
+            "options": {"type": "bar"},
+            "created_at": 1700000000,
+            "expires_at": 1700086400
+        }"#;
+        let rec: ShortLinkRecord = serde_json::from_str(legacy_json).unwrap();
+        assert!(rec.expose_meta);
+        assert!(!rec.watermarked);
+        assert!(!rec.require_read_sig);
+        assert!(rec.owner_key_id.is_none());
+        assert_eq!(rec.expires_at, Some(1_700_086_400));
+
+        let mem = Arc::new(MemoryStore::new(16));
+        let past_rec = sample_record("svg", Some(Timestamp::now().as_second() - 30));
+        let active_rec = sample_record("png", Some(Timestamp::now().as_second() + 300));
+        mem.insert("expired_id", &past_rec, Some(Duration::from_secs(60)))
+            .await
+            .unwrap();
+        mem.insert("active_id1", &active_rec, Some(Duration::from_secs(300)))
+            .await
+            .unwrap();
+        let svc = ShortLinkService::new(mem.clone(), ShortLinkConfig::default());
+        assert_eq!(svc.purge_expired().await.unwrap(), 1);
+        assert!(mem.get("expired_id").await.unwrap().is_none());
+        assert!(mem.get("active_id1").await.unwrap().is_some());
     }
 
     #[tokio::test]
@@ -768,6 +971,7 @@ mod tests {
             max_ttl: 300,
             max_entries: 16,
             base_url: String::new(),
+            ..Default::default()
         };
 
         let store_succeeds = Arc::new(CollidingStore {

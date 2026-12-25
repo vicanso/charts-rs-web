@@ -16,6 +16,9 @@ shortLink:
   store: ""
   defaultTtl: "86400"
   maxTtl: "604800"
+  freeMaxTtl: "86400"
+  proDefaultTtl: "2592000"
+  proMaxTtl: "7776000"
   maxEntries: "10000"
   baseUrl: ""
 redis:

@@ -233,13 +233,32 @@ pub fn must_new_render_limits() -> charts_rs::RenderLimits {
     RENDER_LIMITS.get_or_init(load_render_limits).clone()
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ShortLinkConfig {
     pub store: String,
     pub default_ttl: u64,
+    #[allow(dead_code)]
     pub max_ttl: u64,
+    pub free_max_ttl: u64,
+    pub pro_default_ttl: u64,
+    pub pro_max_ttl: u64,
     pub max_entries: usize,
     pub base_url: String,
+}
+
+impl Default for ShortLinkConfig {
+    fn default() -> Self {
+        Self {
+            store: String::new(),
+            default_ttl: 86_400,
+            max_ttl: 604_800,
+            free_max_ttl: 86_400,
+            pro_default_ttl: 2_592_000,
+            pro_max_ttl: 7_776_000,
+            max_entries: 10_000,
+            base_url: String::new(),
+        }
+    }
 }
 
 pub fn must_new_short_link_config() -> ShortLinkConfig {
@@ -249,9 +268,14 @@ pub fn must_new_short_link_config() -> ShortLinkConfig {
         .trim()
         .to_ascii_lowercase();
     let max_ttl = config.get_u64_value_default("maxTtl", 604_800);
+    let free_max_ttl = config.get_u64_value_default("freeMaxTtl", 86_400);
     let default_ttl = config
         .get_u64_value_default("defaultTtl", 86_400)
-        .min(max_ttl);
+        .min(free_max_ttl);
+    let pro_max_ttl = config.get_u64_value_default("proMaxTtl", 7_776_000);
+    let pro_default_ttl = config
+        .get_u64_value_default("proDefaultTtl", 2_592_000)
+        .min(pro_max_ttl);
     let max_entries = config.get_usize_value_default("maxEntries", 10_000);
     let base_url = config
         .get_value_from_env_first("baseUrl")
@@ -262,6 +286,9 @@ pub fn must_new_short_link_config() -> ShortLinkConfig {
         store,
         default_ttl,
         max_ttl,
+        free_max_ttl,
+        pro_default_ttl,
+        pro_max_ttl,
         max_entries,
         base_url,
     }
@@ -470,5 +497,12 @@ mod tests {
         let wm_cfg = must_new_watermark_config();
         assert!(wm_cfg.enabled);
         assert_eq!(wm_cfg.text, "vicanso");
+
+        let sl_cfg = must_new_short_link_config();
+        assert_eq!(sl_cfg.default_ttl, 86_400);
+        assert_eq!(sl_cfg.max_ttl, 604_800);
+        assert_eq!(sl_cfg.free_max_ttl, 86_400);
+        assert_eq!(sl_cfg.pro_default_ttl, 2_592_000);
+        assert_eq!(sl_cfg.pro_max_ttl, 7_776_000);
     }
 }

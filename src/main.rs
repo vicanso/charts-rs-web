@@ -97,6 +97,7 @@ async fn run(watermark: config::WatermarkConfig) {
             std::process::exit(1);
         }
     };
+    let _short_link_cleanup = short_links.spawn_cleanup_task(Duration::from_secs(600));
 
     let pro_keys = match pro_key::ProKeyService::from_env_config().await {
         Ok(svc) => {

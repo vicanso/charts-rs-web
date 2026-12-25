@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use jiff::Timestamp;
@@ -195,6 +195,49 @@ pub fn verify_signed_url_hmac(
     constant_time_eq(&provided, &expected)
 }
 
+/// Derive a 32-byte HMAC signing key for short-link signed reads (`?signed_read=true`),
+/// falling back to a cryptographically random process-wide ephemeral secret in dev/tests
+/// when `PROKEY_MASTERSECRET` is unset.
+pub fn short_link_read_secret(master_secret: &str) -> [u8; 32] {
+    static EPHEMERAL_READ_SECRET: OnceLock<[u8; 32]> = OnceLock::new();
+    if !master_secret.is_empty() {
+        return hmac_sha256(
+            master_secret.as_bytes(),
+            b"charts-rs-web:short-link-read:v1",
+        );
+    }
+    *EPHEMERAL_READ_SECRET.get_or_init(|| {
+        let mut buf = [0u8; 32];
+        if getrandom::fill(&mut buf).is_err() {
+            let ts = Timestamp::now().as_nanosecond().to_le_bytes();
+            buf[..16].copy_from_slice(&ts);
+            buf[16..].copy_from_slice(&ts);
+        }
+        buf
+    })
+}
+
+/// Build the canonical string signed by short-link read tokens (`GET /s/{id}?exp=...&sig=...`).
+pub fn canonical_short_link_read_message(short_id: &str, exp: i64) -> String {
+    format!("short-read:v1\n{short_id}\n{exp}")
+}
+
+/// Compute hex-encoded HMAC-SHA256 signature for short-link signed reads.
+pub fn sign_short_link_read_hmac(secret: &[u8], short_id: &str, exp: i64) -> String {
+    let msg = canonical_short_link_read_message(short_id, exp);
+    hex::encode(hmac_sha256(secret, msg.as_bytes()))
+}
+
+/// Verify short-link read HMAC-SHA256 signature in constant time.
+pub fn verify_short_link_read_hmac(secret: &[u8], sig_hex: &str, short_id: &str, exp: i64) -> bool {
+    let Ok(provided) = hex::decode(sig_hex.trim()) else {
+        return false;
+    };
+    let msg = canonical_short_link_read_message(short_id, exp);
+    let expected = hmac_sha256(secret, msg.as_bytes());
+    constant_time_eq(&provided, &expected)
+}
+
 /// Verify `X-Webhook-Signature` (raw hex or `sha256=<hex>`) against `webhook_secret` and `body`.
 pub fn verify_webhook_signature(secret: &str, signature_header: &str, body: &[u8]) -> bool {
     if secret.is_empty() {
@@ -373,10 +416,13 @@ impl ProKeyStore for MemoryProKeyStore {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum AuthTier {
+    #[default]
     Free,
-    Pro { key_id: String },
+    Pro {
+        key_id: String,
+    },
 }
 
 impl AuthTier {

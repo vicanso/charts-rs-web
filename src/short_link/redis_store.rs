@@ -295,6 +295,7 @@ mod tests {
             options: json!({"type": "bar", "theme": "ant"}),
             created_at: now,
             expires_at: Some(now + 60),
+            ..Default::default()
         };
         let rec2 = ShortLinkRecord {
             format: "svg".to_string(),
@@ -302,6 +303,7 @@ mod tests {
             options: json!({"type": "line"}),
             created_at: now,
             expires_at: Some(now + 60),
+            ..Default::default()
         };
 
         assert!(
@@ -327,6 +329,7 @@ mod tests {
             options: json!({"type": "pie"}),
             created_at: now,
             expires_at: Some(now + 2),
+            ..Default::default()
         };
         assert!(
             store

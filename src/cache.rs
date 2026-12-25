@@ -103,7 +103,13 @@ pub fn raw_request_key(
 }
 
 /// Content-addressed key for stored short-link previews (`GET /s/{id}`).
-pub fn short_link_key(id: &str, created_at: i64, format: FormatType, scale: f32) -> RenderKey {
+pub fn short_link_key(
+    id: &str,
+    created_at: i64,
+    format: FormatType,
+    scale: f32,
+    watermark_text: Option<&str>,
+) -> RenderKey {
     let fingerprint = charts_rs::render_fingerprint();
     let mut hasher = Sha256::new();
     hasher.update(b"charts-rs-web:short-link:v2");
@@ -116,6 +122,16 @@ pub fn short_link_key(id: &str, created_at: i64, format: FormatType, scale: f32)
     hasher.update(created_at.to_le_bytes());
     hasher.update((id.len() as u64).to_le_bytes());
     hasher.update(id.as_bytes());
+    match watermark_text {
+        Some(text) => {
+            hasher.update([1u8]);
+            hasher.update((text.len() as u64).to_le_bytes());
+            hasher.update(text.as_bytes());
+        }
+        None => {
+            hasher.update([0u8]);
+        }
+    }
     hasher.finalize().into()
 }
 
@@ -397,15 +413,44 @@ mod tests {
         );
         assert_ne!(etag_from_digest(&png_1x), etag_from_digest(&png_2x));
 
-        let link_svg_1x = short_link_key("abc123", 1_700_000_000, FormatType::Svg, 1.0);
-        let link_svg_2x = short_link_key("abc123", 1_700_000_000, FormatType::Svg, 2.0);
+        let link_svg_1x = short_link_key(
+            "abc123",
+            1_700_000_000,
+            FormatType::Svg,
+            1.0,
+            Some("vicanso"),
+        );
+        let link_svg_2x = short_link_key(
+            "abc123",
+            1_700_000_000,
+            FormatType::Svg,
+            2.0,
+            Some("vicanso"),
+        );
         assert_eq!(
             etag_from_digest(&link_svg_1x),
             etag_from_digest(&link_svg_2x)
         );
+        let link_svg_pro = short_link_key("abc123", 1_700_000_000, FormatType::Svg, 1.0, None);
+        assert_ne!(
+            etag_from_digest(&link_svg_1x),
+            etag_from_digest(&link_svg_pro)
+        );
 
-        let link_png_1x = short_link_key("abc123", 1_700_000_000, FormatType::Png, 1.0);
-        let link_png_2x = short_link_key("abc123", 1_700_000_000, FormatType::Png, 2.0);
+        let link_png_1x = short_link_key(
+            "abc123",
+            1_700_000_000,
+            FormatType::Png,
+            1.0,
+            Some("vicanso"),
+        );
+        let link_png_2x = short_link_key(
+            "abc123",
+            1_700_000_000,
+            FormatType::Png,
+            2.0,
+            Some("vicanso"),
+        );
         assert_ne!(
             etag_from_digest(&link_png_1x),
             etag_from_digest(&link_png_2x)
@@ -431,8 +476,8 @@ mod tests {
         assert_ne!(etag_from_digest(&pdf_1x), etag_from_digest(&png_1x));
         assert_ne!(etag_from_digest(&pdf_1x), etag_from_digest(&pdf_2x));
 
-        let link_pdf_1x = short_link_key("abc123", 1_700_000_000, FormatType::Pdf, 1.0);
-        let link_pdf_2x = short_link_key("abc123", 1_700_000_000, FormatType::Pdf, 2.0);
+        let link_pdf_1x = short_link_key("abc123", 1_700_000_000, FormatType::Pdf, 1.0, None);
+        let link_pdf_2x = short_link_key("abc123", 1_700_000_000, FormatType::Pdf, 2.0, None);
         assert_ne!(
             etag_from_digest(&link_pdf_1x),
             etag_from_digest(&link_pdf_2x)
