@@ -133,6 +133,36 @@ const zh = {
   mcpConfigCopied: "配置已复制",
   mcpNote:
     "对不支持 MCP Resources 的客户端，list_chart_types 与 get_chart_schema 也会在工具结果中内嵌完整运行时信息与示例；渲染前会先执行结构化校验，便于模型一次修正所有参数。",
+  workflow: "工作流接入",
+  workflowTooltip:
+    "配置 Pro Key，并一键导出当前图表为 cURL、Dify/Coze OpenAPI、n8n 或飞书/企微卡片",
+  workflowTitle: "工作流接入与 Pro Key",
+  workflowLead:
+    "基于当前编辑器配置与输出格式即时生成接入片段，直接导入 Dify、Coze、n8n 或群机器人。",
+  workflowProKeyLabel: "Pro Key（可选，仅保存在浏览器 localStorage）",
+  workflowProKeyPlaceholder:
+    "输入 ck_pro_... 可去除水印、解锁 90d 短链并签发 Signed URL",
+  workflowProKeyHint:
+    "生成短链与 Signed URL 时自动携带 Authorization: Bearer <key>；留空使用免费档（带 vicanso 角标、24h 短链上限）。",
+  workflowProKeyMissing: "签发 Signed URL 需要填写有效 Pro Key",
+  workflowMintShortLink: "生成短链并填入",
+  workflowMintSignedUrl: "签发 Signed URL",
+  workflowMintOk: "已生成真实地址并同步到下方模板",
+  workflowTabCurl: "cURL",
+  workflowTabOpenApi: "Dify / Coze OpenAPI",
+  workflowTabN8n: "n8n HTTP Request",
+  workflowTabCards: "飞书 / 企微卡片",
+  workflowOpenApiUrl: "OpenAPI 3.1 Schema 地址",
+  workflowOpenApiCopied: "OpenAPI URL 已复制",
+  workflowOpenApiGuide:
+    "在 Dify「自定义工具」或 Coze「通过 OpenAPI URL 创建插件」中填写上方地址；支持 renderChart、createShortLink、createSignedUrl、renderMarkdownReport 与 renderTemplate。",
+  workflowCurlCopied: "cURL 命令已复制",
+  workflowN8nCopied: "n8n JSON 已复制",
+  workflowFeishuCard: "飞书 / Lark 互动卡片 JSON",
+  workflowWecomCard: "企业微信机器人图文 / Markdown 卡片 JSON",
+  workflowCardCopied: "卡片 JSON 已复制",
+  workflowUrlPreviewNote:
+    "所有代码段均随编辑器当前图表实时更新；点击上方「生成短链并填入」或「签发 Signed URL」可写入实际可访问图片地址。",
 };
 
 export type MessageKey = keyof typeof zh;
@@ -266,6 +296,36 @@ const en: Record<MessageKey, string> = {
   mcpConfigCopied: "Config copied",
   mcpNote:
     "Clients that do not read MCP Resources still receive all runtime themes, fonts, maps, and examples inside tool responses. Pre-validation returns all issues in one pass so models can fix and retry.",
+  workflow: "Workflow",
+  workflowTooltip:
+    "Configure Pro Key and export current chart as cURL, Dify/Coze OpenAPI, n8n, or Feishu/WeCom cards",
+  workflowTitle: "Workflow Integration & Pro Key",
+  workflowLead:
+    "Generate copy-ready snippets from the active chart and format settings for scripts, Dify/Coze, n8n, or IM bots.",
+  workflowProKeyLabel: "Pro Key (optional, saved in browser localStorage)",
+  workflowProKeyPlaceholder:
+    "Enter ck_pro_... to omit watermark, unlock 90d TTLs, and mint Signed URLs",
+  workflowProKeyHint:
+    "Attached via Authorization: Bearer <key> when creating short links or Signed URLs from the workbench.",
+  workflowProKeyMissing: "Enter a Pro Key before minting a Signed URL",
+  workflowMintShortLink: "Mint short link",
+  workflowMintSignedUrl: "Mint Signed URL",
+  workflowMintOk: "Minted live URL and updated templates below",
+  workflowTabCurl: "cURL",
+  workflowTabOpenApi: "Dify / Coze OpenAPI",
+  workflowTabN8n: "n8n HTTP Request",
+  workflowTabCards: "Feishu / WeCom Card",
+  workflowOpenApiUrl: "OpenAPI 3.1 Schema URL",
+  workflowOpenApiCopied: "OpenAPI URL copied",
+  workflowOpenApiGuide:
+    "Paste this URL into Dify Custom Tools or Coze OpenAPI Plugin import, then configure Bearer Auth (`Authorization: Bearer <Pro Key>`) for unwatermarked renders, Signed URLs, and 90d short links.",
+  workflowCurlCopied: "cURL command copied",
+  workflowN8nCopied: "n8n JSON copied",
+  workflowFeishuCard: "Feishu / Lark Interactive Card JSON",
+  workflowWecomCard: "WeCom Group Bot Card JSON",
+  workflowCardCopied: "Card JSON copied",
+  workflowUrlPreviewNote:
+    "Snippets reflect your live editor payload. Click Mint short link or Mint Signed URL above to embed a live `/s/{id}` or `/api/charts?...&sig=...` URL.",
 };
 
 const messages: Record<Lang, Record<MessageKey, string>> = { zh, en };

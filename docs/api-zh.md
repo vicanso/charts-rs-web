@@ -12,10 +12,18 @@
 | `POST /api/charts/jpeg` | 生成 JPEG（`image/jpeg`）。支持 `scale` 与 `quality`（`0` 默认 `92`）。 |
 | `POST /api/charts/webp` | 生成无损 WebP（`image/webp`）。支持 `scale`。 |
 | `POST /api/charts/avif` | 生成 AVIF（`image/avif`，编码耗时较长）。支持 `scale` 与 `quality`（`0` 默认 `90`）。 |
-| `GET /api/charts?opts=<json>&format=<svg\|pdf\|png\|jpeg\|webp\|avif>&scale=<1..4>` | 通过 URL 查询参数直接预览图表（`format` 默认 `svg`，`scale` 默认 `1`）。 |
-| `POST /api/charts/short-links?format=<...>&scale=<1..4>&ttl=<secs>` | 校验并试渲染 SVG（非 SVG 同时校验缩放后尺寸上限）通过后创建 10 位 NanoID 短链，返回 `{ id, path, url, format, scale, ttl, expires_at }`。 |
-| `GET /s/{id}[.{ext}]?format=<...>&scale=<1..4>` | 读取短链配置并渲染输出；支持通过 `.svg` / `.pdf` / `.png` / `.jpeg` / `.jpg` / `.webp` / `.avif` 后缀覆盖输出格式，无法识别的后缀自动回退为短链缓存的参数格式（同样支持 `?format=&scale=` 覆盖，Query 参数优先级更高；不存在或已过期返回 `404`）。 |
-| `GET /api/charts/short-links/{id}` | 获取短链保存的原始 JSON 配置与元信息（供工作台 `/?s={id}` 自动回填；SQL 永久存储下 `expires_at` 为 `null`）。 |
+| `GET /api/charts?opts=<json>&format=<svg\|pdf\|png\|jpeg\|webp\|avif>&scale=<1..4>&repair=<true\|false>` | 通过 URL 查询参数直接预览图表（`format` 默认 `svg`，`scale` 默认 `1`；同时支持带 `pk`、`exp`、`sig` 的 Signed URL）。 |
+| `POST /api/charts/validate` | 严格只读校验图表或图语言 JSON（不自动修复），返回 `{ valid, issues, warnings }`。 |
+| `POST /api/charts/signed-url?format=<...>&scale=<1..4>&ttl=<secs>` | 需 Pro Key；签发无状态 HMAC 签名且去水印的 `/api/charts?...&pk=...&exp=...&sig=...` 直链。 |
+| `POST /api/charts/short-links?format=<...>&scale=<1..4>&ttl=<secs>&signed_read=<true\|false>&expose_meta=<true\|false>` | 规范化修复、校验并试渲染通过后创建 10 位 NanoID 短链（免费档上限 `86400`s / 24h；Pro Key 默认 `2592000`s / 30d、上限 `7776000`s / 90d），返回 `{ id, path, url, format, scale, ttl, expires_at, applied_fixes, watermarked, expose_meta, signed_read }`。 |
+| `GET /s/{id}[.{ext}]?format=<...>&scale=<1..4>` | 读取短链配置并渲染输出；支持 `.svg` / `.pdf` / `.png` / `.jpeg` / `.jpg` / `.webp` / `.avif` 后缀覆盖格式（无法识别的后缀回退为存储格式，`?format=`/`?scale=` 优先级更高；当 `signed_read=true` 时需带有效 `?exp=...&sig=...`；不存在或已过期返回 `404`）。 |
+| `GET /api/charts/short-links/{id}` | 获取短链保存的原始 JSON 配置与元信息（供工作台 `/?s={id}` 自动回填；`expose_meta=false` 且未提供匹配 Pro Key 时拒绝读取）。 |
+| `POST /api/reports/render` | 无状态多图 Markdown 报表渲染（支持 `application/json` 与 `text/markdown`），可输出多页 A4 矢量 PDF（含 `X-Charts-Page-Count` 响应头）、连续长图 PNG/SVG、JPEG、WebP 或短链（`output=short_link`）。 |
+| `GET /api/presets` / `GET /api/presets/{name}` | 获取内置预设（`weekly_kpi`、`daily_inspection`、`sql_insight`、`billing_statement`、`weekly_report`）及 `CHARTS_PRESET_PATH` 自定义预设目录的元信息、变量模式与 `sample_data`。 |
+| `POST /api/templates/render` | 将 `data` 以类型安全占位符（`{{path}}`、`{{$json:path}}`、`{{#each}}`）绑定到预设 `preset` 或内联 `template`（Chart JSON 或 Markdown），返回二进制输出或短链（`output=short_link`）。 |
+| `GET /openapi.json` | 面向 Dify、Coze、FastGPT 与 GPT Actions 的 OpenAPI 3.1.0 规范文档（含 `BearerAuth` 与动态推导 `servers[0].url`）。 |
+| `POST /api/admin/pro-keys` | 管理端 Pro Key 签发、续期、吊销与查询接口（`Authorization: Bearer <PROKEY_ADMINTOKEN>`）。 |
+| `POST /api/webhooks/sponsor` | 校验 `X-Webhook-Signature` HMAC-SHA256（`PROKEY_WEBHOOKSECRET`），接收爱发电 / LemonSqueezy / Polar.sh / 通用赞助 Webhook 事件自动签发/续期/吊销 Pro Key。 |
 | `GET /api/basic-info` | 返回已加载字体 `families`、内置主题 `themes`、已注册地图 `maps`、支持类型 `chart_types`、版本号以及 `diagram_languages` / `source_formats`。 |
 | `GET /api/examples` | 返回后端统一示例库（129 个已验证示例：73 个图表变体 + 29 个 Mermaid + 17 个架构与 DSL 图表 + 10 个工程源格式）。 |
 | `GET /api/sources/formats` | 返回全部 10 种确定性工程源格式转译器说明与最小示例。 |
@@ -46,9 +54,11 @@ curl -sX POST 'http://127.0.0.1:5000/api/charts/short-links?format=png&scale=2' 
   -d '{"type":"pie","rose_type":false,"series_list":[{"name":"Direct","data":[42]},{"name":"Search","data":[58]}]}'
 ```
 
-## 渲染参数与严格校验
+## 渲染参数、默认规范化与 Pro 分层
 
-所有图表 JSON 参数在渲染前均会执行严格校验：未知字段（带拼写相近提示）、类型错误、未知枚举或尺寸超限都会直接返回 HTTP `400` JSON `{ "message", "category", "code", "status", "extra" }`，不会静默忽略。
+所有 HTTP 渲染接口与 `GET /api/charts` 默认开启确定性入参修复（`CHARTS_DEFAULTREPAIR=true`，可通过 `?repair=true|false` 按请求覆盖），并在省略 `font_family` 且存在中文等 CJK 字符时自动注入 `CHARTS_DEFAULTCJKFONT` 或 `Noto Sans SC`（否则取首个非 `Roboto` 已加载字体），触发时通过 `X-Charts-Applied-Fixes` 与 `X-Charts-Auto-Font` 响应头透出。`POST /api/charts/validate` 保持严格不修复：未知字段（带拼写提示）、类型错误、未知枚举或尺寸超限都会直接返回明确校验错误。
+
+HTTP 接口与 `/mcp` 均支持可选 **Pro Key**（通过 `Authorization: Bearer <key>`、`X-Pro-Key: <key>` 或 `?key=<key>` 传入）：免费档默认叠加低对比角落 `vicanso` 矢量水印角标（`WATERMARK_ENABLED=true`），受 `60` RPM、`1 MiB` JSON 与 `24h` 短链 TTL 上限约束；有效 Pro Key 可去除水印，并解锁 `600` RPM、`4 MiB` JSON、默认 `30d` / 最长 `90d` 短链与 Signed URL 签发能力。
 
 - **`type`**（共 41 类，省略或为空时默认 `"bar"`，另支持 10 种工程源格式）：`bar`、`horizontal_bar`、`line`、`pie`、`radar`、`scatter`、`candlestick`、`table`、`heatmap`、`funnel`、`waterfall`、`calendar`、`gauge`（别名 `guage`）、`treemap`、`box_plot`（箱线 / 小提琴 / 山脊图）、`sunburst`（旭日 / 冰柱 / 火焰图）、`sankey`、`tree`、`graph`、`parallel`、`theme_river`、`histogram`、`polar_bar`、`chord`、`gantt`、`stat`、`timeline`、`word_cloud`、`map`、`lines`、`bullet`、`venn`、`multi`（别名 `multi_chart`），8 种图语言：`mermaid`、`dot`（`graphviz`）、`c4`（`structurizr`）、`d2`、`dbml`、`plantuml`（`puml`、`plant_uml`）、`wavedrom`（`wave_drom`）、`svgbob`（`bob`），以及 10 种工程源格式（`sql_ddl`、`markdown_outline`、`json`、`open_api`、`json_schema`、`graphql_sdl`、`protobuf`、`cargo_metadata`、`go_mod_graph`、`package_lock`，或使用 `{"type":"source","format":"<slug>","source"|"input":...}`）。
 - **`axis_precision` / `value_precision`**：可选整数（`0`–`20`），分别控制 `y_axis_configs` / `parallel` 平行坐标轴刻度（`axis_precision`）以及 `gauge` 仪表盘指标数值（`value_precision`）的小数位数。
@@ -100,12 +110,12 @@ curl -sX POST 'http://127.0.0.1:5000/api/charts/short-links?format=png&scale=2' 
 
 ## MCP Server（`/mcp`）
 
-服务在 `/mcp` 提供无状态 Streamable HTTP MCP 接口，覆盖 41 类图表与 8 种图语言，收敛为 7 个统一工具与 11 个资源/模板：
+服务在 `/mcp` 提供无状态 Streamable HTTP MCP 接口，支持可选 Pro Key 鉴权（`Authorization: Bearer <key>`、`X-Pro-Key: <key>` 或 `/mcp?key=<key>`，非法或过期密钥返回 HTTP `401`）与分级限流，暴露 9 个工具与 11 个资源/模板：
 
-- **工具（7 个）**：`list_chart_types`、`get_chart_schema`（`essential` / `full`）、`validate_chart`、`render_chart`、`validate_diagram`、`render_diagram`（亦支持 `dark_theme`、`text_as_paths` 与 `animation`）、`convert_source`（MCP 位图输出默认 `png`、`scale: 2`，同时支持 `jpeg`、`webp`、`svg` 及以 `application/pdf` 内嵌二进制资源返回的矢量 `pdf`，`pdf` 默认 `scale: 1`）。
+- **工具（9 个）**：`list_chart_types`、`get_chart_schema`（`essential` / `full`）、`validate_chart`（严格校验）、`render_chart`（内联输出或 `output: "short_link"`）、`validate_diagram`（严格校验）、`render_diagram`（亦支持 `dark_theme`、`text_as_paths`、`animation` 及 `output: "short_link"`）、`render_report`（Markdown 多图报表输出 A4 矢量 PDF、连续长图 PNG/SVG、JPEG、WebP 或 `output: "short_link"`）、`render_template`（绑定内置预设或内联 JSON/Markdown 模板并输出内联结果或短链）、`convert_source`（MCP 位图输出默认 `png`、`scale: 2`，同时支持 `jpeg`、`webp`、`svg` 及以 `application/pdf` 内嵌二进制资源返回的矢量 `pdf`，`pdf` 默认 `scale: 1`）。
 - **资源与模板（11 个）**：`charts://themes`、`charts://fonts`、`charts://maps`、`charts://diagrams`、`charts://sources`、`charts://mermaid/capabilities`、`charts://selection-guide`、`charts://llms.txt`、`charts://llms-full.txt`、`charts://examples/{type}`、`charts://examples/mermaid/{diagram}`。
 
-在 Claude Code 中或 `.mcp.json` 中接入：
+在 Claude Code 中或 `.mcp.json` 中接入（可附带 `Authorization: Bearer <Pro Key>` 或 `/mcp?key=<Pro Key>` 启用去水印与 90d 短链）：
 
 ```bash
 claude mcp add --transport http charts http://127.0.0.1:5000/mcp

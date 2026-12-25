@@ -841,6 +841,29 @@ function ChartGlyph({ kind, size = 16 }: { kind: GlyphKind; size?: number }) {
 }
 
 const PREFS_KEY = "charts-rs-workbench-prefs-v2";
+const PRO_KEY_STORAGE = "charts_rs_pro_key";
+
+function loadProKey(): string {
+  try {
+    return localStorage.getItem(PRO_KEY_STORAGE) || "";
+  } catch {
+    return "";
+  }
+}
+
+function saveProKey(val: string) {
+  try {
+    if (val) {
+      localStorage.setItem(PRO_KEY_STORAGE, val);
+    } else {
+      localStorage.removeItem(PRO_KEY_STORAGE);
+    }
+  } catch {
+    // ignore quota / private mode
+  }
+}
+
+type WorkflowTab = "curl" | "openapi" | "n8n" | "cards";
 
 type LabPrefs = {
   uiTheme?: UiTheme;
@@ -1028,6 +1051,11 @@ interface AppState {
   compact: boolean;
   lastOkAt: number | null;
   mcpOpen: boolean;
+  workflowOpen: boolean;
+  workflowTab: WorkflowTab;
+  proKey: string;
+  workflowMintedUrl: string;
+  workflowMinting: boolean;
   sourceFormats: SourceFormatInfo[];
   sourceModalOpen: boolean;
   sourceFormatSlug: string;
@@ -1394,6 +1422,11 @@ class App extends Component<any, AppState> {
       compact: prefs.compact ?? true,
       lastOkAt: null,
       mcpOpen: initialMcpOpen,
+      workflowOpen: false,
+      workflowTab: "curl",
+      proKey: loadProKey(),
+      workflowMintedUrl: "",
+      workflowMinting: false,
       sourceFormats: [],
       sourceModalOpen: false,
       sourceFormatSlug: "sql_ddl",
@@ -1777,7 +1810,11 @@ class App extends Component<any, AppState> {
 
   handleGlobalKeydown = (event: KeyboardEvent) => {
     if (event.key === "Escape") {
-      if (this.state.mcpOpen || this.state.sourceModalOpen) {
+      if (
+        this.state.mcpOpen ||
+        this.state.sourceModalOpen ||
+        this.state.workflowOpen
+      ) {
         return;
       }
       if (this.state.mobileNavOpen) {
@@ -2100,14 +2137,18 @@ class App extends Component<any, AppState> {
     if (!value) {
       return;
     }
-    const { format, scale } = this.state;
+    const { format, scale, proKey } = this.state;
     const scaleParam =
       format !== "svg" && format !== "pdf" ? `&scale=${scale}` : "";
+    const trimmedKey = proKey.trim();
     let shortId = "";
     try {
       const { data } = await axios.post<{ id: string }>(
         `./api/charts/short-links?format=${format}${scaleParam}`,
         value,
+        trimmedKey
+          ? { headers: { Authorization: `Bearer ${trimmedKey}` } }
+          : undefined,
       );
       shortId = data.id;
     } catch {
@@ -2216,6 +2257,292 @@ class App extends Component<any, AppState> {
           {this.renderMcpCode(config, this.t("mcpConfigCopied"))}
         </section>
         <p className="mcp-note">{this.t("mcpNote")}</p>
+      </Modal>
+    );
+  }
+
+  openWorkflowModal = () => {
+    this.setState({ workflowOpen: true });
+  };
+
+  closeWorkflowModal = () => {
+    this.setState({ workflowOpen: false });
+  };
+
+  handleProKeyChange = (nextKey: string) => {
+    saveProKey(nextKey);
+    this.setState({ proKey: nextKey });
+  };
+
+  mintWorkflowUrl = async (kind: "short_link" | "signed_url") => {
+    const value = this.getChartOption(false);
+    if (!value) {
+      return;
+    }
+    const { format, scale, proKey } = this.state;
+    const trimmedKey = proKey.trim();
+    if (kind === "signed_url" && !trimmedKey) {
+      message.warning(this.t("workflowProKeyMissing"));
+      return;
+    }
+    const scaleParam =
+      format !== "svg" && format !== "pdf" ? `&scale=${scale}` : "";
+    const headers = trimmedKey
+      ? { Authorization: `Bearer ${trimmedKey}` }
+      : undefined;
+    const endpoint =
+      kind === "signed_url"
+        ? `./api/charts/signed-url?format=${format}${scaleParam}`
+        : `./api/charts/short-links?format=${format}${scaleParam}`;
+    this.setState({ workflowMinting: true });
+    try {
+      const { data } = await axios.post<{ url?: string; path?: string }>(
+        endpoint,
+        value,
+        headers ? { headers } : undefined,
+      );
+      const resolved =
+        data.url && /^https?:\/\//i.test(data.url)
+          ? data.url
+          : data.path
+            ? new URL(data.path.replace(/^\//, ""), window.location.href).href
+            : "";
+      this.setState({ workflowMintedUrl: resolved, workflowMinting: false });
+      message.success(this.t("workflowMintOk"));
+    } catch (err: any) {
+      this.setState({ workflowMinting: false });
+      const raw = err?.response?.data;
+      const msg =
+        (typeof raw === "object" && raw?.message) ||
+        err?.message ||
+        this.t("convertFailed");
+      message.error(msg, 8);
+    }
+  };
+
+  renderWorkflowModal() {
+    const {
+      workflowOpen,
+      workflowTab,
+      proKey,
+      format,
+      scale,
+      workflowMintedUrl,
+      workflowMinting,
+    } = this.state;
+    const baseHref = window.location.href.split("#")[0].split("?")[0];
+    const origin = new URL(".", baseHref).href.replace(/\/$/, "");
+    const activePayload = this.getChartOption(true) || {
+      type: "bar",
+      x_axis_data: ["Mon", "Tue", "Wed"],
+      series_list: [{ name: "Visits", data: [120, 185, 240] }],
+    };
+    const payloadPretty = JSON.stringify(activePayload, null, 2);
+    const payloadCompact = JSON.stringify(activePayload);
+    const scaleQuery =
+      format !== "svg" && format !== "pdf" ? `?scale=${scale}` : "";
+    const slScaleParam =
+      format !== "svg" && format !== "pdf" ? `&scale=${scale}` : "";
+    const trimmedKey = proKey.trim();
+    const authHeaderLine = trimmedKey
+      ? `  -H 'Authorization: Bearer ${trimmedKey}' \\\n`
+      : "";
+    const curlSnippet =
+      `# Direct render (${format.toUpperCase()})\n` +
+      `curl -sX POST '${origin}/api/charts/${format}${scaleQuery}' \\\n` +
+      `  -H 'Content-Type: application/json' \\\n` +
+      authHeaderLine +
+      `  -d '${payloadCompact.replace(/'/g, "'\\''")}' -o chart.${format}\n\n` +
+      `# Persistent /s/{id} short link\n` +
+      `curl -sX POST '${origin}/api/charts/short-links?format=${format}${slScaleParam}' \\\n` +
+      `  -H 'Content-Type: application/json' \\\n` +
+      authHeaderLine +
+      `  -d '${payloadCompact.replace(/'/g, "'\\''")}'`;
+
+    const openApiUrl = `${origin}/openapi.json`;
+    const n8nSnippet = JSON.stringify(
+      {
+        name: "Render Chart via charts-rs-web",
+        type: "n8n-nodes-base.httpRequest",
+        typeVersion: 4.2,
+        parameters: {
+          method: "POST",
+          url: `${origin}/api/charts/short-links?format=${format}${slScaleParam}`,
+          sendHeaders: Boolean(trimmedKey),
+          headerParameters: trimmedKey
+            ? {
+                parameters: [
+                  {
+                    name: "Authorization",
+                    value: `Bearer ${trimmedKey}`,
+                  },
+                ],
+              }
+            : undefined,
+          sendBody: true,
+          specifyBody: "json",
+          jsonBody: payloadPretty,
+        },
+      },
+      null,
+      2,
+    );
+
+    const cardFmt = format === "pdf" ? "png" : format;
+    const cardScale =
+      cardFmt !== "svg" && cardFmt !== "pdf" ? `&scale=${scale}` : "";
+    const chartUrl =
+      workflowMintedUrl ||
+      `${origin}/api/charts?format=${cardFmt}${cardScale}&opts=${encodeURIComponent(payloadCompact)}`;
+    const cardTitle =
+      typeof activePayload.title_text === "string" &&
+      activePayload.title_text.trim()
+        ? activePayload.title_text.trim()
+        : "Charts-rs Report";
+
+    const feishuCardJson = JSON.stringify(
+      {
+        msg_type: "interactive",
+        card: {
+          header: {
+            template: "blue",
+            title: { tag: "plain_text", content: cardTitle },
+          },
+          elements: [
+            {
+              tag: "markdown",
+              content: `![${cardTitle}](${chartUrl})`,
+            },
+            {
+              tag: "action",
+              actions: [
+                {
+                  tag: "button",
+                  text: { tag: "plain_text", content: "Open Chart" },
+                  type: "primary",
+                  url: chartUrl,
+                },
+              ],
+            },
+          ],
+        },
+      },
+      null,
+      2,
+    );
+
+    const wecomCardJson = JSON.stringify(
+      {
+        msgtype: "news",
+        news: {
+          articles: [
+            {
+              title: cardTitle,
+              description: `Rendered by charts-rs-web (${cardFmt.toUpperCase()})`,
+              url: chartUrl,
+              picurl: chartUrl,
+            },
+          ],
+        },
+      },
+      null,
+      2,
+    );
+
+    const tabs: Array<{ key: WorkflowTab; label: string }> = [
+      { key: "curl", label: this.t("workflowTabCurl") },
+      { key: "openapi", label: this.t("workflowTabOpenApi") },
+      { key: "n8n", label: this.t("workflowTabN8n") },
+      { key: "cards", label: this.t("workflowTabCards") },
+    ];
+
+    return (
+      <Modal
+        title={this.t("workflowTitle")}
+        open={workflowOpen}
+        onCancel={this.closeWorkflowModal}
+        footer={null}
+        width={680}
+      >
+        <p className="mcp-lead">{this.t("workflowLead")}</p>
+
+        <section className="mcp-section">
+          <div className="mcp-label">{this.t("workflowProKeyLabel")}</div>
+          <div className="workflow-key-row">
+            <Input.Password
+              value={proKey}
+              onChange={(e) => this.handleProKeyChange(e.target.value)}
+              placeholder={this.t("workflowProKeyPlaceholder")}
+              allowClear
+            />
+            <Button
+              size="small"
+              loading={workflowMinting}
+              onClick={() => void this.mintWorkflowUrl("short_link")}
+            >
+              {this.t("workflowMintShortLink")}
+            </Button>
+            <Button
+              size="small"
+              loading={workflowMinting}
+              onClick={() => void this.mintWorkflowUrl("signed_url")}
+            >
+              {this.t("workflowMintSignedUrl")}
+            </Button>
+          </div>
+          <p className="workflow-hint">{this.t("workflowProKeyHint")}</p>
+        </section>
+
+        <div className="workflow-tabs" role="tablist">
+          {tabs.map((tab) => (
+            <button
+              key={tab.key}
+              type="button"
+              role="tab"
+              aria-selected={workflowTab === tab.key}
+              className={`workflow-tab${workflowTab === tab.key ? " active" : ""}`}
+              onClick={() => this.setState({ workflowTab: tab.key })}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+
+        {workflowTab === "curl" && (
+          <section className="mcp-section">
+            {this.renderMcpCode(curlSnippet, this.t("workflowCurlCopied"))}
+          </section>
+        )}
+
+        {workflowTab === "openapi" && (
+          <>
+            <section className="mcp-section">
+              <div className="mcp-label">{this.t("workflowOpenApiUrl")}</div>
+              {this.renderMcpCode(openApiUrl, this.t("workflowOpenApiCopied"))}
+            </section>
+            <p className="mcp-note">{this.t("workflowOpenApiGuide")}</p>
+          </>
+        )}
+
+        {workflowTab === "n8n" && (
+          <section className="mcp-section">
+            {this.renderMcpCode(n8nSnippet, this.t("workflowN8nCopied"))}
+          </section>
+        )}
+
+        {workflowTab === "cards" && (
+          <>
+            <section className="mcp-section">
+              <div className="mcp-label">{this.t("workflowFeishuCard")}</div>
+              {this.renderMcpCode(feishuCardJson, this.t("workflowCardCopied"))}
+            </section>
+            <section className="mcp-section">
+              <div className="mcp-label">{this.t("workflowWecomCard")}</div>
+              {this.renderMcpCode(wecomCardJson, this.t("workflowCardCopied"))}
+            </section>
+            <p className="mcp-note">{this.t("workflowUrlPreviewNote")}</p>
+          </>
+        )}
       </Modal>
     );
   }
@@ -3037,6 +3364,16 @@ class App extends Component<any, AppState> {
             </div>
 
             <div className="topbar-right">
+              <Tooltip title={t("workflowTooltip")}>
+                <Button
+                  type="text"
+                  className="topbar-btn"
+                  onClick={this.openWorkflowModal}
+                >
+                  {t("workflow")}
+                </Button>
+              </Tooltip>
+
               <Tooltip title={t("mcpTooltip")}>
                 <Button
                   type="text"
@@ -3714,6 +4051,7 @@ class App extends Component<any, AppState> {
           )}
 
           {this.renderMcpGuide()}
+          {this.renderWorkflowModal()}
           {this.renderSourceConvertModal()}
         </div>
       </ConfigProvider>

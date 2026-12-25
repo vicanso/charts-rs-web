@@ -148,6 +148,7 @@ fn build_router(state: ControllerState) -> Router {
 
     Router::new()
         .route("/ping", get(ping))
+        .route("/openapi.json", get(get_openapi_json))
         .route("/llms.txt", get(get_llms_txt))
         .route("/llms-full.txt", get(get_llms_full_txt))
         .route("/api/basic-info", get(get_basic_info))
@@ -164,7 +165,7 @@ fn build_router(state: ControllerState) -> Router {
         .with_state(state)
 }
 
-fn extract_pro_key_from_request(headers: &HeaderMap, uri: &Uri) -> Option<String> {
+pub(crate) fn extract_pro_key_from_request(headers: &HeaderMap, uri: &Uri) -> Option<String> {
     if let Some(auth_val) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -194,7 +195,7 @@ fn extract_pro_key_from_request(headers: &HeaderMap, uri: &Uri) -> Option<String
     None
 }
 
-fn extract_client_ip(headers: &HeaderMap, extensions: &Extensions) -> String {
+pub(crate) fn extract_client_ip(headers: &HeaderMap, extensions: &Extensions) -> String {
     if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
         && let Some(ip) = xff
             .split(',')
@@ -215,7 +216,7 @@ fn extract_client_ip(headers: &HeaderMap, extensions: &Extensions) -> String {
     "unknown".to_string()
 }
 
-fn render_limits_for_tier(tier: &AuthTier, pro_cfg: &ProKeyConfig) -> RenderLimits {
+pub(crate) fn render_limits_for_tier(tier: &AuthTier, pro_cfg: &ProKeyConfig) -> RenderLimits {
     let mut limits = must_new_render_limits();
     if tier.is_pro() {
         limits.max_json_bytes = limits.max_json_bytes.max(pro_cfg.pro_max_json_bytes);
@@ -247,7 +248,10 @@ fn signed_url_error(message: &str, code: &str, status: u16) -> HttpError {
     }
 }
 
-fn effective_watermark_text(watermark: &WatermarkConfig, tier: &AuthTier) -> Option<String> {
+pub(crate) fn effective_watermark_text(
+    watermark: &WatermarkConfig,
+    tier: &AuthTier,
+) -> Option<String> {
     if tier.is_pro() || !watermark.enabled {
         return None;
     }
@@ -388,6 +392,21 @@ async fn authenticate_signed_url_request(
     )))
 }
 
+pub(crate) fn rate_limited_response(retry_after_secs: u64) -> Response {
+    let mut resp = HttpError {
+        message: "rate limit exceeded; retry later".to_string(),
+        category: "rate_limit".to_string(),
+        code: "rate_limited".to_string(),
+        status: 429,
+        extra: None,
+    }
+    .into_response();
+    if let Ok(val) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+        resp.headers_mut().insert(header::RETRY_AFTER, val);
+    }
+    resp
+}
+
 async fn pro_auth_and_rate_limit(
     State(state): State<ControllerState>,
     mut req: Request<Body>,
@@ -417,18 +436,7 @@ async fn pro_auth_and_rate_limit(
     if let RateLimitDecision::Limited { retry_after_secs } =
         state.rate_limiter.check_and_take(&bucket_key, rpm)
     {
-        let mut resp = HttpError {
-            message: "rate limit exceeded; retry later".to_string(),
-            category: "rate_limit".to_string(),
-            code: "rate_limited".to_string(),
-            status: 429,
-            extra: None,
-        }
-        .into_response();
-        if let Ok(val) = HeaderValue::from_str(&retry_after_secs.to_string()) {
-            resp.headers_mut().insert(header::RETRY_AFTER, val);
-        }
-        return resp;
+        return rate_limited_response(retry_after_secs);
     }
 
     req.extensions_mut().insert(tier);
@@ -838,6 +846,25 @@ async fn get_llms_full_txt(headers: HeaderMap) -> HttpResult<Response> {
     ));
     *lock.write() = Some((epoch, payload.clone()));
     Ok(payload.to_response(&headers))
+}
+
+async fn get_openapi_json(State(state): State<ControllerState>, headers: HeaderMap) -> Response {
+    let server_url = if !state.short_links.base_url().is_empty() {
+        state.short_links.base_url().to_string()
+    } else {
+        resolve_request_origin(&headers).unwrap_or_default()
+    };
+    let spec = crate::openapi::build_openapi_spec(&server_url);
+    let mut resp = Json(spec).into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=60"),
+    );
+    resp.headers_mut().insert(
+        header::VARY,
+        HeaderValue::from_static("host, x-forwarded-proto"),
+    );
+    resp
 }
 
 /// 返回图表默认使用的字体(Roboto)，
@@ -1263,17 +1290,17 @@ fn render_chart_value_with_watermark(
     encode_svg_owned(svg, format, quality, scale, limits)
 }
 
-struct RenderSpec<'a> {
-    format: FormatType,
-    quality_override: Option<u8>,
-    scale: f32,
-    limits: &'a RenderLimits,
-    repair_override: Option<bool>,
-    watermark_text: Option<&'a str>,
-    norm_env: &'a NormalizeEnv,
+pub(crate) struct RenderSpec<'a> {
+    pub(crate) format: FormatType,
+    pub(crate) quality_override: Option<u8>,
+    pub(crate) scale: f32,
+    pub(crate) limits: &'a RenderLimits,
+    pub(crate) repair_override: Option<bool>,
+    pub(crate) watermark_text: Option<&'a str>,
+    pub(crate) norm_env: &'a NormalizeEnv,
 }
 
-fn render_chart_value_with_env(
+pub(crate) fn render_chart_value_with_env(
     chart_type: &str,
     value: &serde_json::Value,
     spec: &RenderSpec<'_>,
@@ -1309,7 +1336,7 @@ fn render_chart_value_with_env(
     })
 }
 
-fn validate_render_input_with_limits(
+pub(crate) fn validate_render_input_with_limits(
     params: &[u8],
     query_scale: Option<f32>,
     limits: &RenderLimits,
@@ -1763,20 +1790,20 @@ struct PreviewShortLinkQuery {
 }
 
 #[derive(Serialize)]
-struct CreateShortLinkResponse {
-    id: String,
-    path: String,
-    url: String,
-    format: String,
-    scale: f32,
-    ttl: Option<u64>,
-    expires_at: Option<i64>,
-    applied_fixes: usize,
+pub(crate) struct CreateShortLinkResponse {
+    pub(crate) id: String,
+    pub(crate) path: String,
+    pub(crate) url: String,
+    pub(crate) format: String,
+    pub(crate) scale: f32,
+    pub(crate) ttl: Option<u64>,
+    pub(crate) expires_at: Option<i64>,
+    pub(crate) applied_fixes: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
-    auto_font: Option<String>,
-    watermarked: bool,
-    expose_meta: bool,
-    signed_read: bool,
+    pub(crate) auto_font: Option<String>,
+    pub(crate) watermarked: bool,
+    pub(crate) expose_meta: bool,
+    pub(crate) signed_read: bool,
 }
 
 #[derive(Serialize)]
@@ -1810,26 +1837,39 @@ fn parse_short_link_id_and_ext(raw: &str) -> (&str, Option<FormatType>) {
     }
 }
 
-fn build_short_link_url(base_url: &str, headers: &HeaderMap, path: &str) -> String {
-    if !base_url.is_empty() {
-        return format!("{base_url}{path}");
-    }
-    if let Some(host) = headers
+pub(crate) fn resolve_request_origin(headers: &HeaderMap) -> Option<String> {
+    let host = headers
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
-        .filter(|h| !h.is_empty())
-    {
-        let proto = headers
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(',').next())
-            .map(str::trim)
-            .filter(|p| *p == "http" || *p == "https")
-            .unwrap_or("http");
-        return format!("{proto}://{host}{path}");
+        .filter(|h| !h.is_empty())?;
+    let proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(str::trim)
+        .filter(|p| *p == "http" || *p == "https")
+        .unwrap_or("http");
+    Some(format!("{proto}://{host}"))
+}
+
+pub(crate) fn build_short_link_url_with_origin(
+    base_url: &str,
+    origin: Option<&str>,
+    path: &str,
+) -> String {
+    if !base_url.is_empty() {
+        return format!("{base_url}{path}");
+    }
+    if let Some(origin) = origin.filter(|s| !s.is_empty()) {
+        return format!("{origin}{path}");
     }
     path.to_string()
+}
+
+fn build_short_link_url(base_url: &str, headers: &HeaderMap, path: &str) -> String {
+    let origin = resolve_request_origin(headers);
+    build_short_link_url_with_origin(base_url, origin.as_deref(), path)
 }
 
 fn merge_source_normalization(original: &mut serde_json::Value, normalized: &serde_json::Value) {
@@ -1857,6 +1897,23 @@ fn merge_source_normalization(original: &mut serde_json::Value, normalized: &ser
     *original = serde_json::Value::Object(updated);
 }
 
+pub(crate) struct PersistShortLinkCoreParams<'a> {
+    pub(crate) short_links: &'a ShortLinkService,
+    pub(crate) pro_keys: &'a ProKeyService,
+    pub(crate) watermark: &'a WatermarkConfig,
+    pub(crate) normalize_env: &'a NormalizeEnv,
+    pub(crate) origin: Option<&'a str>,
+    pub(crate) tier: AuthTier,
+    pub(crate) value: serde_json::Value,
+    pub(crate) format: FormatType,
+    pub(crate) scale: f32,
+    pub(crate) limits: RenderLimits,
+    pub(crate) repair_override: Option<bool>,
+    pub(crate) ttl: Option<u64>,
+    pub(crate) expose_meta: Option<bool>,
+    pub(crate) signed_read: bool,
+}
+
 struct PersistShortLinkParams<'a> {
     state: &'a ControllerState,
     headers: &'a HeaderMap,
@@ -1874,9 +1931,35 @@ struct PersistShortLinkParams<'a> {
 async fn persist_short_link_from_value(
     params: PersistShortLinkParams<'_>,
 ) -> HttpResult<CreateShortLinkResponse> {
-    let PersistShortLinkParams {
-        state,
-        headers,
+    let origin = resolve_request_origin(params.headers);
+    persist_short_link_core(PersistShortLinkCoreParams {
+        short_links: &params.state.short_links,
+        pro_keys: &params.state.pro_keys,
+        watermark: &params.state.watermark,
+        normalize_env: &params.state.normalize_env,
+        origin: origin.as_deref(),
+        tier: params.tier,
+        value: params.value,
+        format: params.format,
+        scale: params.scale,
+        limits: params.limits,
+        repair_override: params.repair_override,
+        ttl: params.ttl,
+        expose_meta: params.expose_meta,
+        signed_read: params.signed_read,
+    })
+    .await
+}
+
+pub(crate) async fn persist_short_link_core(
+    params: PersistShortLinkCoreParams<'_>,
+) -> HttpResult<CreateShortLinkResponse> {
+    let PersistShortLinkCoreParams {
+        short_links,
+        pro_keys,
+        watermark,
+        normalize_env,
+        origin,
         tier,
         mut value,
         format,
@@ -1888,14 +1971,14 @@ async fn persist_short_link_from_value(
         signed_read,
     } = params;
 
-    state.short_links.resolve_ttl_for_tier(&tier, ttl)?;
-    let watermarked = !tier.is_pro() && state.watermark.enabled;
+    short_links.resolve_ttl_for_tier(&tier, ttl)?;
+    let watermarked = !tier.is_pro() && watermark.enabled;
     let chart_type = value
         .get("type")
         .and_then(|item| item.as_str())
         .unwrap_or_default()
         .to_string();
-    let norm_env = state.normalize_env.clone();
+    let norm_env = normalize_env.clone();
     let (persisted_value, applied_fixes, auto_font) =
         tokio::task::spawn_blocking(move || -> HttpResult<_> {
             maps::init_builtin_maps();
@@ -1965,8 +2048,7 @@ async fn persist_short_link_from_value(
         .await
         .map_err(|err| HttpError::new_with_category(&err.to_string(), "render_task"))??;
 
-    let created = state
-        .short_links
+    let created = short_links
         .create_with_options(
             format.as_str(),
             scale,
@@ -1984,13 +2066,13 @@ async fn persist_short_link_from_value(
         let read_exp = created
             .expires_at
             .unwrap_or_else(|| created.created_at + 86_400);
-        let secret = short_link_read_secret(&state.pro_keys.config().master_secret);
+        let secret = short_link_read_secret(&pro_keys.config().master_secret);
         let sig = sign_short_link_read_hmac(&secret, &created.id, read_exp);
         format!("{}?exp={read_exp}&sig={sig}", created.path)
     } else {
         created.path.clone()
     };
-    let url = build_short_link_url(state.short_links.base_url(), headers, &path);
+    let url = build_short_link_url_with_origin(short_links.base_url(), origin, &path);
 
     Ok(CreateShortLinkResponse {
         id: created.id,
@@ -7815,6 +7897,110 @@ flowchart LR
                 .unwrap()
                 .to_bytes()
                 .starts_with(b"%PDF-")
+        );
+    }
+
+    #[tokio::test]
+    async fn openapi_json_resolves_server_url_and_schemas() {
+        use crate::config::ShortLinkConfig;
+        use crate::short_link::{MemoryStore, ShortLinkStore};
+        use tower::ServiceExt;
+
+        let store: Arc<dyn ShortLinkStore> = Arc::new(MemoryStore::new(32));
+        let short_links = Arc::new(ShortLinkService::new(
+            store.clone(),
+            ShortLinkConfig {
+                base_url: String::new(),
+                ..Default::default()
+            },
+        ));
+        let pro_keys = Arc::new(ProKeyService::new_memory(ProKeyConfig::default()));
+        let app = new_router_with_services(short_links, pro_keys.clone());
+
+        let fallback_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/openapi.json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fallback_res.status(), StatusCode::OK);
+        assert_eq!(
+            fallback_res.headers().get(header::VARY).unwrap(),
+            "host, x-forwarded-proto"
+        );
+        let fallback_json: serde_json::Value =
+            serde_json::from_slice(&fallback_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(fallback_json["openapi"], "3.1.0");
+        assert_eq!(fallback_json["servers"][0]["url"], "http://127.0.0.1:5000");
+        assert_eq!(
+            fallback_json["components"]["securitySchemes"]["BearerAuth"]["scheme"],
+            "bearer"
+        );
+
+        let forwarded_res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/openapi.json")
+                    .header(header::HOST, "charts.example.com")
+                    .header("x-forwarded-proto", "https")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(forwarded_res.status(), StatusCode::OK);
+        let forwarded_json: serde_json::Value = serde_json::from_slice(
+            &forwarded_res
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            forwarded_json["servers"][0]["url"],
+            "https://charts.example.com"
+        );
+        assert!(forwarded_json["paths"]["/api/charts/png"]["post"].is_object());
+        assert!(forwarded_json["paths"]["/api/reports/render"]["post"].is_object());
+
+        let configured_links = Arc::new(ShortLinkService::new(
+            store,
+            ShortLinkConfig {
+                base_url: "https://configured.example.com".to_string(),
+                ..Default::default()
+            },
+        ));
+        let configured_app = new_router_with_services(configured_links, pro_keys);
+        let configured_res = configured_app
+            .oneshot(
+                Request::builder()
+                    .uri("/openapi.json")
+                    .header(header::HOST, "ignored-host.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(configured_res.status(), StatusCode::OK);
+        let configured_json: serde_json::Value = serde_json::from_slice(
+            &configured_res
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            configured_json["servers"][0]["url"],
+            "https://configured.example.com"
         );
     }
 }

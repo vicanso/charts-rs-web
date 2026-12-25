@@ -1,3 +1,9 @@
+use axum::Router;
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::Request;
+use axum::middleware::{Next, from_fn_with_state};
+use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use charts_rs::{RenderLimits, SchemaLevel, ValidationIssue};
@@ -20,12 +26,16 @@ use std::sync::{Arc, OnceLock};
 
 use crate::cache;
 use crate::config::{
-    WatermarkConfig, must_new_mcp_config, must_new_render_limits, must_new_watermark_config,
+    ShortLinkConfig, WatermarkConfig, must_new_mcp_config, must_new_pro_key_config,
+    must_new_render_limits, must_new_watermark_config,
 };
 use crate::controller::{
-    DEFAULT_MCP_SCALE, FormatType, encode_svg_owned, extract_and_strip_scale, normalize_chart_type,
-    validate_scale,
+    CreateShortLinkResponse, DEFAULT_MCP_SCALE, FormatType, PersistShortLinkCoreParams,
+    encode_svg_owned, extract_and_strip_scale, extract_client_ip, extract_pro_key_from_request,
+    normalize_chart_type, persist_short_link_core, rate_limited_response, render_limits_for_tier,
+    resolve_request_origin, validate_render_input_with_limits, validate_scale,
 };
+use crate::error::HttpError;
 use crate::examples::{self, ExampleItem};
 use crate::llms;
 use crate::maps;
@@ -35,6 +45,10 @@ use crate::normalize::{
     NormalizationReport, NormalizeEnv, collect_font_warnings_with_fonts, loaded_fonts_ordered,
     normalize_chart_value_env, normalize_diagram_input_env,
 };
+use crate::pro_key::{AuthTier, ProKeyService, RateLimitDecision, RateLimiter};
+use crate::report::{self, ReportRenderRequest};
+use crate::short_link::{MemoryStore, ShortLinkService, ShortLinkStore};
+use crate::template::{self, TemplateSpec};
 
 fn server_instructions() -> String {
     format!(
@@ -42,8 +56,8 @@ fn server_instructions() -> String {
 {CHART_SELECTION_PRINCIPLE} Prefer dedicated core JSON charts over Mermaid chart adapters whenever structured validation, dual axes, formatters, themes, or `MultiChart` alignment are needed. \
 Workflow: (1) Call `list_chart_types` (or read `charts://selection-guide` and other `charts://` resources) to inspect all {} supported chart types (including `multi` and 8 diagram DSLs: `mermaid`, `dot`, `dbml`, `wavedrom`, `svgbob`, `plantuml`, `c4`, `d2`), 10 deterministic source-format transpilers (`sources`), disambiguation rules, live themes, loaded fonts, registered GeoJSON maps, and limits. \
 (2) Call `get_chart_schema` (default `essential`) for the chosen `chart_type` to get its JSON Schema with live `theme`/`font_family`/`geo_json` enums, `selection_guide`, `disambiguation_rules`, `diagram_capabilities`, and curated examples; pass `diagram_type` with `chart_type: \"mermaid\"` to filter the {} canonical Mermaid examples (including Mermaid C4). \
-(3) Call `render_chart` for JSON charts or `validate_diagram` / `render_diagram` for diagram source text, or `convert_source` to transpile SQL DDL / OpenAPI / JSON Schema / GraphQL / Protobuf / Markdown / Cargo / Go / npm lockfiles into Mermaid or DOT. Self-correction loop: run `validate_chart` / `validate_diagram` -> apply returned `suggestion` / `expected` / `line` fixes -> retry `render_chart` / `render_diagram`. Raster formats (`png` default, `jpeg`, `webp`) default to `scale: 2` (range `1`–`4`) and lossless RGBA PNG (`quality: 0`); vector `pdf` returns an embedded `application/pdf` blob resource (default `scale: 1`); `allow_links` defaults to `false` across all diagram languages. \
-Important: If the chart contains Chinese/Japanese/Korean (CJK) text, set `font_family` to a loaded CJK font (e.g. `Noto Sans SC`); otherwise `charts-rs` silently falls back to `Roboto` for text measurement and rasterized PNGs / embedded PDFs may miss CJK glyphs. \
+(3) Call `render_chart` for JSON charts, `validate_diagram` / `render_diagram` for diagram source text, `render_report` for multi-chart Markdown reports (multi-page A4 vector PDF or tall PNG/SVG card), `render_template` for named presets (`weekly_kpi`, `daily_inspection`, `sql_insight`, `billing_statement`, `weekly_report`) or inline templates, or `convert_source` to transpile SQL DDL / OpenAPI / JSON Schema / GraphQL / Protobuf / Markdown / Cargo / Go / npm lockfiles into Mermaid or DOT. Pass `output: \"short_link\"` on `render_chart`, `render_diagram`, `render_report`, or `render_template` to persist a reachable `/s/{{id}}` URL + `markdown_image` instead of inline blobs (`ttl` capped at 24h for Free tier; 30d default / 90d cap and unwatermarked rendering with Pro Key via `Authorization: Bearer`, `X-Pro-Key`, or `/mcp?key=`). Self-correction loop: run `validate_chart` / `validate_diagram` -> apply returned `suggestion` / `expected` / `line` fixes -> retry `render_chart` / `render_diagram`. Raster formats (`png` default, `jpeg`, `webp`) default to `scale: 2` (range `1`–`4`) and lossless RGBA PNG (`quality: 0`); vector `pdf` returns an embedded `application/pdf` blob resource (default `scale: 1`); `allow_links` defaults to `false` across all diagram languages. \
+Important: If the chart contains Chinese/Japanese/Korean (CJK) text, omit `font_family` for automatic CJK fallback (`Noto Sans SC` / `CHARTS_DEFAULTCJKFONT`) or explicitly specify a loaded CJK font. \
 For whole-service/HTTP API documentation rather than single-chart rendering, read MCP resources `charts://llms.txt` (concise guide) or `charts://llms-full.txt` (complete reference); prefer `list_chart_types`, `charts://selection-guide`, and `get_chart_schema` for normal rendering to keep context compact.",
         charts_rs::version(),
         charts_rs::list_chart_types().len(),
@@ -302,6 +316,15 @@ struct ValidateChartParams {
     options: Map<String, Value>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(inline)]
+enum McpOutputMode {
+    #[default]
+    Inline,
+    ShortLink,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 struct RenderChartParams {
     /// Chart type to render.
@@ -317,6 +340,15 @@ struct RenderChartParams {
     /// Whether to apply deterministic ingress repairs (strip Markdown fences, normalize theme/enum casing, numeric/boolean strings). Defaults to server config `defaultRepair` (true).
     #[serde(default)]
     repair: Option<bool>,
+    /// Delivery mode: "inline" (default, returns embedded image/PDF/SVG) or "short_link" (persists a `/s/{id}` URL + `markdown_image`).
+    #[serde(default)]
+    output: Option<McpOutputMode>,
+    /// Optional short-link TTL in seconds when `output: "short_link"` (Free max 86400; Pro default 30d, max 90d).
+    #[serde(default)]
+    ttl: Option<u64>,
+    /// Whether `/s/{id}` short links require an HMAC `?exp=...&sig=...` read token when `output: "short_link"`.
+    #[serde(default)]
+    signed_read: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -378,6 +410,84 @@ struct RenderDiagramParams {
     /// Whether to apply deterministic ingress repairs (strip BOM, normalize CRLF, strip enclosing Markdown fences). Defaults to server config `defaultRepair` (true).
     #[serde(default)]
     repair: Option<bool>,
+    /// Delivery mode: "inline" (default, returns embedded image/PDF/SVG) or "short_link" (persists a `/s/{id}` URL + `markdown_image`).
+    #[serde(default)]
+    output: Option<McpOutputMode>,
+    /// Optional short-link TTL in seconds when `output: "short_link"`.
+    #[serde(default)]
+    ttl: Option<u64>,
+    /// Whether `/s/{id}` short links require an HMAC `?exp=...&sig=...` read token when `output: "short_link"`.
+    #[serde(default)]
+    signed_read: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct RenderReportParams {
+    /// Markdown report text supporting `#`..`###` headings, lists, GFM tables, `---` page breaks, and fenced chart/diagram blocks.
+    markdown: String,
+    /// Optional override title printed in running header / first page header.
+    #[serde(default)]
+    title: Option<String>,
+    /// Optional theme name propagated to embedded charts that omit `theme`.
+    #[serde(default)]
+    theme: Option<String>,
+    /// Optional font family override for prose and embedded charts.
+    #[serde(default)]
+    font_family: Option<String>,
+    /// Output format: "pdf" (default, multi-page A4 vector PDF), "png", "svg", "webp", or "jpeg".
+    #[serde(default)]
+    format: Option<ImageFormat>,
+    /// Optional raster scale factor in 1.0..=4.0 (default 2.0 for raster, 1.0 for PDF/SVG).
+    #[serde(default)]
+    scale: Option<f32>,
+    /// JPEG/WebP quality (1..=100; 0 keeps lossless PNG).
+    #[serde(default)]
+    quality: Option<u8>,
+    /// Whether to normalize & repair embedded charts/diagrams (defaults to server `defaultRepair`).
+    #[serde(default)]
+    repair: Option<bool>,
+    /// Delivery mode: "inline" (default) or "short_link".
+    #[serde(default)]
+    output: Option<McpOutputMode>,
+    /// Optional short-link TTL in seconds when `output: "short_link"`.
+    #[serde(default)]
+    ttl: Option<u64>,
+    /// Whether `/s/{id}` short links require an HMAC read token when `output: "short_link"`.
+    #[serde(default)]
+    signed_read: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct RenderTemplateParams {
+    /// Named built-in or custom preset (e.g. "weekly_kpi", "daily_inspection", "sql_insight", "billing_statement", "weekly_report"). Exactly one of `preset` or `template` is required.
+    #[serde(default)]
+    preset: Option<String>,
+    /// Inline Chart JSON object or Markdown template string with `{{path}}` / `{{$json:path}}` / `{{#each}}` placeholders.
+    #[serde(default)]
+    template: Option<Value>,
+    /// JSON object binding variables referenced by `preset` or `template`.
+    data: Value,
+    /// Output format ("pdf" default for Markdown templates, "png" default for Chart JSON templates).
+    #[serde(default)]
+    format: Option<ImageFormat>,
+    /// Optional raster scale factor in 1.0..=4.0 (default 2.0 for raster, 1.0 for PDF/SVG).
+    #[serde(default)]
+    scale: Option<f32>,
+    /// JPEG/WebP quality (1..=100; 0 keeps lossless PNG).
+    #[serde(default)]
+    quality: Option<u8>,
+    /// Whether to normalize & repair rendered output (defaults to server `defaultRepair`).
+    #[serde(default)]
+    repair: Option<bool>,
+    /// Delivery mode: "inline" (default) or "short_link".
+    #[serde(default)]
+    output: Option<McpOutputMode>,
+    /// Optional short-link TTL in seconds when `output: "short_link"`.
+    #[serde(default)]
+    ttl: Option<u64>,
+    /// Whether `/s/{id}` short links require an HMAC read token when `output: "short_link"`.
+    #[serde(default)]
+    signed_read: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1456,7 +1566,7 @@ struct McpRenderOptions {
 }
 
 async fn render_validated_options_with_metadata(
-    chart_type: &'static str,
+    chart_type: &str,
     mut options: Value,
     opts: McpRenderOptions,
 ) -> Result<CallToolResult, ErrorData> {
@@ -1519,10 +1629,14 @@ async fn render_validated_options_with_metadata(
             Err(err) => return Ok(CallToolResult::error(vec![ContentBlock::text(err.message)])),
         }
     } else {
+        let chart_type_owned = chart_type.to_string();
         let rendered = tokio::task::spawn_blocking(move || {
-            let mut svg =
-                charts_rs::render_chart_from_value_with_limits(chart_type, &options, &limits)
-                    .map_err(|e| e.to_string())?;
+            let mut svg = charts_rs::render_chart_from_value_with_limits(
+                &chart_type_owned,
+                &options,
+                &limits,
+            )
+            .map_err(|e| e.to_string())?;
             if watermark.enabled {
                 svg = crate::watermark::apply_watermark(&svg, &watermark.text);
             }
@@ -1544,6 +1658,136 @@ async fn render_validated_options_with_metadata(
     Ok(CallToolResult::success(format_render_success_blocks(
         chart_type, format, &data, &warnings, &report,
     )))
+}
+
+fn format_report_success_blocks(
+    format: FormatType,
+    data: &[u8],
+    page_count: usize,
+    applied_fixes: usize,
+    auto_font: Option<&str>,
+) -> Vec<ContentBlock> {
+    match format {
+        FormatType::Svg => {
+            let mut blocks = vec![ContentBlock::text(
+                String::from_utf8_lossy(data).to_string(),
+            )];
+            if applied_fixes > 0 || auto_font.is_some() {
+                let mut meta = Map::new();
+                meta.insert("chart_type".to_string(), json!("markdown_report"));
+                if applied_fixes > 0 {
+                    meta.insert("applied_fixes_count".to_string(), json!(applied_fixes));
+                }
+                if let Some(font) = auto_font {
+                    meta.insert("auto_font".to_string(), json!(font));
+                }
+                blocks.push(ContentBlock::text(
+                    serde_json::to_string_pretty(&Value::Object(meta)).unwrap_or_default(),
+                ));
+            }
+            blocks
+        }
+        FormatType::Pdf => {
+            let mut summary = format!(
+                "Rendered the markdown_report ({} page(s)) as {} ({} bytes).",
+                page_count,
+                format.mime(),
+                data.len()
+            );
+            if let Some(font) = auto_font {
+                summary.push_str(&format!("\nAuto-selected CJK font: {font}"));
+            }
+            if applied_fixes > 0 {
+                summary.push_str(&format!("\nApplied fixes: {applied_fixes}"));
+            }
+            vec![
+                ContentBlock::resource(
+                    ResourceContents::blob(
+                        STANDARD.encode(data),
+                        "charts://rendered/markdown_report.pdf",
+                    )
+                    .with_mime_type(format.mime()),
+                ),
+                ContentBlock::text(summary),
+            ]
+        }
+        _ => {
+            let mut summary = format!(
+                "Rendered the markdown_report as {} ({} bytes).",
+                format.mime(),
+                data.len()
+            );
+            if let Some(font) = auto_font {
+                summary.push_str(&format!("\nAuto-selected CJK font: {font}"));
+            }
+            if applied_fixes > 0 {
+                summary.push_str(&format!("\nApplied fixes: {applied_fixes}"));
+            }
+            vec![
+                ContentBlock::image(STANDARD.encode(data), format.mime()),
+                ContentBlock::text(summary),
+            ]
+        }
+    }
+}
+
+fn resolve_mcp_scale(
+    format: FormatType,
+    scale_override: Option<f32>,
+    body_scale: Option<f32>,
+) -> Result<f32, CallToolResult> {
+    let default_scale = if matches!(format, FormatType::Svg | FormatType::Pdf) {
+        1.0
+    } else {
+        DEFAULT_MCP_SCALE
+    };
+    match scale_override {
+        Some(s) => validate_scale(s)
+            .map_err(|err| CallToolResult::error(vec![ContentBlock::text(err.message)])),
+        None => Ok(body_scale.unwrap_or(default_scale)),
+    }
+}
+
+fn short_link_tool_result(
+    created: CreateShortLinkResponse,
+    alt_text: &str,
+    applied_fixes_override: Option<usize>,
+) -> CallToolResult {
+    let applied_fixes = applied_fixes_override
+        .map(|n| n.max(created.applied_fixes))
+        .unwrap_or(created.applied_fixes);
+    let safe_alt = alt_text
+        .replace(['[', ']', '\n', '\r'], " ")
+        .trim()
+        .to_string();
+    let alt = if safe_alt.is_empty() {
+        "chart".to_string()
+    } else {
+        safe_alt
+    };
+    let markdown_image = format!("![{alt}]({})", created.url);
+    let mut payload = json!({
+        "id": created.id,
+        "url": created.url,
+        "path": created.path,
+        "format": created.format,
+        "scale": created.scale,
+        "ttl": created.ttl,
+        "expires_at": created.expires_at,
+        "markdown_image": markdown_image,
+        "applied_fixes": applied_fixes,
+        "watermarked": created.watermarked,
+        "expose_meta": created.expose_meta,
+        "signed_read": created.signed_read,
+    });
+    if let Some(font) = created.auto_font
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("auto_font".to_string(), Value::String(font));
+    }
+    CallToolResult::success(vec![ContentBlock::text(
+        serde_json::to_string_pretty(&payload).unwrap_or_default(),
+    )])
 }
 
 fn static_resources() -> Vec<Resource> {
@@ -1764,10 +2008,42 @@ fn read_resource_value(uri: &str) -> Result<Value, ErrorData> {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct McpRequestContext {
+    pub tier: AuthTier,
+    pub origin: Option<String>,
+}
+
+#[derive(Clone)]
+struct McpHttpState {
+    pro_keys: Arc<ProKeyService>,
+    rate_limiter: Arc<RateLimiter>,
+}
+
+fn extract_mcp_request_context(ext: &rmcp::model::Extensions) -> McpRequestContext {
+    ext.get::<axum::http::request::Parts>()
+        .and_then(|parts| parts.extensions.get::<McpRequestContext>())
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn default_memory_short_links() -> Arc<ShortLinkService> {
+    let store: Arc<dyn ShortLinkStore> = Arc::new(MemoryStore::new(256));
+    Arc::new(ShortLinkService::new(store, ShortLinkConfig::default()))
+}
+
+#[derive(Clone)]
 pub struct ChartServer {
+    short_links: Arc<ShortLinkService>,
+    pro_keys: Arc<ProKeyService>,
     normalize_env: NormalizeEnv,
     watermark: WatermarkConfig,
+}
+
+impl Default for ChartServer {
+    fn default() -> Self {
+        Self::new(NormalizeEnv::Runtime, must_new_watermark_config())
+    }
 }
 
 impl std::fmt::Debug for ChartServer {
@@ -1776,9 +2052,35 @@ impl std::fmt::Debug for ChartServer {
     }
 }
 
+struct McpShortLinkRequest {
+    value: Value,
+    format: FormatType,
+    scale: f32,
+    limits: RenderLimits,
+    repair_override: Option<bool>,
+    ttl: Option<u64>,
+    signed_read: Option<bool>,
+}
+
 impl ChartServer {
     pub(crate) fn new(normalize_env: NormalizeEnv, watermark: WatermarkConfig) -> Self {
+        Self::new_with_services(
+            default_memory_short_links(),
+            Arc::new(ProKeyService::new_memory(must_new_pro_key_config())),
+            normalize_env,
+            watermark,
+        )
+    }
+
+    pub(crate) fn new_with_services(
+        short_links: Arc<ShortLinkService>,
+        pro_keys: Arc<ProKeyService>,
+        normalize_env: NormalizeEnv,
+        watermark: WatermarkConfig,
+    ) -> Self {
         Self {
+            short_links,
+            pro_keys,
             normalize_env,
             watermark,
         }
@@ -1786,18 +2088,176 @@ impl ChartServer {
 
     #[cfg(test)]
     pub(crate) fn with_normalize_env(normalize_env: NormalizeEnv) -> Self {
-        Self {
-            normalize_env,
-            watermark: WatermarkConfig::default(),
-        }
+        Self::new(normalize_env, WatermarkConfig::default())
     }
 
     #[cfg(test)]
     pub(crate) fn with_watermark(watermark: WatermarkConfig) -> Self {
-        Self {
-            normalize_env: NormalizeEnv::Runtime,
-            watermark,
+        Self::new(NormalizeEnv::Runtime, watermark)
+    }
+
+    fn effective_watermark(&self, tier: &AuthTier) -> WatermarkConfig {
+        WatermarkConfig {
+            enabled: !tier.is_pro() && self.watermark.enabled,
+            text: self.watermark.text.clone(),
         }
+    }
+
+    async fn persist_mcp_short_link(
+        &self,
+        req_ctx: &McpRequestContext,
+        req: McpShortLinkRequest,
+    ) -> Result<CreateShortLinkResponse, CallToolResult> {
+        persist_short_link_core(PersistShortLinkCoreParams {
+            short_links: &self.short_links,
+            pro_keys: &self.pro_keys,
+            watermark: &self.watermark,
+            normalize_env: &self.normalize_env,
+            origin: req_ctx.origin.as_deref(),
+            tier: req_ctx.tier.clone(),
+            value: req.value,
+            format: req.format,
+            scale: req.scale,
+            limits: req.limits,
+            repair_override: req.repair_override,
+            ttl: req.ttl,
+            expose_meta: None,
+            signed_read: req.signed_read.unwrap_or(false),
+        })
+        .await
+        .map_err(|err| CallToolResult::error(vec![ContentBlock::text(err.message)]))
+    }
+
+    async fn execute_markdown_report(
+        &self,
+        req_ctx: &McpRequestContext,
+        params: RenderReportParams,
+    ) -> Result<CallToolResult, ErrorData> {
+        let RenderReportParams {
+            markdown,
+            title,
+            theme,
+            font_family,
+            format,
+            scale: scale_override,
+            quality,
+            repair: repair_override,
+            output,
+            ttl,
+            signed_read,
+        } = params;
+        let format: FormatType = format.unwrap_or(ImageFormat::Pdf).into();
+        let output = output.unwrap_or_default();
+        let limits = render_limits_for_tier(&req_ctx.tier, self.pro_keys.config());
+        if markdown.len() > limits.max_json_bytes {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                "Report payload ({} bytes) exceeds max_json_bytes ({})",
+                markdown.len(),
+                limits.max_json_bytes
+            ))]));
+        }
+        let scale = match resolve_mcp_scale(format, scale_override, None) {
+            Ok(s) => s,
+            Err(err_res) => return Ok(err_res),
+        };
+        let quality = quality.unwrap_or(0).min(100);
+        let alt_text = title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("report")
+            .to_string();
+
+        if matches!(output, McpOutputMode::ShortLink) {
+            let mut obj = Map::new();
+            obj.insert("type".to_string(), json!("markdown_report"));
+            obj.insert("markdown".to_string(), Value::String(markdown));
+            if let Some(t) = title
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert("title".to_string(), Value::String(t));
+            }
+            if let Some(th) = theme
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert("theme".to_string(), Value::String(th));
+            }
+            if let Some(ff) = font_family
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert("font_family".to_string(), Value::String(ff));
+            }
+            if let Some(r) = repair_override {
+                obj.insert("repair".to_string(), json!(r));
+            }
+            obj.insert("quality".to_string(), json!(quality));
+
+            return match self
+                .persist_mcp_short_link(
+                    req_ctx,
+                    McpShortLinkRequest {
+                        value: Value::Object(obj),
+                        format,
+                        scale,
+                        limits,
+                        repair_override,
+                        ttl,
+                        signed_read,
+                    },
+                )
+                .await
+            {
+                Ok(created) => Ok(short_link_tool_result(created, &alt_text, None)),
+                Err(err_res) => Ok(err_res),
+            };
+        }
+
+        let wm_text = if !req_ctx.tier.is_pro() && self.watermark.enabled {
+            let trimmed = self.watermark.text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        } else {
+            None
+        };
+        let norm_env = self.normalize_env.clone();
+        let repair = repair_override.unwrap_or_else(|| norm_env.config().default_repair);
+        let rendered = tokio::task::spawn_blocking(move || {
+            report::render_markdown_report(
+                &ReportRenderRequest {
+                    markdown: &markdown,
+                    title: title.as_deref(),
+                    theme: theme.as_deref(),
+                    font_family: font_family.as_deref(),
+                    format,
+                    quality,
+                    scale,
+                    repair,
+                    watermark_text: wm_text.as_deref(),
+                },
+                &limits,
+                &norm_env,
+            )
+        })
+        .await
+        .map_err(|err| {
+            ErrorData::internal_error(format!("report render task failed: {err}"), None)
+        })?;
+
+        let rendered = match rendered {
+            Ok(res) => res,
+            Err(err) => {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(err.message)]));
+            }
+        };
+        Ok(CallToolResult::success(format_report_success_blocks(
+            format,
+            &rendered.bytes,
+            rendered.page_count,
+            rendered.applied_fixes,
+            rendered.auto_font.as_deref(),
+        )))
     }
 }
 
@@ -1912,7 +2372,7 @@ impl ChartServer {
     }
 
     #[tool(
-        description = "Normalize (optional repair + CJK default font auto-selection), pre-validate, and render a chart from JSON options to an image (png, jpeg, webp), vector PDF (pdf embedded resource), or SVG text. Raster formats default to `scale: 2` (range `1.0..=4.0`) and lossless RGBA PNG (`quality: 0`); vector `pdf` defaults to `scale: 1`. Defaults `allow_links` to `false` across all 8 diagram types and `repair` to `true`. Returns structured ValidationIssue errors if invalid, plus applied-fix metadata and non-blocking CJK/font warnings.",
+        description = "Normalize (optional repair + CJK default font auto-selection), pre-validate, and render a chart from JSON options to an image (png, jpeg, webp), vector PDF (pdf embedded resource), SVG text, or a reachable `/s/{id}` short link (`output: \"short_link\"`). Raster formats default to `scale: 2` (range `1.0..=4.0`) and lossless RGBA PNG (`quality: 0`); vector `pdf` defaults to `scale: 1`. Defaults `allow_links` to `false` across all 8 diagram types and `repair` to `true`. Returns structured ValidationIssue errors if invalid, plus applied-fix metadata and non-blocking CJK/font warnings.",
         annotations(
             title = "Render chart",
             read_only_hint = true,
@@ -1922,21 +2382,58 @@ impl ChartServer {
     )]
     async fn render_chart(
         &self,
+        ext: rmcp::model::Extensions,
         Parameters(params): Parameters<RenderChartParams>,
     ) -> Result<CallToolResult, ErrorData> {
+        let req_ctx = extract_mcp_request_context(&ext);
         let chart_type = params.chart_type.as_str();
         let format: FormatType = params.format.into();
-        let limits = must_new_render_limits();
+        let limits = render_limits_for_tier(&req_ctx.tier, self.pro_keys.config());
         let mut options = params.options;
         if is_diagram_chart_type(chart_type) && !options.contains_key("allow_links") {
             options.insert("allow_links".to_string(), Value::Bool(false));
         }
+        let alt_text = options
+            .get("title_text")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(chart_type)
+            .to_string();
         let mut value = Value::Object(options);
         let body_scale = match extract_and_strip_scale(&mut value) {
             Ok(s) => s,
             Err(err) => return Ok(CallToolResult::error(vec![ContentBlock::text(err.message)])),
         };
         let effective_scale = params.scale.or(body_scale);
+
+        if matches!(params.output.unwrap_or_default(), McpOutputMode::ShortLink) {
+            let scale = match resolve_mcp_scale(format, params.scale, body_scale) {
+                Ok(s) => s,
+                Err(err_res) => return Ok(err_res),
+            };
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("type".to_string(), Value::String(chart_type.to_string()));
+            }
+            return match self
+                .persist_mcp_short_link(
+                    &req_ctx,
+                    McpShortLinkRequest {
+                        value,
+                        format,
+                        scale,
+                        limits,
+                        repair_override: params.repair,
+                        ttl: params.ttl,
+                        signed_read: params.signed_read,
+                    },
+                )
+                .await
+            {
+                Ok(created) => Ok(short_link_tool_result(created, &alt_text, None)),
+                Err(err_res) => Ok(err_res),
+            };
+        }
+
         let report = match normalize_chart_value_env(
             chart_type,
             &mut value,
@@ -1962,7 +2459,7 @@ impl ChartServer {
                 extra_warnings: Vec::new(),
                 report,
                 loaded_fonts: loaded,
-                watermark: self.watermark.clone(),
+                watermark: self.effective_watermark(&req_ctx.tier),
             },
         )
         .await
@@ -2031,7 +2528,7 @@ impl ChartServer {
     }
 
     #[tool(
-        description = "Normalize (optional repair + CJK default font auto-selection) and render diagram source text explicitly as one of the 8 pure-Rust diagram languages (`mermaid`, `dot`, `dbml`, `wavedrom`, `svgbob`, `plantuml`, `c4`, `d2`) to an image (png, jpeg, webp), vector PDF (pdf embedded resource), or SVG text. Raster formats default to `scale: 2` (range `1.0..=4.0`), vector `pdf` defaults to `scale: 1`, `allow_links` defaults to `false`, and `repair` defaults to `true`.",
+        description = "Normalize (optional repair + CJK default font auto-selection) and render diagram source text explicitly as one of the 8 pure-Rust diagram languages (`mermaid`, `dot`, `dbml`, `wavedrom`, `svgbob`, `plantuml`, `c4`, `d2`) to an image (png, jpeg, webp), vector PDF (pdf embedded resource), SVG text, or a reachable `/s/{id}` short link (`output: \"short_link\"`). Raster formats default to `scale: 2` (range `1.0..=4.0`), vector `pdf` defaults to `scale: 1`, `allow_links` defaults to `false`, and `repair` defaults to `true`.",
         annotations(
             title = "Render diagram",
             read_only_hint = true,
@@ -2041,11 +2538,13 @@ impl ChartServer {
     )]
     async fn render_diagram(
         &self,
+        ext: rmcp::model::Extensions,
         Parameters(params): Parameters<RenderDiagramParams>,
     ) -> Result<CallToolResult, ErrorData> {
+        let req_ctx = extract_mcp_request_context(&ext);
         let lang: charts_rs::DiagramLanguage = params.language.into();
         let format: FormatType = params.format.into();
-        let limits = must_new_render_limits();
+        let limits = render_limits_for_tier(&req_ctx.tier, self.pro_keys.config());
 
         let mut options = Map::new();
         options.insert(
@@ -2067,6 +2566,12 @@ impl ChartServer {
         if let Some(height) = params.height {
             options.insert("height".to_string(), json!(height));
         }
+        let alt_text = params
+            .title_text
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| lang.as_str())
+            .to_string();
         if let Some(title) = params.title_text {
             options.insert("title_text".to_string(), Value::String(title));
         }
@@ -2158,6 +2663,37 @@ impl ChartServer {
             .collect();
 
         options.insert("source".to_string(), Value::String(repaired_source));
+        if matches!(params.output.unwrap_or_default(), McpOutputMode::ShortLink) {
+            let scale = match resolve_mcp_scale(format, params.scale, None) {
+                Ok(s) => s,
+                Err(err_res) => return Ok(err_res),
+            };
+            options.insert("type".to_string(), Value::String(lang.as_str().to_string()));
+            let diagram_fixes = report.applied_fix_count();
+            return match self
+                .persist_mcp_short_link(
+                    &req_ctx,
+                    McpShortLinkRequest {
+                        value: Value::Object(options),
+                        format,
+                        scale,
+                        limits,
+                        repair_override: params.repair,
+                        ttl: params.ttl,
+                        signed_read: params.signed_read,
+                    },
+                )
+                .await
+            {
+                Ok(created) => Ok(short_link_tool_result(
+                    created,
+                    &alt_text,
+                    Some(diagram_fixes),
+                )),
+                Err(err_res) => Ok(err_res),
+            };
+        }
+
         let loaded = self.normalize_env.loaded_fonts();
         render_validated_options_with_metadata(
             lang.as_str(),
@@ -2169,10 +2705,207 @@ impl ChartServer {
                 extra_warnings,
                 report,
                 loaded_fonts: loaded,
-                watermark: self.watermark.clone(),
+                watermark: self.effective_watermark(&req_ctx.tier),
             },
         )
         .await
+    }
+
+    #[tool(
+        description = "Deterministically render a multi-chart Markdown report (supporting `#`..`###` headings, lists, GFM tables, `---` page breaks, and fenced chart/diagram blocks) into multi-page A4 vector PDF (default), continuous tall PNG/SVG card, JPEG, WebP, or a reachable `/s/{id}` short link (`output: \"short_link\"`).",
+        annotations(
+            title = "Render Markdown report",
+            read_only_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn render_report(
+        &self,
+        ext: rmcp::model::Extensions,
+        Parameters(params): Parameters<RenderReportParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let req_ctx = extract_mcp_request_context(&ext);
+        self.execute_markdown_report(&req_ctx, params).await
+    }
+
+    #[tool(
+        description = "Type-safely bind a `data` JSON object into either a named `preset` (`weekly_kpi`, `daily_inspection`, `sql_insight`, `billing_statement`, `weekly_report`) or an inline `template` (Chart JSON or Markdown), rendering PDF/PNG/SVG/JPEG/WebP inline or persisting a `/s/{id}` short link (`output: \"short_link\"`).",
+        annotations(
+            title = "Render template or preset",
+            read_only_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn render_template(
+        &self,
+        ext: rmcp::model::Extensions,
+        Parameters(params): Parameters<RenderTemplateParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let req_ctx = extract_mcp_request_context(&ext);
+        let limits = render_limits_for_tier(&req_ctx.tier, self.pro_keys.config());
+        let preset_name = params
+            .preset
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let spec = match (preset_name, params.template) {
+            (Some(name), None) => match template::presets::get_preset(name) {
+                Some(entry) => entry.template,
+                None => {
+                    return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                        "preset `{name}` not found"
+                    ))]));
+                }
+            },
+            (None, Some(tpl_val)) => match tpl_val {
+                Value::Object(_) => TemplateSpec::ChartJson(tpl_val),
+                Value::String(s) => TemplateSpec::Markdown(s),
+                _ => {
+                    return Ok(CallToolResult::error(vec![ContentBlock::text(
+                        "`template` must be a Chart JSON object or Markdown string",
+                    )]));
+                }
+            },
+            _ => {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    "exactly one of `preset` or `template` must be provided",
+                )]));
+            }
+        };
+
+        let output = params.output.unwrap_or_default();
+        match spec {
+            TemplateSpec::Markdown(md_tpl) => {
+                let bound_md = match template::bind_markdown_template(&md_tpl, &params.data) {
+                    Ok(md) => md,
+                    Err(err) => {
+                        return Ok(CallToolResult::error(vec![ContentBlock::text(err.message)]));
+                    }
+                };
+                self.execute_markdown_report(
+                    &req_ctx,
+                    RenderReportParams {
+                        markdown: bound_md,
+                        title: None,
+                        theme: None,
+                        font_family: None,
+                        format: params.format.or(Some(ImageFormat::Pdf)),
+                        scale: params.scale,
+                        quality: params.quality,
+                        repair: params.repair,
+                        output: Some(output),
+                        ttl: params.ttl,
+                        signed_read: params.signed_read,
+                    },
+                )
+                .await
+            }
+            TemplateSpec::ChartJson(tpl) => {
+                let mut bound = match template::bind_chart_template(&tpl, &params.data) {
+                    Ok(val) => val,
+                    Err(err) => {
+                        return Ok(CallToolResult::error(vec![ContentBlock::text(err.message)]));
+                    }
+                };
+                let format: FormatType = params.format.unwrap_or(ImageFormat::Png).into();
+                let body_scale = match extract_and_strip_scale(&mut bound) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        return Ok(CallToolResult::error(vec![ContentBlock::text(err.message)]));
+                    }
+                };
+                let scale = match resolve_mcp_scale(format, params.scale, body_scale) {
+                    Ok(s) => s,
+                    Err(err_res) => return Ok(err_res),
+                };
+                if let Some(q) = params.quality
+                    && let Some(obj) = bound.as_object_mut()
+                {
+                    obj.insert("quality".to_string(), json!(q.min(100)));
+                }
+                let bound_bytes = serde_json::to_vec(&bound).unwrap_or_default();
+                if let Err(err) =
+                    validate_render_input_with_limits(&bound_bytes, Some(scale), &limits)
+                {
+                    return Ok(CallToolResult::error(vec![ContentBlock::text(err.message)]));
+                }
+
+                let chart_type_raw = bound
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let chart_type = normalize_chart_type(&chart_type_raw).to_string();
+                let alt_text = bound
+                    .get("title_text")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(if chart_type.is_empty() {
+                        "chart"
+                    } else {
+                        chart_type.as_str()
+                    })
+                    .to_string();
+
+                if matches!(output, McpOutputMode::ShortLink) {
+                    return match self
+                        .persist_mcp_short_link(
+                            &req_ctx,
+                            McpShortLinkRequest {
+                                value: bound,
+                                format,
+                                scale,
+                                limits,
+                                repair_override: params.repair,
+                                ttl: params.ttl,
+                                signed_read: params.signed_read,
+                            },
+                        )
+                        .await
+                    {
+                        Ok(created) => Ok(short_link_tool_result(created, &alt_text, None)),
+                        Err(err_res) => Ok(err_res),
+                    };
+                }
+
+                if chart_type.is_empty() {
+                    return Ok(CallToolResult::error(vec![ContentBlock::text(
+                        "bound template JSON must include non-empty `type`",
+                    )]));
+                }
+                let report = match normalize_chart_value_env(
+                    &chart_type,
+                    &mut bound,
+                    &limits,
+                    params.repair,
+                    &self.normalize_env,
+                ) {
+                    Ok(report) => report,
+                    Err(err) => {
+                        return Ok(CallToolResult::error(vec![ContentBlock::text(
+                            err.to_string(),
+                        )]));
+                    }
+                };
+                let loaded = self.normalize_env.loaded_fonts();
+                render_validated_options_with_metadata(
+                    &chart_type,
+                    bound,
+                    McpRenderOptions {
+                        format,
+                        scale_override: Some(scale),
+                        limits,
+                        extra_warnings: Vec::new(),
+                        report,
+                        loaded_fonts: loaded,
+                        watermark: self.effective_watermark(&req_ctx.tier),
+                    },
+                )
+                .await
+            }
+        }
     }
 
     #[tool(
@@ -2186,10 +2919,12 @@ impl ChartServer {
     )]
     async fn convert_source(
         &self,
+        ext: rmcp::model::Extensions,
         Parameters(params): Parameters<ConvertSourceParams>,
     ) -> Result<CallToolResult, ErrorData> {
+        let req_ctx = extract_mcp_request_context(&ext);
         let fmt: charts_rs::SourceFormat = params.source_format.into();
-        let limits = must_new_render_limits();
+        let limits = render_limits_for_tier(&req_ctx.tier, self.pro_keys.config());
         if params.input.len() > limits.max_json_bytes {
             return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                 "Input payload ({} bytes) exceeds max_json_bytes ({})",
@@ -2271,7 +3006,7 @@ impl ChartServer {
                 extra_warnings: Vec::new(),
                 report,
                 loaded_fonts: loaded,
-                watermark: self.watermark.clone(),
+                watermark: self.effective_watermark(&req_ctx.tier),
             },
         )
         .await?;
@@ -2356,6 +3091,84 @@ pub fn new_service_with_watermark(
         Arc::new(NeverSessionManager::default()),
         config,
     )
+}
+
+async fn mcp_auth_and_rate_limit(
+    State(state): State<McpHttpState>,
+    mut req: Request<Body>,
+    next: Next,
+) -> Response {
+    let tier = match extract_pro_key_from_request(req.headers(), req.uri()) {
+        None => AuthTier::Free,
+        Some(raw_key) => match state.pro_keys.authenticate(&raw_key).await {
+            Ok(tier) => tier,
+            Err(err) => return HttpError::from(err).into_response(),
+        },
+    };
+
+    let (bucket_key, rpm) = match &tier {
+        AuthTier::Pro { key_id } => (format!("key:{key_id}"), state.pro_keys.config().pro_rpm),
+        AuthTier::Free => {
+            let ip = extract_client_ip(req.headers(), req.extensions());
+            (format!("ip:{ip}"), state.pro_keys.config().free_rpm)
+        }
+    };
+
+    if let RateLimitDecision::Limited { retry_after_secs } =
+        state.rate_limiter.check_and_take(&bucket_key, rpm)
+    {
+        return rate_limited_response(retry_after_secs);
+    }
+
+    let origin = resolve_request_origin(req.headers());
+    req.extensions_mut()
+        .insert(McpRequestContext { tier, origin });
+    next.run(req).await
+}
+
+/// 创建带 Pro Key 鉴权、限流与短链持久化能力的 MCP Axum Router
+pub fn new_mcp_router_with_services_and_watermark(
+    short_links: Arc<ShortLinkService>,
+    pro_keys: Arc<ProKeyService>,
+    watermark: WatermarkConfig,
+) -> Router {
+    new_mcp_router_with_all(short_links, pro_keys, NormalizeEnv::Runtime, watermark)
+}
+
+pub(crate) fn new_mcp_router_with_all(
+    short_links: Arc<ShortLinkService>,
+    pro_keys: Arc<ProKeyService>,
+    normalize_env: NormalizeEnv,
+    watermark: WatermarkConfig,
+) -> Router {
+    let mcp_config = must_new_mcp_config();
+    let config = StreamableHttpServerConfig::default()
+        .with_legacy_session_mode(false)
+        .with_json_response(true)
+        .with_allowed_hosts(mcp_config.allowed_hosts);
+    let sl = short_links;
+    let pk = pro_keys.clone();
+    let norm = normalize_env;
+    let wm = watermark;
+    let service = StreamableHttpService::new(
+        move || {
+            Ok(ChartServer::new_with_services(
+                sl.clone(),
+                pk.clone(),
+                norm.clone(),
+                wm.clone(),
+            ))
+        },
+        Arc::new(NeverSessionManager::default()),
+        config,
+    );
+    let state = McpHttpState {
+        pro_keys,
+        rate_limiter: Arc::new(RateLimiter::default()),
+    };
+    Router::new()
+        .fallback_service(service)
+        .layer(from_fn_with_state(state, mcp_auth_and_rate_limit))
 }
 
 #[cfg(test)]
@@ -2796,13 +3609,19 @@ mod tests {
         // render_chart repairs typo `lable_show` by default (leaving 1 issue: bad_theme),
         // while explicit repair=false preserves both issues strictly.
         let err_res = server
-            .render_chart(Parameters(RenderChartParams {
-                chart_type: ChartType::Bar,
-                options: bad_opts.clone(),
-                format: ImageFormat::Svg,
-                scale: None,
-                repair: None,
-            }))
+            .render_chart(
+                rmcp::model::Extensions::default(),
+                Parameters(RenderChartParams {
+                    chart_type: ChartType::Bar,
+                    options: bad_opts.clone(),
+                    format: ImageFormat::Svg,
+                    scale: None,
+                    repair: None,
+                    output: None,
+                    ttl: None,
+                    signed_read: None,
+                }),
+            )
             .await
             .unwrap();
         assert_eq!(err_res.is_error, Some(true));
@@ -2812,13 +3631,19 @@ mod tests {
         assert_eq!(err_json["issues"][0]["code"], "unknown_theme");
 
         let strict_err_res = server
-            .render_chart(Parameters(RenderChartParams {
-                chart_type: ChartType::Bar,
-                options: bad_opts,
-                format: ImageFormat::Svg,
-                scale: None,
-                repair: Some(false),
-            }))
+            .render_chart(
+                rmcp::model::Extensions::default(),
+                Parameters(RenderChartParams {
+                    chart_type: ChartType::Bar,
+                    options: bad_opts,
+                    format: ImageFormat::Svg,
+                    scale: None,
+                    repair: Some(false),
+                    output: None,
+                    ttl: None,
+                    signed_read: None,
+                }),
+            )
             .await
             .unwrap();
         assert_eq!(strict_err_res.is_error, Some(true));
@@ -2833,13 +3658,19 @@ mod tests {
         )
         .unwrap();
         let png_2x_res = server
-            .render_chart(Parameters(RenderChartParams {
-                chart_type: ChartType::Bar,
-                options: bar_opts.clone(),
-                format: ImageFormat::Png,
-                scale: None,
-                repair: None,
-            }))
+            .render_chart(
+                rmcp::model::Extensions::default(),
+                Parameters(RenderChartParams {
+                    chart_type: ChartType::Bar,
+                    options: bar_opts.clone(),
+                    format: ImageFormat::Png,
+                    scale: None,
+                    repair: None,
+                    output: None,
+                    ttl: None,
+                    signed_read: None,
+                }),
+            )
             .await
             .unwrap();
         assert_ne!(png_2x_res.is_error, Some(true));
@@ -2851,13 +3682,19 @@ mod tests {
         assert_eq!((img_2x.width(), img_2x.height()), (160, 96));
 
         let png_1x_res = server
-            .render_chart(Parameters(RenderChartParams {
-                chart_type: ChartType::Bar,
-                options: bar_opts.clone(),
-                format: ImageFormat::Png,
-                scale: Some(1.0),
-                repair: None,
-            }))
+            .render_chart(
+                rmcp::model::Extensions::default(),
+                Parameters(RenderChartParams {
+                    chart_type: ChartType::Bar,
+                    options: bar_opts.clone(),
+                    format: ImageFormat::Png,
+                    scale: Some(1.0),
+                    repair: None,
+                    output: None,
+                    ttl: None,
+                    signed_read: None,
+                }),
+            )
             .await
             .unwrap();
         assert_ne!(png_1x_res.is_error, Some(true));
@@ -2869,13 +3706,19 @@ mod tests {
         assert_eq!((img_1x.width(), img_1x.height()), (80, 48));
 
         let invalid_scale_res = server
-            .render_chart(Parameters(RenderChartParams {
-                chart_type: ChartType::Bar,
-                options: bar_opts,
-                format: ImageFormat::Png,
-                scale: Some(5.0),
-                repair: None,
-            }))
+            .render_chart(
+                rmcp::model::Extensions::default(),
+                Parameters(RenderChartParams {
+                    chart_type: ChartType::Bar,
+                    options: bar_opts,
+                    format: ImageFormat::Png,
+                    scale: Some(5.0),
+                    repair: None,
+                    output: None,
+                    ttl: None,
+                    signed_read: None,
+                }),
+            )
             .await
             .unwrap();
         assert_eq!(invalid_scale_res.is_error, Some(true));
@@ -2884,24 +3727,30 @@ mod tests {
         let linked_src =
             "flowchart LR\n  A[Docs] --> B[End]\n  click A href \"https://example.com\"";
         let default_res = server
-            .render_diagram(Parameters(RenderDiagramParams {
-                language: DiagramLanguageParam::Mermaid,
-                source: linked_src.to_string(),
-                theme: None,
-                dark_theme: None,
-                font_family: None,
-                width: None,
-                height: None,
-                title_text: None,
-                compact: None,
-                sketch: None,
-                text_as_paths: None,
-                animation: None,
-                allow_links: None,
-                format: ImageFormat::Svg,
-                scale: None,
-                repair: None,
-            }))
+            .render_diagram(
+                rmcp::model::Extensions::default(),
+                Parameters(RenderDiagramParams {
+                    language: DiagramLanguageParam::Mermaid,
+                    source: linked_src.to_string(),
+                    theme: None,
+                    dark_theme: None,
+                    font_family: None,
+                    width: None,
+                    height: None,
+                    title_text: None,
+                    compact: None,
+                    sketch: None,
+                    text_as_paths: None,
+                    animation: None,
+                    allow_links: None,
+                    format: ImageFormat::Svg,
+                    scale: None,
+                    repair: None,
+                    output: None,
+                    ttl: None,
+                    signed_read: None,
+                }),
+            )
             .await
             .unwrap();
         assert_ne!(default_res.is_error, Some(true));
@@ -2911,13 +3760,19 @@ mod tests {
         let mut raw_map = Map::new();
         raw_map.insert("source".to_string(), Value::String(linked_src.to_string()));
         let via_render_chart = server
-            .render_chart(Parameters(RenderChartParams {
-                chart_type: ChartType::Mermaid,
-                options: raw_map,
-                format: ImageFormat::Svg,
-                scale: None,
-                repair: None,
-            }))
+            .render_chart(
+                rmcp::model::Extensions::default(),
+                Parameters(RenderChartParams {
+                    chart_type: ChartType::Mermaid,
+                    options: raw_map,
+                    format: ImageFormat::Svg,
+                    scale: None,
+                    repair: None,
+                    output: None,
+                    ttl: None,
+                    signed_read: None,
+                }),
+            )
             .await
             .unwrap();
         assert!(
@@ -2929,24 +3784,30 @@ mod tests {
         );
 
         let allowed_res = server
-            .render_diagram(Parameters(RenderDiagramParams {
-                language: DiagramLanguageParam::Mermaid,
-                source: linked_src.to_string(),
-                theme: None,
-                dark_theme: None,
-                font_family: None,
-                width: None,
-                height: None,
-                title_text: None,
-                compact: None,
-                sketch: None,
-                text_as_paths: None,
-                animation: None,
-                allow_links: Some(true),
-                format: ImageFormat::Svg,
-                scale: None,
-                repair: None,
-            }))
+            .render_diagram(
+                rmcp::model::Extensions::default(),
+                Parameters(RenderDiagramParams {
+                    language: DiagramLanguageParam::Mermaid,
+                    source: linked_src.to_string(),
+                    theme: None,
+                    dark_theme: None,
+                    font_family: None,
+                    width: None,
+                    height: None,
+                    title_text: None,
+                    compact: None,
+                    sketch: None,
+                    text_as_paths: None,
+                    animation: None,
+                    allow_links: Some(true),
+                    format: ImageFormat::Svg,
+                    scale: None,
+                    repair: None,
+                    output: None,
+                    ttl: None,
+                    signed_read: None,
+                }),
+            )
             .await
             .unwrap();
         let allowed_svg = allowed_res.content[0].as_text().unwrap().text.as_str();
@@ -2962,24 +3823,30 @@ mod tests {
             ),
         ] {
             let png_res = server
-                .render_diagram(Parameters(RenderDiagramParams {
-                    language: lang,
-                    source: src.to_string(),
-                    theme: None,
-                    dark_theme: None,
-                    font_family: None,
-                    width: None,
-                    height: None,
-                    title_text: None,
-                    compact: None,
-                    sketch: None,
-                    text_as_paths: None,
-                    animation: None,
-                    allow_links: None,
-                    format: ImageFormat::Png,
-                    scale: Some(2.0),
-                    repair: None,
-                }))
+                .render_diagram(
+                    rmcp::model::Extensions::default(),
+                    Parameters(RenderDiagramParams {
+                        language: lang,
+                        source: src.to_string(),
+                        theme: None,
+                        dark_theme: None,
+                        font_family: None,
+                        width: None,
+                        height: None,
+                        title_text: None,
+                        compact: None,
+                        sketch: None,
+                        text_as_paths: None,
+                        animation: None,
+                        allow_links: None,
+                        format: ImageFormat::Png,
+                        scale: Some(2.0),
+                        repair: None,
+                        output: None,
+                        ttl: None,
+                        signed_read: None,
+                    }),
+                )
                 .await
                 .unwrap();
             assert_ne!(png_res.is_error, Some(true));
@@ -3028,24 +3895,30 @@ mod tests {
 
         let dot_linked_src = "digraph { A [label=\"Docs\", URL=\"https://example.com\"]; A -> B; }";
         let dot_default_res = server
-            .render_diagram(Parameters(RenderDiagramParams {
-                language: DiagramLanguageParam::Dot,
-                source: dot_linked_src.to_string(),
-                theme: None,
-                dark_theme: None,
-                font_family: None,
-                width: None,
-                height: None,
-                title_text: None,
-                compact: None,
-                sketch: None,
-                text_as_paths: None,
-                animation: None,
-                allow_links: None,
-                format: ImageFormat::Svg,
-                scale: None,
-                repair: None,
-            }))
+            .render_diagram(
+                rmcp::model::Extensions::default(),
+                Parameters(RenderDiagramParams {
+                    language: DiagramLanguageParam::Dot,
+                    source: dot_linked_src.to_string(),
+                    theme: None,
+                    dark_theme: None,
+                    font_family: None,
+                    width: None,
+                    height: None,
+                    title_text: None,
+                    compact: None,
+                    sketch: None,
+                    text_as_paths: None,
+                    animation: None,
+                    allow_links: None,
+                    format: ImageFormat::Svg,
+                    scale: None,
+                    repair: None,
+                    output: None,
+                    ttl: None,
+                    signed_read: None,
+                }),
+            )
             .await
             .unwrap();
         assert_ne!(dot_default_res.is_error, Some(true));
@@ -3058,24 +3931,30 @@ mod tests {
         );
 
         let dot_allowed_res = server
-            .render_diagram(Parameters(RenderDiagramParams {
-                language: DiagramLanguageParam::Dot,
-                source: dot_linked_src.to_string(),
-                theme: None,
-                dark_theme: None,
-                font_family: None,
-                width: None,
-                height: None,
-                title_text: None,
-                compact: None,
-                sketch: None,
-                text_as_paths: None,
-                animation: None,
-                allow_links: Some(true),
-                format: ImageFormat::Svg,
-                scale: None,
-                repair: None,
-            }))
+            .render_diagram(
+                rmcp::model::Extensions::default(),
+                Parameters(RenderDiagramParams {
+                    language: DiagramLanguageParam::Dot,
+                    source: dot_linked_src.to_string(),
+                    theme: None,
+                    dark_theme: None,
+                    font_family: None,
+                    width: None,
+                    height: None,
+                    title_text: None,
+                    compact: None,
+                    sketch: None,
+                    text_as_paths: None,
+                    animation: None,
+                    allow_links: Some(true),
+                    format: ImageFormat::Svg,
+                    scale: None,
+                    repair: None,
+                    output: None,
+                    ttl: None,
+                    signed_read: None,
+                }),
+            )
             .await
             .unwrap();
         assert!(
@@ -3089,19 +3968,22 @@ mod tests {
         // convert_source source-only and render=true PNG paths
         let sql = "CREATE TABLE users (id INT PRIMARY KEY);\nCREATE TABLE orders (id INT PRIMARY KEY, user_id INT REFERENCES users(id));";
         let conv_only = server
-            .convert_source(Parameters(ConvertSourceParams {
-                source_format: SourceFormatParam::SqlDdl,
-                input: sql.to_string(),
-                render: None,
-                theme: None,
-                font_family: None,
-                title_text: None,
-                format: ImageFormat::Png,
-                scale: None,
-                compact: None,
-                sketch: None,
-                repair: None,
-            }))
+            .convert_source(
+                rmcp::model::Extensions::default(),
+                Parameters(ConvertSourceParams {
+                    source_format: SourceFormatParam::SqlDdl,
+                    input: sql.to_string(),
+                    render: None,
+                    theme: None,
+                    font_family: None,
+                    title_text: None,
+                    format: ImageFormat::Png,
+                    scale: None,
+                    compact: None,
+                    sketch: None,
+                    repair: None,
+                }),
+            )
             .await
             .unwrap();
         assert_ne!(conv_only.is_error, Some(true));
@@ -3111,19 +3993,22 @@ mod tests {
         assert!(conv_json["source"].as_str().unwrap().contains("erDiagram"));
 
         let conv_png = server
-            .convert_source(Parameters(ConvertSourceParams {
-                source_format: SourceFormatParam::SqlDdl,
-                input: sql.to_string(),
-                render: Some(true),
-                theme: Some("ant".to_string()),
-                font_family: None,
-                title_text: None,
-                format: ImageFormat::Png,
-                scale: Some(2.0),
-                compact: None,
-                sketch: None,
-                repair: None,
-            }))
+            .convert_source(
+                rmcp::model::Extensions::default(),
+                Parameters(ConvertSourceParams {
+                    source_format: SourceFormatParam::SqlDdl,
+                    input: sql.to_string(),
+                    render: Some(true),
+                    theme: Some("ant".to_string()),
+                    font_family: None,
+                    title_text: None,
+                    format: ImageFormat::Png,
+                    scale: Some(2.0),
+                    compact: None,
+                    sketch: None,
+                    repair: None,
+                }),
+            )
             .await
             .unwrap();
         assert_ne!(conv_png.is_error, Some(true));
@@ -3137,19 +4022,22 @@ mod tests {
         );
 
         let conv_sketch_svg = server
-            .convert_source(Parameters(ConvertSourceParams {
-                source_format: SourceFormatParam::SqlDdl,
-                input: sql.to_string(),
-                render: Some(true),
-                theme: None,
-                font_family: None,
-                title_text: None,
-                format: ImageFormat::Svg,
-                scale: None,
-                compact: Some(true),
-                sketch: Some(true),
-                repair: None,
-            }))
+            .convert_source(
+                rmcp::model::Extensions::default(),
+                Parameters(ConvertSourceParams {
+                    source_format: SourceFormatParam::SqlDdl,
+                    input: sql.to_string(),
+                    render: Some(true),
+                    theme: None,
+                    font_family: None,
+                    title_text: None,
+                    format: ImageFormat::Svg,
+                    scale: None,
+                    compact: Some(true),
+                    sketch: Some(true),
+                    repair: None,
+                }),
+            )
             .await
             .unwrap();
         assert_ne!(conv_sketch_svg.is_error, Some(true));
@@ -3253,13 +4141,19 @@ mod tests {
         )
         .unwrap();
         let venn_res = server
-            .render_chart(Parameters(RenderChartParams {
-                chart_type: ChartType::Venn,
-                options: venn_opts,
-                format: ImageFormat::Svg,
-                scale: None,
-                repair: None,
-            }))
+            .render_chart(
+                rmcp::model::Extensions::default(),
+                Parameters(RenderChartParams {
+                    chart_type: ChartType::Venn,
+                    options: venn_opts,
+                    format: ImageFormat::Svg,
+                    scale: None,
+                    repair: None,
+                    output: None,
+                    ttl: None,
+                    signed_read: None,
+                }),
+            )
             .await
             .unwrap();
         assert_ne!(venn_res.is_error, Some(true));
@@ -3298,24 +4192,30 @@ mod tests {
             "requirementDiagram\n  requirement r1 {\n    id: 1\n    text: Fast\n    risk: low\n    verifymethod: test\n  }",
         ] {
             let res = server
-                .render_diagram(Parameters(RenderDiagramParams {
-                    language: DiagramLanguageParam::Mermaid,
-                    source: src.to_string(),
-                    theme: Some("light".to_string()),
-                    dark_theme: Some("dark".to_string()),
-                    font_family: None,
-                    width: None,
-                    height: None,
-                    title_text: None,
-                    compact: Some(true),
-                    sketch: None,
-                    text_as_paths: Some(true),
-                    animation: Some(true),
-                    allow_links: None,
-                    format: ImageFormat::Svg,
-                    scale: None,
-                    repair: None,
-                }))
+                .render_diagram(
+                    rmcp::model::Extensions::default(),
+                    Parameters(RenderDiagramParams {
+                        language: DiagramLanguageParam::Mermaid,
+                        source: src.to_string(),
+                        theme: Some("light".to_string()),
+                        dark_theme: Some("dark".to_string()),
+                        font_family: None,
+                        width: None,
+                        height: None,
+                        title_text: None,
+                        compact: Some(true),
+                        sketch: None,
+                        text_as_paths: Some(true),
+                        animation: Some(true),
+                        allow_links: None,
+                        format: ImageFormat::Svg,
+                        scale: None,
+                        repair: None,
+                        output: None,
+                        ttl: None,
+                        signed_read: None,
+                    }),
+                )
                 .await
                 .unwrap();
             assert_ne!(res.is_error, Some(true));
@@ -3365,56 +4265,74 @@ mod tests {
         )
         .unwrap();
         let pdf_chart_1x = server
-            .render_chart(Parameters(RenderChartParams {
-                chart_type: ChartType::Bar,
-                options: bar_opts.clone(),
-                format: ImageFormat::Pdf,
-                scale: None,
-                repair: None,
-            }))
+            .render_chart(
+                rmcp::model::Extensions::default(),
+                Parameters(RenderChartParams {
+                    chart_type: ChartType::Bar,
+                    options: bar_opts.clone(),
+                    format: ImageFormat::Pdf,
+                    scale: None,
+                    repair: None,
+                    output: None,
+                    ttl: None,
+                    signed_read: None,
+                }),
+            )
             .await
             .unwrap();
         assert_pdf_block(&pdf_chart_1x, "charts://rendered/bar.pdf");
 
         let pdf_chart_2x = server
-            .render_chart(Parameters(RenderChartParams {
-                chart_type: ChartType::Bar,
-                options: bar_opts,
-                format: ImageFormat::Pdf,
-                scale: Some(2.0),
-                repair: None,
-            }))
+            .render_chart(
+                rmcp::model::Extensions::default(),
+                Parameters(RenderChartParams {
+                    chart_type: ChartType::Bar,
+                    options: bar_opts,
+                    format: ImageFormat::Pdf,
+                    scale: Some(2.0),
+                    repair: None,
+                    output: None,
+                    ttl: None,
+                    signed_read: None,
+                }),
+            )
             .await
             .unwrap();
         assert_pdf_block(&pdf_chart_2x, "charts://rendered/bar.pdf");
 
         // 2. render_diagram to vector PDF
         let pdf_mermaid = server
-            .render_diagram(Parameters(RenderDiagramParams {
-                language: DiagramLanguageParam::Mermaid,
-                source: "flowchart LR\n  A[Start] --> B[End]".to_string(),
-                theme: None,
-                dark_theme: None,
-                font_family: None,
-                width: None,
-                height: None,
-                title_text: None,
-                compact: None,
-                sketch: None,
-                text_as_paths: None,
-                animation: None,
-                allow_links: None,
-                format: ImageFormat::Pdf,
-                scale: None,
-                repair: None,
-            }))
+            .render_diagram(
+                rmcp::model::Extensions::default(),
+                Parameters(RenderDiagramParams {
+                    language: DiagramLanguageParam::Mermaid,
+                    source: "flowchart LR\n  A[Start] --> B[End]".to_string(),
+                    theme: None,
+                    dark_theme: None,
+                    font_family: None,
+                    width: None,
+                    height: None,
+                    title_text: None,
+                    compact: None,
+                    sketch: None,
+                    text_as_paths: None,
+                    animation: None,
+                    allow_links: None,
+                    format: ImageFormat::Pdf,
+                    scale: None,
+                    repair: None,
+                    output: None,
+                    ttl: None,
+                    signed_read: None,
+                }),
+            )
             .await
             .unwrap();
         assert_pdf_block(&pdf_mermaid, "charts://rendered/mermaid.pdf");
 
         // 3. convert_source with render=true and format=pdf
         let pdf_source = server
-            .convert_source(Parameters(ConvertSourceParams {
+            .convert_source(rmcp::model::Extensions::default(), Parameters(ConvertSourceParams {
                 source_format: SourceFormatParam::SqlDdl,
                 input: "CREATE TABLE users (id INT PRIMARY KEY);\nCREATE TABLE orders (id INT PRIMARY KEY, user_id INT REFERENCES users(id));".to_string(),
                 render: Some(true),
@@ -3485,13 +4403,19 @@ mod tests {
 
         // 2. render_chart repairs numeric strings + theme casing + injects CJK font and reports metadata
         let rendered_bar = server
-            .render_chart(Parameters(RenderChartParams {
-                chart_type: ChartType::Bar,
-                options: repairable_bar.clone(),
-                format: ImageFormat::Svg,
-                scale: None,
-                repair: None,
-            }))
+            .render_chart(
+                rmcp::model::Extensions::default(),
+                Parameters(RenderChartParams {
+                    chart_type: ChartType::Bar,
+                    options: repairable_bar.clone(),
+                    format: ImageFormat::Svg,
+                    scale: None,
+                    repair: None,
+                    output: None,
+                    ttl: None,
+                    signed_read: None,
+                }),
+            )
             .await
             .unwrap();
         assert_ne!(rendered_bar.is_error, Some(true));
@@ -3506,13 +4430,19 @@ mod tests {
 
         // PNG render mentions applied fixes and auto-selected CJK font in text summary
         let rendered_png = server
-            .render_chart(Parameters(RenderChartParams {
-                chart_type: ChartType::Bar,
-                options: repairable_bar.clone(),
-                format: ImageFormat::Png,
-                scale: Some(1.0),
-                repair: None,
-            }))
+            .render_chart(
+                rmcp::model::Extensions::default(),
+                Parameters(RenderChartParams {
+                    chart_type: ChartType::Bar,
+                    options: repairable_bar.clone(),
+                    format: ImageFormat::Png,
+                    scale: Some(1.0),
+                    repair: None,
+                    output: None,
+                    ttl: None,
+                    signed_read: None,
+                }),
+            )
             .await
             .unwrap();
         assert_ne!(rendered_png.is_error, Some(true));
@@ -3522,13 +4452,19 @@ mod tests {
 
         // repair: Some(false) disables repair in render_chart
         let no_repair_bar = server
-            .render_chart(Parameters(RenderChartParams {
-                chart_type: ChartType::Bar,
-                options: repairable_bar,
-                format: ImageFormat::Svg,
-                scale: None,
-                repair: Some(false),
-            }))
+            .render_chart(
+                rmcp::model::Extensions::default(),
+                Parameters(RenderChartParams {
+                    chart_type: ChartType::Bar,
+                    options: repairable_bar,
+                    format: ImageFormat::Svg,
+                    scale: None,
+                    repair: Some(false),
+                    output: None,
+                    ttl: None,
+                    signed_read: None,
+                }),
+            )
             .await
             .unwrap();
         assert_eq!(no_repair_bar.is_error, Some(true));
@@ -3539,13 +4475,19 @@ mod tests {
         )
         .unwrap();
         let multi_res = server
-            .render_chart(Parameters(RenderChartParams {
-                chart_type: ChartType::Multi,
-                options: multi_opts,
-                format: ImageFormat::Svg,
-                scale: None,
-                repair: None,
-            }))
+            .render_chart(
+                rmcp::model::Extensions::default(),
+                Parameters(RenderChartParams {
+                    chart_type: ChartType::Multi,
+                    options: multi_opts,
+                    format: ImageFormat::Svg,
+                    scale: None,
+                    repair: None,
+                    output: None,
+                    ttl: None,
+                    signed_read: None,
+                }),
+            )
             .await
             .unwrap();
         assert_ne!(multi_res.is_error, Some(true));
@@ -3558,24 +4500,30 @@ mod tests {
 
         // 4. render_diagram strips fenced Mermaid, injects CJK font, and fails when repair=false
         let diag_ok = server
-            .render_diagram(Parameters(RenderDiagramParams {
-                language: DiagramLanguageParam::Mermaid,
-                source: fenced_mermaid.to_string(),
-                theme: None,
-                dark_theme: None,
-                font_family: None,
-                width: None,
-                height: None,
-                title_text: None,
-                compact: None,
-                sketch: None,
-                text_as_paths: None,
-                animation: None,
-                allow_links: None,
-                format: ImageFormat::Svg,
-                scale: None,
-                repair: None,
-            }))
+            .render_diagram(
+                rmcp::model::Extensions::default(),
+                Parameters(RenderDiagramParams {
+                    language: DiagramLanguageParam::Mermaid,
+                    source: fenced_mermaid.to_string(),
+                    theme: None,
+                    dark_theme: None,
+                    font_family: None,
+                    width: None,
+                    height: None,
+                    title_text: None,
+                    compact: None,
+                    sketch: None,
+                    text_as_paths: None,
+                    animation: None,
+                    allow_links: None,
+                    format: ImageFormat::Svg,
+                    scale: None,
+                    repair: None,
+                    output: None,
+                    ttl: None,
+                    signed_read: None,
+                }),
+            )
             .await
             .unwrap();
         assert_ne!(diag_ok.is_error, Some(true));
@@ -3591,24 +4539,30 @@ mod tests {
         assert_eq!(diag_meta["auto_font"], "Noto Sans SC");
 
         let diag_no_repair = server
-            .render_diagram(Parameters(RenderDiagramParams {
-                language: DiagramLanguageParam::Mermaid,
-                source: fenced_mermaid.to_string(),
-                theme: None,
-                dark_theme: None,
-                font_family: None,
-                width: None,
-                height: None,
-                title_text: None,
-                compact: None,
-                sketch: None,
-                text_as_paths: None,
-                animation: None,
-                allow_links: None,
-                format: ImageFormat::Svg,
-                scale: None,
-                repair: Some(false),
-            }))
+            .render_diagram(
+                rmcp::model::Extensions::default(),
+                Parameters(RenderDiagramParams {
+                    language: DiagramLanguageParam::Mermaid,
+                    source: fenced_mermaid.to_string(),
+                    theme: None,
+                    dark_theme: None,
+                    font_family: None,
+                    width: None,
+                    height: None,
+                    title_text: None,
+                    compact: None,
+                    sketch: None,
+                    text_as_paths: None,
+                    animation: None,
+                    allow_links: None,
+                    format: ImageFormat::Svg,
+                    scale: None,
+                    repair: Some(false),
+                    output: None,
+                    ttl: None,
+                    signed_read: None,
+                }),
+            )
             .await
             .unwrap();
         assert_eq!(diag_no_repair.is_error, Some(true));
@@ -3626,24 +4580,30 @@ mod tests {
             ],
         });
         let custom_diag = custom_server
-            .render_diagram(Parameters(RenderDiagramParams {
-                language: DiagramLanguageParam::Mermaid,
-                source: "flowchart LR\n  中文A --> 中文B".to_string(),
-                theme: None,
-                dark_theme: None,
-                font_family: None,
-                width: None,
-                height: None,
-                title_text: None,
-                compact: None,
-                sketch: None,
-                text_as_paths: None,
-                animation: None,
-                allow_links: None,
-                format: ImageFormat::Svg,
-                scale: None,
-                repair: None,
-            }))
+            .render_diagram(
+                rmcp::model::Extensions::default(),
+                Parameters(RenderDiagramParams {
+                    language: DiagramLanguageParam::Mermaid,
+                    source: "flowchart LR\n  中文A --> 中文B".to_string(),
+                    theme: None,
+                    dark_theme: None,
+                    font_family: None,
+                    width: None,
+                    height: None,
+                    title_text: None,
+                    compact: None,
+                    sketch: None,
+                    text_as_paths: None,
+                    animation: None,
+                    allow_links: None,
+                    format: ImageFormat::Svg,
+                    scale: None,
+                    repair: None,
+                    output: None,
+                    ttl: None,
+                    signed_read: None,
+                }),
+            )
             .await
             .unwrap();
         assert_ne!(custom_diag.is_error, Some(true));
@@ -3671,13 +4631,19 @@ mod tests {
         .unwrap()
         .clone();
         let on_chart = wm_on
-            .render_chart(Parameters(RenderChartParams {
-                chart_type: ChartType::Bar,
-                options: bar_opts.clone(),
-                format: ImageFormat::Svg,
-                scale: None,
-                repair: None,
-            }))
+            .render_chart(
+                rmcp::model::Extensions::default(),
+                Parameters(RenderChartParams {
+                    chart_type: ChartType::Bar,
+                    options: bar_opts.clone(),
+                    format: ImageFormat::Svg,
+                    scale: None,
+                    repair: None,
+                    output: None,
+                    ttl: None,
+                    signed_read: None,
+                }),
+            )
             .await
             .unwrap();
         let on_svg = on_chart.content[0].as_text().unwrap().text.as_str();
@@ -3686,80 +4652,107 @@ mod tests {
         assert!(!on_svg.contains(">vicanso<"));
 
         let off_chart = wm_off
-            .render_chart(Parameters(RenderChartParams {
-                chart_type: ChartType::Bar,
-                options: bar_opts.clone(),
-                format: ImageFormat::Svg,
-                scale: None,
-                repair: None,
-            }))
+            .render_chart(
+                rmcp::model::Extensions::default(),
+                Parameters(RenderChartParams {
+                    chart_type: ChartType::Bar,
+                    options: bar_opts.clone(),
+                    format: ImageFormat::Svg,
+                    scale: None,
+                    repair: None,
+                    output: None,
+                    ttl: None,
+                    signed_read: None,
+                }),
+            )
             .await
             .unwrap();
         let off_svg = off_chart.content[0].as_text().unwrap().text.as_str();
         assert!(!off_svg.contains("charts-wm"));
 
         let on_diag = wm_on
-            .render_diagram(Parameters(RenderDiagramParams {
-                language: DiagramLanguageParam::Mermaid,
-                source: "flowchart LR\n  A --> B".to_string(),
-                theme: None,
-                dark_theme: None,
-                font_family: None,
-                width: None,
-                height: None,
-                title_text: None,
-                compact: None,
-                sketch: None,
-                text_as_paths: None,
-                animation: None,
-                allow_links: None,
-                format: ImageFormat::Svg,
-                scale: None,
-                repair: None,
-            }))
+            .render_diagram(
+                rmcp::model::Extensions::default(),
+                Parameters(RenderDiagramParams {
+                    language: DiagramLanguageParam::Mermaid,
+                    source: "flowchart LR\n  A --> B".to_string(),
+                    theme: None,
+                    dark_theme: None,
+                    font_family: None,
+                    width: None,
+                    height: None,
+                    title_text: None,
+                    compact: None,
+                    sketch: None,
+                    text_as_paths: None,
+                    animation: None,
+                    allow_links: None,
+                    format: ImageFormat::Svg,
+                    scale: None,
+                    repair: None,
+                    output: None,
+                    ttl: None,
+                    signed_read: None,
+                }),
+            )
             .await
             .unwrap();
         let diag_svg = on_diag.content[0].as_text().unwrap().text.as_str();
         assert!(diag_svg.contains("class=\"charts-wm\""));
 
         let on_src = wm_on
-            .convert_source(Parameters(ConvertSourceParams {
-                source_format: SourceFormatParam::SqlDdl,
-                input: "CREATE TABLE users (id INT PRIMARY KEY, name TEXT);".to_string(),
-                render: Some(true),
-                format: ImageFormat::Svg,
-                scale: None,
-                theme: None,
-                font_family: None,
-                title_text: None,
-                compact: None,
-                sketch: None,
-                repair: None,
-            }))
+            .convert_source(
+                rmcp::model::Extensions::default(),
+                Parameters(ConvertSourceParams {
+                    source_format: SourceFormatParam::SqlDdl,
+                    input: "CREATE TABLE users (id INT PRIMARY KEY, name TEXT);".to_string(),
+                    render: Some(true),
+                    format: ImageFormat::Svg,
+                    scale: None,
+                    theme: None,
+                    font_family: None,
+                    title_text: None,
+                    compact: None,
+                    sketch: None,
+                    repair: None,
+                }),
+            )
             .await
             .unwrap();
         let src_svg = on_src.content[0].as_text().unwrap().text.as_str();
         assert!(src_svg.contains("class=\"charts-wm\""));
 
         let on_png = wm_on
-            .render_chart(Parameters(RenderChartParams {
-                chart_type: ChartType::Bar,
-                options: bar_opts.clone(),
-                format: ImageFormat::Png,
-                scale: Some(1.0),
-                repair: None,
-            }))
+            .render_chart(
+                rmcp::model::Extensions::default(),
+                Parameters(RenderChartParams {
+                    chart_type: ChartType::Bar,
+                    options: bar_opts.clone(),
+                    format: ImageFormat::Png,
+                    scale: Some(1.0),
+                    repair: None,
+                    output: None,
+                    ttl: None,
+                    signed_read: None,
+                }),
+            )
             .await
             .unwrap();
         assert_ne!(on_png.is_error, Some(true));
         let off_png = wm_off
-            .render_chart(Parameters(RenderChartParams {
-                chart_type: ChartType::Bar,
-                options: bar_opts,
-                format: ImageFormat::Png,
-                scale: Some(1.0),
-                repair: None,
-            }))
+            .render_chart(
+                rmcp::model::Extensions::default(),
+                Parameters(RenderChartParams {
+                    chart_type: ChartType::Bar,
+                    options: bar_opts,
+                    format: ImageFormat::Png,
+                    scale: Some(1.0),
+                    repair: None,
+                    output: None,
+                    ttl: None,
+                    signed_read: None,
+                }),
+            )
             .await
             .unwrap();
         assert_ne!(off_png.is_error, Some(true));
@@ -3767,5 +4760,534 @@ mod tests {
             on_png.content[0].as_image().unwrap().data,
             off_png.content[0].as_image().unwrap().data
         );
+    }
+
+    #[tokio::test]
+    async fn mcp_short_link_and_new_tools_unit_tests() {
+        use crate::config::ProKeyConfig;
+        let store: Arc<dyn ShortLinkStore> = Arc::new(MemoryStore::new(64));
+        let short_links = Arc::new(ShortLinkService::new(
+            store,
+            ShortLinkConfig {
+                base_url: "https://mcp.example.com".to_string(),
+                ..Default::default()
+            },
+        ));
+        let pro_keys = Arc::new(ProKeyService::new_memory(ProKeyConfig::default()));
+        let server = ChartServer::new_with_services(
+            short_links,
+            pro_keys,
+            NormalizeEnv::Runtime,
+            WatermarkConfig::default(),
+        );
+
+        let mut bar_opts = Map::new();
+        bar_opts.insert("title_text".to_string(), json!("Sales Q1"));
+        bar_opts.insert("x_axis_data".to_string(), json!(["Jan", "Feb"]));
+        bar_opts.insert(
+            "series_list".to_string(),
+            json!([{ "name": "Rev", "data": [10, 20] }]),
+        );
+
+        let sl_chart = server
+            .render_chart(
+                rmcp::model::Extensions::default(),
+                Parameters(RenderChartParams {
+                    chart_type: ChartType::Bar,
+                    options: bar_opts,
+                    format: ImageFormat::Png,
+                    scale: None,
+                    repair: None,
+                    output: Some(McpOutputMode::ShortLink),
+                    ttl: None,
+                    signed_read: None,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_ne!(sl_chart.is_error, Some(true));
+        let chart_payload: Value =
+            serde_json::from_str(sl_chart.content[0].as_text().unwrap().text.as_str()).unwrap();
+        assert!(
+            chart_payload["url"]
+                .as_str()
+                .unwrap()
+                .starts_with("https://mcp.example.com/s/")
+        );
+        assert_eq!(chart_payload["format"], "png");
+        assert_eq!(chart_payload["scale"], 2.0);
+        assert_eq!(chart_payload["ttl"], 86_400);
+        assert!(chart_payload["expires_at"].is_i64());
+        assert!(
+            chart_payload["markdown_image"]
+                .as_str()
+                .unwrap()
+                .starts_with("![Sales Q1](")
+        );
+        assert_eq!(chart_payload["watermarked"], true);
+
+        let sl_diag = server
+            .render_diagram(
+                rmcp::model::Extensions::default(),
+                Parameters(RenderDiagramParams {
+                    language: DiagramLanguageParam::Mermaid,
+                    source: "```mermaid\nflowchart LR\n  A --> B\n```".to_string(),
+                    theme: None,
+                    dark_theme: None,
+                    font_family: None,
+                    width: None,
+                    height: None,
+                    title_text: None,
+                    compact: None,
+                    sketch: None,
+                    text_as_paths: None,
+                    animation: None,
+                    allow_links: None,
+                    format: ImageFormat::Svg,
+                    scale: None,
+                    repair: None,
+                    output: Some(McpOutputMode::ShortLink),
+                    ttl: None,
+                    signed_read: None,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_ne!(sl_diag.is_error, Some(true));
+        let diag_payload: Value =
+            serde_json::from_str(sl_diag.content[0].as_text().unwrap().text.as_str()).unwrap();
+        assert!(diag_payload["applied_fixes"].as_u64().unwrap() >= 1);
+        assert_eq!(diag_payload["format"], "svg");
+
+        let report_md = "# Weekly Ops\n\n```bar\n{\"width\":380,\"height\":220,\"x_axis_data\":[\"M\",\"T\"],\"series_list\":[{\"name\":\"OK\",\"data\":[9,12]}]}\n```\n\n---\n\n## Summary\n\n- All systems green\n";
+        let report_pdf = server
+            .render_report(
+                rmcp::model::Extensions::default(),
+                Parameters(RenderReportParams {
+                    markdown: report_md.to_string(),
+                    title: Some("Ops".to_string()),
+                    theme: None,
+                    font_family: None,
+                    format: None,
+                    scale: None,
+                    quality: None,
+                    repair: None,
+                    output: None,
+                    ttl: None,
+                    signed_read: None,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_ne!(report_pdf.is_error, Some(true));
+        let pdf_blob = report_pdf.content[0].as_resource().unwrap();
+        let raw_pdf = match &pdf_blob.resource {
+            ResourceContents::BlobResourceContents {
+                blob, mime_type, ..
+            } => {
+                assert_eq!(mime_type.as_deref(), Some("application/pdf"));
+                STANDARD.decode(blob).unwrap()
+            }
+            _ => panic!("expected blob pdf resource"),
+        };
+        assert!(raw_pdf.starts_with(b"%PDF-"));
+        assert!(
+            report_pdf.content[1]
+                .as_text()
+                .unwrap()
+                .text
+                .contains("2 page(s)")
+        );
+
+        let report_sl = server
+            .render_report(
+                rmcp::model::Extensions::default(),
+                Parameters(RenderReportParams {
+                    markdown: report_md.to_string(),
+                    title: Some("Ops Card".to_string()),
+                    theme: None,
+                    font_family: None,
+                    format: Some(ImageFormat::Png),
+                    scale: Some(1.0),
+                    quality: None,
+                    repair: None,
+                    output: Some(McpOutputMode::ShortLink),
+                    ttl: None,
+                    signed_read: None,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_ne!(report_sl.is_error, Some(true));
+        let report_sl_json: Value =
+            serde_json::from_str(report_sl.content[0].as_text().unwrap().text.as_str()).unwrap();
+        assert_eq!(report_sl_json["format"], "png");
+        assert!(
+            report_sl_json["url"]
+                .as_str()
+                .unwrap()
+                .starts_with("https://mcp.example.com/s/")
+        );
+
+        let tpl_inline = server
+            .render_template(
+                rmcp::model::Extensions::default(),
+                Parameters(RenderTemplateParams {
+                    preset: Some("sql_insight".to_string()),
+                    template: None,
+                    data: json!({
+                        "query_name": "ARR by Region",
+                        "summary": "SELECT region, arr FROM metrics",
+                        "metric_label": "ARR ($k)",
+                        "categories": ["CN", "US"],
+                        "values": [420, 580]
+                    }),
+                    format: Some(ImageFormat::Svg),
+                    scale: None,
+                    quality: None,
+                    repair: None,
+                    output: None,
+                    ttl: None,
+                    signed_read: None,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_ne!(tpl_inline.is_error, Some(true));
+        let tpl_inline_svg = tpl_inline.content[0].as_text().unwrap().text.as_str();
+        assert!(tpl_inline_svg.contains("<svg"));
+        assert!(tpl_inline_svg.contains("ARR by Region"));
+
+        let tpl_weekly = server
+            .render_template(
+                rmcp::model::Extensions::default(),
+                Parameters(RenderTemplateParams {
+                    preset: Some("weekly_report".to_string()),
+                    template: None,
+                    data: json!({
+                        "title": "Q2 Weekly",
+                        "period": "2026-W18",
+                        "periods": ["W1", "W2"],
+                        "series": [{ "name": "Users", "data": [100, 120] }],
+                        "rows": [{ "name": "API", "value": "99.9%" }]
+                    }),
+                    format: Some(ImageFormat::Pdf),
+                    scale: None,
+                    quality: None,
+                    repair: None,
+                    output: Some(McpOutputMode::ShortLink),
+                    ttl: None,
+                    signed_read: None,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_ne!(tpl_weekly.is_error, Some(true));
+        let weekly_json: Value =
+            serde_json::from_str(tpl_weekly.content[0].as_text().unwrap().text.as_str()).unwrap();
+        assert_eq!(weekly_json["format"], "pdf");
+    }
+
+    #[tokio::test]
+    async fn mcp_http_auth_watermark_and_tools_integration() {
+        use crate::config::ProKeyConfig;
+        use axum::http::{StatusCode, header};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let store: Arc<dyn ShortLinkStore> = Arc::new(MemoryStore::new(64));
+        let short_links = Arc::new(ShortLinkService::new(
+            store,
+            ShortLinkConfig {
+                base_url: String::new(),
+                ..Default::default()
+            },
+        ));
+        let pro_cfg = ProKeyConfig {
+            master_secret: "mcp-test-secret".to_string(),
+            ..Default::default()
+        };
+        let pro_keys = Arc::new(ProKeyService::new_memory(pro_cfg));
+        let issued = pro_keys.issue(None, "mcp-pro", 30).await.unwrap();
+        let watermark = WatermarkConfig {
+            enabled: true,
+            text: "vicanso".to_string(),
+        };
+
+        let app = Router::new()
+            .merge(crate::controller::new_router_with_services_and_watermark(
+                short_links.clone(),
+                pro_keys.clone(),
+                watermark.clone(),
+            ))
+            .nest(
+                "/mcp",
+                new_mcp_router_with_services_and_watermark(short_links, pro_keys, watermark),
+            );
+
+        let mcp_call = |uri: &str, bearer: Option<&str>, body: Value| {
+            let mut builder = Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header(header::HOST, "api.example.com")
+                .header("x-forwarded-proto", "https")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ACCEPT, "application/json, text/event-stream");
+            if let Some(tok) = bearer {
+                builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+            }
+            builder.body(Body::from(body.to_string())).unwrap()
+        };
+
+        // 1. Bad Pro Key -> 401
+        let bad_bearer = app
+            .clone()
+            .oneshot(mcp_call(
+                "/mcp",
+                Some("ck_pro_invalid"),
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(bad_bearer.status(), StatusCode::UNAUTHORIZED);
+
+        let bad_query = app
+            .clone()
+            .oneshot(mcp_call(
+                "/mcp?key=ck_pro_invalid",
+                None,
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(bad_query.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. tools/list exposes render_report & render_template
+        let list_res = app
+            .clone()
+            .oneshot(mcp_call(
+                "/mcp",
+                None,
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(list_res.status(), StatusCode::OK);
+        let list_json: Value =
+            serde_json::from_slice(&list_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let tool_names: Vec<&str> = list_json["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(tool_names.contains(&"render_report"));
+        assert!(tool_names.contains(&"render_template"));
+
+        // 3. Free call includes watermark; Pro Bearer removes watermark
+        let chart_call = json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "render_chart",
+                "arguments": {
+                    "chart_type": "bar",
+                    "format": "svg",
+                    "options": {
+                        "x_axis_data": ["A", "B"],
+                        "series_list": [{ "name": "S", "data": [1, 2] }]
+                    }
+                }
+            }
+        });
+        let free_res = app
+            .clone()
+            .oneshot(mcp_call("/mcp", None, chart_call.clone()))
+            .await
+            .unwrap();
+        assert_eq!(free_res.status(), StatusCode::OK);
+        let free_json: Value =
+            serde_json::from_slice(&free_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let free_svg = free_json["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(free_svg.contains("class=\"charts-wm\""));
+
+        let pro_res = app
+            .clone()
+            .oneshot(mcp_call("/mcp", Some(issued.pro_key.as_str()), chart_call))
+            .await
+            .unwrap();
+        assert_eq!(pro_res.status(), StatusCode::OK);
+        let pro_json: Value =
+            serde_json::from_slice(&pro_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let pro_svg = pro_json["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(!pro_svg.contains("class=\"charts-wm\""));
+
+        // 4. ?key=<pro_key> also unlocks Pro tier (unwatermarked convert_source render=true)
+        let src_call = json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "convert_source",
+                "arguments": {
+                    "source_format": "sql_ddl",
+                    "input": "CREATE TABLE items (id INT PRIMARY KEY);",
+                    "render": true,
+                    "format": "svg"
+                }
+            }
+        });
+        let query_pro_res = app
+            .clone()
+            .oneshot(mcp_call(
+                &format!("/mcp?key={}", issued.pro_key),
+                None,
+                src_call,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(query_pro_res.status(), StatusCode::OK);
+        let query_pro_json: Value = serde_json::from_slice(
+            &query_pro_res
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert!(
+            !query_pro_json["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("class=\"charts-wm\"")
+        );
+
+        // 5. Pro render_chart with output: short_link resolves host/proto, signed_read, 30d TTL & serves unwatermarked /s/{id}
+        let sl_call = json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "render_chart",
+                "arguments": {
+                    "chart_type": "bar",
+                    "format": "svg",
+                    "output": "short_link",
+                    "ttl": 2_592_000,
+                    "signed_read": true,
+                    "options": {
+                        "x_axis_data": ["A", "B"],
+                        "series_list": [{ "name": "S", "data": [1, 2] }]
+                    }
+                }
+            }
+        });
+        let sl_http_res = app
+            .clone()
+            .oneshot(mcp_call("/mcp", Some(issued.pro_key.as_str()), sl_call))
+            .await
+            .unwrap();
+        assert_eq!(sl_http_res.status(), StatusCode::OK);
+        let sl_rpc_json: Value =
+            serde_json::from_slice(&sl_http_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let sl_meta: Value = serde_json::from_str(
+            sl_rpc_json["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sl_meta["watermarked"], false);
+        assert_eq!(sl_meta["signed_read"], true);
+        assert_eq!(sl_meta["ttl"], 2_592_000);
+        assert!(
+            sl_meta["url"]
+                .as_str()
+                .unwrap()
+                .starts_with("https://api.example.com/s/")
+        );
+        let path = sl_meta["path"].as_str().unwrap();
+        let fetched = app
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(fetched.status(), StatusCode::OK);
+        let fetched_svg = String::from_utf8(
+            fetched
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!fetched_svg.contains("class=\"charts-wm\""));
+
+        // 6. HTTP /mcp tools/call render_template & render_report
+        let tpl_call = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "render_template",
+                "arguments": {
+                    "preset": "sql_insight",
+                    "data": {
+                        "query_name": "Revenue by Region",
+                        "summary": "SELECT region, rev FROM sales",
+                        "metric_label": "Revenue",
+                        "categories": ["East", "West"],
+                        "values": [99, 85]
+                    },
+                    "format": "svg"
+                }
+            }
+        });
+        let tpl_res = app
+            .clone()
+            .oneshot(mcp_call("/mcp", Some(issued.pro_key.as_str()), tpl_call))
+            .await
+            .unwrap();
+        assert_eq!(tpl_res.status(), StatusCode::OK);
+        let tpl_json: Value =
+            serde_json::from_slice(&tpl_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_ne!(tpl_json["result"]["isError"], true);
+        let tpl_svg = tpl_json["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(tpl_svg.contains("<svg"));
+        assert!(!tpl_svg.contains("class=\"charts-wm\""));
+
+        let rep_call = json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "render_report",
+                "arguments": {
+                    "markdown": "# Summary\n\n```bar\n{\"width\":360,\"height\":200,\"x_axis_data\":[\"A\",\"B\"],\"series_list\":[{\"name\":\"N\",\"data\":[3,5]}]}\n```\n",
+                    "format": "pdf"
+                }
+            }
+        });
+        let rep_res = app
+            .oneshot(mcp_call("/mcp", Some(issued.pro_key.as_str()), rep_call))
+            .await
+            .unwrap();
+        assert_eq!(rep_res.status(), StatusCode::OK);
+        let rep_json: Value =
+            serde_json::from_slice(&rep_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_ne!(rep_json["result"]["isError"], true);
+        let rep_blob = rep_json["result"]["content"][0]["resource"]["blob"]
+            .as_str()
+            .unwrap();
+        assert!(STANDARD.decode(rep_blob).unwrap().starts_with(b"%PDF-"));
     }
 }

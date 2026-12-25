@@ -20,9 +20,10 @@
 
 - **零浏览器依赖**：纯 Rust 完成 SVG 生成、矢量 PDF 导出（`application/pdf`）与位图栅格化编码（`SVG`、`PDF`、`PNG`、`JPEG`、`WebP`、`AVIF`），支持缩放倍率 `scale`（`1`–`4`）与编码质量控制。
 - **41 类图表 + 8 种图语言 + 10 种源格式转译**：涵盖柱状/棒棒糖/哑铃图、折线/斜率图、饼图、散点图、蜡烛图、箱线/小提琴/山脊图、热力图、雷达图、指标卡、时间轴、子弹图、词云图、韦恩图、桑基图、和弦图、矩形树图、旭日/冰柱/火焰图、甘特图、GeoJSON 地图/气泡/流向线、表格迷你图、`MultiChart` 网格组合、手绘 `sketch` 风格、自适应 `dark_theme`、`text_as_paths` 与 SVG `animation` 动画、26 种 Mermaid 图（含 Mermaid C4、`journey` 与 `requirementDiagram`）、Graphviz DOT（`digraph`/`graph`）、C4（Structurizr/Mermaid/PlantUML）、D2、DBML、PlantUML、WaveDrom、svgbob，以及 SQL DDL、OpenAPI、JSON Schema、GraphQL SDL、Protobuf、Markdown、JSON、Cargo、Go、npm lock 等确定性转译。
-- **Web 工作台与图库**：内置 React + Monaco 编辑器，提供 129 个示例（73 个图表变体 + 29 个 Mermaid + 17 个架构与 DSL 图表 + 10 个工程源格式），支持全 8 种 DSL 与 10 种工程源格式的源码 / `JSON` 双编辑模式、一键源格式转译导入、明暗主题同步及短链分享（`/s/{id}` 与 `/?s={id}`）。
-- **无状态 MCP Server（`/mcp`）与 LLM 文档（`/llms.txt`、`/llms-full.txt`）**：Streamable HTTP MCP 收敛为 7 个统一工具（`list_chart_types`、`get_chart_schema`、`validate_chart`、`render_chart`、`validate_diagram`、`render_diagram`、`convert_source`）与 11 个 `charts://` 资源/模板，内置 JSON Schema 与结构化预校验。
-- **可插拔短链存储**：默认使用有界内存 TTL 存储；支持切换至 **Redis**（单机 / TLS / Cluster）按 TTL 过期，或通过纯 Rust **SQLx** 连接 **PostgreSQL / MySQL** 实现永久存储。
+- **Web 工作台与图库**：内置 React + Monaco 编辑器，提供 129 个示例（73 个图表变体 + 29 个 Mermaid + 17 个架构与 DSL 图表 + 10 个工程源格式），支持全 8 种 DSL 与 10 种工程源格式的源码 / `JSON` 双编辑模式、一键源格式转译导入、**工作流接入**弹窗（`localStorage` 持久化 Pro Key、cURL、Dify/Coze OpenAPI、n8n、飞书/企微卡片一键复制）、明暗主题同步及短链分享（`/s/{id}` 与 `/?s={id}`）。
+- **默认入参规范化、多图 Markdown 报表与模板引擎**：含中文时自动匹配 CJK 默认字体（`CHARTS_DEFAULTCJKFONT` / `Noto Sans SC`）并默认执行确定性入参修复（保留严格只读校验接口 `POST /api/charts/validate`）；内置无状态多图 Markdown 报表引擎（`POST /api/reports/render` 输出多页 A4 矢量 PDF 或长图）与类型安全预设模板系统（`GET /api/presets`、`POST /api/templates/render`）。
+- **无状态 MCP Server（`/mcp`）、OpenAPI（`/openapi.json`）与 LLM 文档（`/llms.txt`）**：Streamable HTTP MCP 支持可选 Pro Key 鉴权与限流，提供 9 个工具（`list_chart_types`、`get_chart_schema`、`validate_chart`、`render_chart`、`validate_diagram`、`render_diagram`、`render_report`、`render_template`、`convert_source`，均支持 `output: "short_link"`）与 11 个 `charts://` 资源/模板，并提供面向 Dify / Coze / FastGPT / GPT Actions 的 OpenAPI 3.1.0 描述文件。
+- **开源免费 + 个人独立 Pro 分层**：未携带密钥的免费请求默认附带低对比 `vicanso` 矢量水印角标与 24h 短链 TTL 上限；配置并传入 **Pro Key**（`Authorization: Bearer`、`X-Pro-Key`、`?key=`）可去除水印、签发无状态 HMAC **Signed URL**（`POST /api/charts/signed-url`）、将 **Memory / Redis / PostgreSQL / MySQL** 短链延长至 90d 并解锁更高限流与 4 MiB 负载上限。
 
 ## 快速开始
 

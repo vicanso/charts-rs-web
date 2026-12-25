@@ -12,10 +12,18 @@
 | `POST /api/charts/jpeg` | Render to JPEG (`image/jpeg`). Supports `scale` and `quality` (`0` uses `92`). |
 | `POST /api/charts/webp` | Render to lossless WebP (`image/webp`). Supports `scale`. |
 | `POST /api/charts/avif` | Render to AVIF (`image/avif`, slowest encode). Supports `scale` and `quality` (`0` uses `90`). |
-| `GET /api/charts?opts=<json>&format=<svg\|pdf\|png\|jpeg\|webp\|avif>&scale=<1..4>` | GET preview endpoint (`format` defaults to `svg`, `scale` defaults to `1`). |
-| `POST /api/charts/short-links?format=<...>&scale=<1..4>&ttl=<secs>` | Validate, trial-render SVG (plus scaled dimension bounds check), and store a 10-char NanoID short link. Returns `{ id, path, url, format, scale, ttl, expires_at }`. |
-| `GET /s/{id}[.{ext}]?format=<...>&scale=<1..4>` | Render a stored short link; an optional extension (`.svg`, `.pdf`, `.png`, `.jpeg`, `.jpg`, `.webp`, `.avif`) overrides the output format, while unrecognized suffixes fall back to the stored format (`?format`/`?scale` query overrides take precedence; returns `404` if missing or expired). |
-| `GET /api/charts/short-links/{id}` | Retrieve stored metadata and raw `options` JSON (used by the Workbench `/?s={id}` reload flow; `expires_at` is `null` for SQL stores). |
+| `GET /api/charts?opts=<json>&format=<svg\|pdf\|png\|jpeg\|webp\|avif>&scale=<1..4>&repair=<true\|false>` | GET preview endpoint (`format` defaults to `svg`, `scale` defaults to `1`; also supports Signed URLs via `pk`, `exp`, `sig`). |
+| `POST /api/charts/validate` | Strictly validate chart/diagram JSON without auto-repairing; returns `{ valid, issues, warnings }`. |
+| `POST /api/charts/signed-url?format=<...>&scale=<1..4>&ttl=<secs>` | Pro Key required; mints a stateless HMAC-signed unwatermarked `/api/charts?...&pk=...&exp=...&sig=...` URL. |
+| `POST /api/charts/short-links?format=<...>&scale=<1..4>&ttl=<secs>&signed_read=<true\|false>&expose_meta=<true\|false>` | Normalize/repair, validate, trial-render, and store a 10-char NanoID short link (Free max `86400`s / 24h; Pro default `2592000`s / 30d, max `7776000`s / 90d). Returns `{ id, path, url, format, scale, ttl, expires_at, applied_fixes, watermarked, expose_meta, signed_read }`. |
+| `GET /s/{id}[.{ext}]?format=<...>&scale=<1..4>` | Render a stored short link; an optional extension (`.svg`, `.pdf`, `.png`, `.jpeg`, `.jpg`, `.webp`, `.avif`) overrides the output format, while unrecognized suffixes fall back to the stored format (`?format`/`?scale` overrides take precedence; requires `?exp=...&sig=...` when `signed_read=true`; returns `404` if missing or expired). |
+| `GET /api/charts/short-links/{id}` | Retrieve stored metadata and raw `options` JSON (returns `404` if missing/expired, or `401`/`403` if `expose_meta=false` without matching Pro Key). |
+| `POST /api/reports/render` | Deterministically render a multi-chart Markdown report (`application/json` or `text/markdown`) into multi-page A4 vector PDF (`X-Charts-Page-Count`), continuous tall PNG/SVG card, JPEG, WebP, or a short link (`output=short_link`). |
+| `GET /api/presets` / `GET /api/presets/{name}` | List built-in (`weekly_kpi`, `daily_inspection`, `sql_insight`, `billing_statement`, `weekly_report`) and `CHARTS_PRESET_PATH` report presets with bilingual metadata, variable schemas, and `sample_data`. |
+| `POST /api/templates/render` | Type-safely bind `data` (`{{path}}`, `{{$json:path}}`, `{{#each}}`) into a named `preset` or inline `template` (Chart JSON or Markdown) and return binary output or `output=short_link`. |
+| `GET /openapi.json` | Dynamically resolved OpenAPI 3.1.0 schema tailored for Dify, Coze, FastGPT, and GPT Actions (`BearerAuth` + resolved `servers[0].url`). |
+| `POST /api/admin/pro-keys` | Issue, extend, revoke, or inspect Pro Keys (`Authorization: Bearer <PROKEY_ADMINTOKEN>`). |
+| `POST /api/webhooks/sponsor` | Verify `X-Webhook-Signature` HMAC-SHA256 (`PROKEY_WEBHOOKSECRET`) for AfDian / LemonSqueezy / Polar.sh / generic sponsor webhook events and auto-issue/extend/revoke Pro Keys. |
 | `GET /api/basic-info` | Return `families`, `themes`, `maps`, `chart_types`, `version`, `diagram_languages`, and `source_formats`. |
 | `GET /api/examples` | Return the unified Gallery catalog (129 verified examples: 73 chart variants + 29 Mermaid + 17 Diagram DSLs + 10 source formats). |
 | `GET /api/sources/formats` | List all 10 deterministic source-format transpilers with descriptions and minimal valid inputs. |
@@ -46,9 +54,11 @@ curl -sX POST 'http://127.0.0.1:5000/api/charts/short-links?format=png&scale=2' 
   -d '{"type":"pie","rose_type":false,"series_list":[{"name":"Direct","data":[42]},{"name":"Search","data":[58]}]}'
 ```
 
-## Rendering Parameters & Validation
+## Rendering Parameters, Ingress Normalization & Pro Tiers
 
-Every chart payload is strictly validated before rendering: unknown keys (with typo hints), mismatched types, invalid enum values, or out-of-bounds dimensions return HTTP `400` JSON `{ "message", "category", "code", "status", "extra" }` instead of being silently ignored.
+HTTP render endpoints and `GET /api/charts` apply deterministic ingress normalization (`CHARTS_DEFAULTREPAIR=true` by default, overridable per request with `?repair=true|false`) and automatic CJK font fallback (`CHARTS_DEFAULTCJKFONT`, else `Noto Sans SC` or first non-`Roboto` loaded font when CJK text is present and `font_family` is omitted). Responses attach `X-Charts-Applied-Fixes` and `X-Charts-Auto-Font` headers whenever fixes or fallback fonts were applied. `POST /api/charts/validate` stays strictly non-repairing: unknown keys (with typo hints), mismatched types, invalid enum values, or out-of-bounds dimensions return HTTP `400` / `{ valid: false, issues, warnings }` rather than being silently ignored.
+
+Pass an optional **Pro Key** via `Authorization: Bearer <key>`, `X-Pro-Key: <key>`, or `?key=<key>` across HTTP endpoints and `/mcp`: Free-tier requests include a subtle corner `vicanso` vector `<path>` badge (`WATERMARK_ENABLED=true`) and default rate/payload/TTL caps (`60` RPM, `1 MiB` JSON, `24h` short links); valid Pro Keys remove the watermark and unlock `600` RPM, `4 MiB` JSON, `30d` default / `90d` max short links, and stateless Signed URLs (`POST /api/charts/signed-url`).
 
 - **`type`** (41 supported types, defaults to `"bar"`, plus 10 source-format transpiler slugs): `bar`, `horizontal_bar`, `line`, `pie`, `radar`, `scatter`, `candlestick`, `table`, `heatmap`, `funnel`, `waterfall`, `calendar`, `gauge` (alias `guage`), `treemap`, `box_plot` (box / violin / ridgeline), `sunburst` (sunburst / icicle / flame graph), `sankey`, `tree`, `graph`, `parallel`, `theme_river`, `histogram`, `polar_bar`, `chord`, `gantt`, `stat`, `timeline`, `word_cloud`, `map`, `lines`, `bullet`, `venn`, `multi` (alias `multi_chart`), 8 diagram DSLs: `mermaid`, `dot` (`graphviz`), `c4` (`structurizr`), `d2`, `dbml`, `plantuml` (`puml`, `plant_uml`), `wavedrom` (`wave_drom`), `svgbob` (`bob`), and 10 source transpilers (`sql_ddl`, `markdown_outline`, `json`, `open_api`, `json_schema`, `graphql_sdl`, `protobuf`, `cargo_metadata`, `go_mod_graph`, `package_lock`, or `{"type":"source","format":"<slug>","source"|"input":...}`).
 - **`axis_precision` / `value_precision`**: Optional integers (`0`–`20`) controlling fixed decimal places for `y_axis_configs` / `parallel` axis labels (`axis_precision`) and `gauge` series values (`value_precision`).
@@ -100,12 +110,12 @@ In addition to `mermaid` and Graphviz `dot`, `charts-rs` natively renders 6 new 
 
 ## MCP Server (`/mcp`)
 
-The stateless Streamable HTTP MCP endpoint (`/mcp`) lets AI assistants inspect live capabilities, validate options, transpile structured inputs, and render any of the 41 chart types / 8 diagram languages:
+The stateless Streamable HTTP MCP endpoint (`/mcp`) supports optional Pro Key authentication (`Authorization: Bearer <key>`, `X-Pro-Key: <key>`, or `/mcp?key=<key>` -> invalid/expired keys return HTTP `401`) and tiered rate limits, exposing 9 tools and 11 resources/templates:
 
-- **Tools (7)**: `list_chart_types`, `get_chart_schema` (`essential` / `full`), `validate_chart`, `render_chart`, `validate_diagram`, `render_diagram` (also accepts `dark_theme`, `text_as_paths`, and `animation`), `convert_source` (MCP raster output defaults to `png` at `scale: 2`, and also supports `jpeg`, `webp`, `svg`, and vector `pdf` returned as an `application/pdf` embedded blob resource at default `scale: 1`).
+- **Tools (9)**: `list_chart_types`, `get_chart_schema` (`essential` / `full`), `validate_chart` (strict), `render_chart` (inline or `output: "short_link"`), `validate_diagram` (strict), `render_diagram` (also accepts `dark_theme`, `text_as_paths`, `animation`, and `output: "short_link"`), `render_report` (Markdown report -> A4 vector PDF, tall PNG/SVG card, JPEG, WebP, or `output: "short_link"`), `render_template` (named preset or inline Chart JSON/Markdown template + `data` -> inline or `output: "short_link"`), `convert_source` (MCP raster output defaults to `png` at `scale: 2`, and also supports `jpeg`, `webp`, `svg`, and vector `pdf` returned as an `application/pdf` embedded blob resource at default `scale: 1`).
 - **Resources & Templates (11)**: `charts://themes`, `charts://fonts`, `charts://maps`, `charts://diagrams`, `charts://sources`, `charts://mermaid/capabilities`, `charts://selection-guide`, `charts://llms.txt`, `charts://llms-full.txt`, `charts://examples/{type}`, `charts://examples/mermaid/{diagram}`.
 
-Connect with Claude Code or `.mcp.json`:
+Connect with Claude Code or `.mcp.json` (pass `Authorization: Bearer <Pro Key>` or `/mcp?key=<Pro Key>` for watermark-free renders and 90d short links):
 
 ```bash
 claude mcp add --transport http charts http://127.0.0.1:5000/mcp

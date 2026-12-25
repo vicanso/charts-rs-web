@@ -31,6 +31,7 @@ mod maps;
 mod mcp;
 mod middleware;
 mod normalize;
+mod openapi;
 mod pro_key;
 mod raster;
 mod report;
@@ -120,11 +121,14 @@ async fn run(watermark: config::WatermarkConfig) {
     // build our application with a route
     let app = Router::new()
         .merge(controller::new_router_with_services_and_watermark(
-            short_links,
-            pro_keys,
+            short_links.clone(),
+            pro_keys.clone(),
             watermark.clone(),
         ))
-        .nest_service("/mcp", mcp::new_service_with_watermark(watermark))
+        .nest(
+            "/mcp",
+            mcp::new_mcp_router_with_services_and_watermark(short_links, pro_keys, watermark),
+        )
         .layer(
             ServiceBuilder::new()
                 .layer(HandleErrorLayer::new(error::handle_error))
