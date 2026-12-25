@@ -31,6 +31,7 @@ mod maps;
 mod mcp;
 mod middleware;
 mod normalize;
+mod pro_key;
 mod raster;
 mod short_link;
 mod util;
@@ -96,6 +97,17 @@ async fn run() {
         }
     };
 
+    let pro_keys = match pro_key::ProKeyService::from_env_config().await {
+        Ok(svc) => {
+            info!(store = svc.backend_name(), "pro-key store initialized");
+            Arc::new(svc)
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "failed to initialize pro-key store");
+            std::process::exit(1);
+        }
+    };
+
     let predicate = SizeAbove::new(1024)
         .and(NotForContentType::GRPC)
         .and(NotForContentType::IMAGES)
@@ -103,7 +115,7 @@ async fn run() {
 
     // build our application with a route
     let app = Router::new()
-        .merge(controller::new_router_with_short_links(short_links))
+        .merge(controller::new_router_with_services(short_links, pro_keys))
         .nest_service("/mcp", mcp::new_service())
         .layer(
             ServiceBuilder::new()
@@ -184,7 +196,190 @@ fn load_fonts(font_path: &str) {
     charts_rs::add_font_files(&font_files).unwrap();
     cache::bump_runtime_epoch();
 }
+#[derive(Debug, PartialEq, Eq)]
+enum KeyCliCommand {
+    Issue {
+        days: i64,
+        label: String,
+        key_id: Option<String>,
+    },
+    Extend {
+        key_id: String,
+        days: i64,
+    },
+    Inspect {
+        key: String,
+    },
+}
+
+fn take_cli_flag(args: &[String], idx: &mut usize, name: &str) -> Result<Option<String>, String> {
+    let cur = &args[*idx];
+    if cur == name {
+        *idx += 1;
+        let val = args
+            .get(*idx)
+            .ok_or_else(|| format!("missing value for `{name}`"))?;
+        *idx += 1;
+        return Ok(Some(val.clone()));
+    }
+    if let Some(rest) = cur.strip_prefix(&format!("{name}=")) {
+        *idx += 1;
+        return Ok(Some(rest.to_string()));
+    }
+    Ok(None)
+}
+
+fn parse_key_cli_command(args: &[String]) -> Result<KeyCliCommand, String> {
+    if args.is_empty() || args[0] != "key" {
+        return Err("expected `key` subcommand".to_string());
+    }
+    let sub = args
+        .get(1)
+        .map(String::as_str)
+        .ok_or_else(|| "usage: charts-rs-web key <issue|extend|inspect> ...".to_string())?;
+    let mut idx = 2usize;
+
+    match sub {
+        "issue" => {
+            let mut days: Option<i64> = None;
+            let mut label = String::new();
+            let mut key_id: Option<String> = None;
+            while idx < args.len() {
+                if let Some(v) = take_cli_flag(args, &mut idx, "--days")? {
+                    let parsed = v
+                        .parse::<i64>()
+                        .map_err(|_| format!("invalid --days `{v}`: expected integer > 0"))?;
+                    if parsed <= 0 {
+                        return Err("--days must be > 0".to_string());
+                    }
+                    days = Some(parsed);
+                } else if let Some(v) = take_cli_flag(args, &mut idx, "--label")? {
+                    label = v;
+                } else if let Some(v) = take_cli_flag(args, &mut idx, "--key-id")? {
+                    key_id = Some(v);
+                } else {
+                    return Err(format!("unknown option `{}` for `key issue`", args[idx]));
+                }
+            }
+            let days = days.ok_or_else(|| "missing required `--days <N>`".to_string())?;
+            Ok(KeyCliCommand::Issue {
+                days,
+                label,
+                key_id,
+            })
+        }
+        "extend" => {
+            let mut key_id: Option<String> = None;
+            let mut days: Option<i64> = None;
+            while idx < args.len() {
+                if let Some(v) = take_cli_flag(args, &mut idx, "--key-id")? {
+                    key_id = Some(v);
+                } else if let Some(v) = take_cli_flag(args, &mut idx, "--days")? {
+                    let parsed = v
+                        .parse::<i64>()
+                        .map_err(|_| format!("invalid --days `{v}`: expected integer > 0"))?;
+                    if parsed <= 0 {
+                        return Err("--days must be > 0".to_string());
+                    }
+                    days = Some(parsed);
+                } else {
+                    return Err(format!("unknown option `{}` for `key extend`", args[idx]));
+                }
+            }
+            let key_id = key_id.ok_or_else(|| "missing required `--key-id <id>`".to_string())?;
+            let days = days.ok_or_else(|| "missing required `--days <N>`".to_string())?;
+            Ok(KeyCliCommand::Extend { key_id, days })
+        }
+        "inspect" => {
+            let mut key: Option<String> = None;
+            while idx < args.len() {
+                if let Some(v) = take_cli_flag(args, &mut idx, "--key")? {
+                    key = Some(v);
+                } else {
+                    return Err(format!("unknown option `{}` for `key inspect`", args[idx]));
+                }
+            }
+            let key = key.ok_or_else(|| "missing required `--key <pro_key>`".to_string())?;
+            Ok(KeyCliCommand::Inspect { key })
+        }
+        other => Err(format!(
+            "unknown `key` subcommand `{other}`; expected issue, extend, or inspect"
+        )),
+    }
+}
+
+async fn execute_key_cli_with_service(
+    service: &pro_key::ProKeyService,
+    cmd: KeyCliCommand,
+) -> Result<String, String> {
+    match cmd {
+        KeyCliCommand::Issue {
+            days,
+            label,
+            key_id,
+        } => {
+            let issued = service
+                .issue(key_id.as_deref(), &label, days)
+                .await
+                .map_err(|e| e.message)?;
+            serde_json::to_string_pretty(&issued).map_err(|e| e.to_string())
+        }
+        KeyCliCommand::Extend { key_id, days } => {
+            let updated = service.extend(&key_id, days).await.map_err(|e| e.message)?;
+            serde_json::to_string_pretty(&updated).map_err(|e| e.to_string())
+        }
+        KeyCliCommand::Inspect { key } => {
+            let info = service.inspect_key(&key).await.map_err(|e| e.message)?;
+            serde_json::to_string_pretty(&info).map_err(|e| e.to_string())
+        }
+    }
+}
+
+fn maybe_run_cli() -> Option<i32> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() {
+        return None;
+    }
+    let cmd = match parse_key_cli_command(&args) {
+        Ok(cmd) => cmd,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return Some(2);
+        }
+    };
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("error: failed to initialize runtime: {err}");
+            return Some(1);
+        }
+    };
+    let output = rt.block_on(async {
+        let service = pro_key::ProKeyService::from_env_config().await?;
+        execute_key_cli_with_service(&service, cmd).await
+    });
+    match output {
+        Ok(json) => {
+            println!("{json}");
+            Some(0)
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            Some(1)
+        }
+    }
+}
+
 fn main() {
+    if let Some(exit_code) = maybe_run_cli() {
+        if exit_code != 0 {
+            std::process::exit(exit_code);
+        }
+        return;
+    }
     init_logger();
     if let Ok(font_path) = env::var("CHARTS_FONT_PATH") {
         info!(font_path, "loading fonts");
@@ -241,7 +436,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::collect_font_files;
+    use super::*;
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -291,5 +486,93 @@ mod tests {
         let mut expected = vec![alpha, beta, nested];
         expected.sort();
         assert_eq!(collected, expected);
+    }
+
+    #[tokio::test]
+    async fn cli_key_parser_and_execution_roundtrip() {
+        use crate::config::ProKeyConfig;
+        use crate::pro_key::ProKeyService;
+
+        let to_args =
+            |items: &[&str]| -> Vec<String> { items.iter().map(|s| (*s).to_string()).collect() };
+
+        assert_eq!(
+            parse_key_cli_command(&to_args(&[
+                "key", "issue", "--days", "30", "--label", "Demo", "--key-id", "cli_1"
+            ]))
+            .unwrap(),
+            KeyCliCommand::Issue {
+                days: 30,
+                label: "Demo".to_string(),
+                key_id: Some("cli_1".to_string()),
+            }
+        );
+        assert_eq!(
+            parse_key_cli_command(&to_args(&["key", "extend", "--key-id=cli_1", "--days=60"]))
+                .unwrap(),
+            KeyCliCommand::Extend {
+                key_id: "cli_1".to_string(),
+                days: 60,
+            }
+        );
+        assert_eq!(
+            parse_key_cli_command(&to_args(&["key", "inspect", "--key", "ck_pro_cli_1_abcd"]))
+                .unwrap(),
+            KeyCliCommand::Inspect {
+                key: "ck_pro_cli_1_abcd".to_string(),
+            }
+        );
+        assert!(parse_key_cli_command(&to_args(&["key", "issue", "--days", "0"])).is_err());
+        assert!(parse_key_cli_command(&to_args(&["unknown"])).is_err());
+
+        let svc = ProKeyService::new_memory(ProKeyConfig {
+            master_secret: "cli-master-secret".to_string(),
+            ..Default::default()
+        });
+        let issued_json: serde_json::Value = serde_json::from_str(
+            &execute_key_cli_with_service(
+                &svc,
+                KeyCliCommand::Issue {
+                    days: 30,
+                    label: "CLI User".to_string(),
+                    key_id: Some("cli_user".to_string()),
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let pro_key = issued_json["pro_key"].as_str().unwrap().to_string();
+        let exp1 = issued_json["expires_at"].as_i64().unwrap();
+        assert!(pro_key.starts_with("ck_pro_cli_user_"));
+        assert!(
+            issued_json["signing_secret"]
+                .as_str()
+                .unwrap()
+                .starts_with("cks_")
+        );
+
+        let extended_json: serde_json::Value = serde_json::from_str(
+            &execute_key_cli_with_service(
+                &svc,
+                KeyCliCommand::Extend {
+                    key_id: "cli_user".to_string(),
+                    days: 15,
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(extended_json["expires_at"].as_i64().unwrap() > exp1);
+
+        let inspected_json: serde_json::Value = serde_json::from_str(
+            &execute_key_cli_with_service(&svc, KeyCliCommand::Inspect { key: pro_key })
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(inspected_json["valid"], true);
+        assert_eq!(inspected_json["key_id"], "cli_user");
     }
 }

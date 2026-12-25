@@ -295,6 +295,65 @@ pub fn must_new_charts_config() -> ChartsConfig {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct ProKeyConfig {
+    pub master_secret: String,
+    pub static_keys: Vec<String>,
+    pub admin_token: String,
+    pub webhook_secret: String,
+    pub free_rpm: u32,
+    pub pro_rpm: u32,
+    pub pro_max_json_bytes: usize,
+}
+
+impl Default for ProKeyConfig {
+    fn default() -> Self {
+        Self {
+            master_secret: String::new(),
+            static_keys: Vec::new(),
+            admin_token: String::new(),
+            webhook_secret: String::new(),
+            free_rpm: 60,
+            pro_rpm: 600,
+            pro_max_json_bytes: 4_194_304,
+        }
+    }
+}
+
+pub fn must_new_pro_key_config() -> ProKeyConfig {
+    let config = must_new_config().set_prefix("proKey");
+    let master_secret = config
+        .get_value_from_env_first("masterSecret")
+        .trim()
+        .to_string();
+    let static_keys = config
+        .get_value_from_env_first("staticKeys")
+        .split(',')
+        .map(|item| item.trim().to_string())
+        .filter(|item| !item.is_empty())
+        .collect();
+    let admin_token = config
+        .get_value_from_env_first("adminToken")
+        .trim()
+        .to_string();
+    let webhook_secret = config
+        .get_value_from_env_first("webhookSecret")
+        .trim()
+        .to_string();
+    let free_rpm = config.get_u32_value_allow_zero("freeRpm", 60);
+    let pro_rpm = config.get_u32_value_allow_zero("proRpm", 600);
+    let pro_max_json_bytes = config.get_usize_value_default("proMaxJsonBytes", 4_194_304);
+    ProKeyConfig {
+        master_secret,
+        static_keys,
+        admin_token,
+        webhook_secret,
+        free_rpm,
+        pro_rpm,
+        pro_max_json_bytes,
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 #[cfg_attr(not(feature = "redis-store"), allow(dead_code))]
 pub struct RedisConfig {
@@ -371,5 +430,14 @@ mod tests {
         let cfg = must_new_charts_config();
         assert_eq!(cfg.default_cjk_font, "");
         assert!(cfg.default_repair);
+
+        let pk_cfg = must_new_pro_key_config();
+        assert_eq!(pk_cfg.master_secret, "");
+        assert!(pk_cfg.static_keys.is_empty());
+        assert_eq!(pk_cfg.admin_token, "");
+        assert_eq!(pk_cfg.webhook_secret, "");
+        assert_eq!(pk_cfg.free_rpm, 60);
+        assert_eq!(pk_cfg.pro_rpm, 600);
+        assert_eq!(pk_cfg.pro_max_json_bytes, 4_194_304);
     }
 }

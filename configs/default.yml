@@ -32,3 +32,11 @@ database:
 charts:
   defaultCjkFont: ""
   defaultRepair: "true"
+proKey:
+  masterSecret: ""
+  staticKeys: ""
+  adminToken: ""
+  webhookSecret: ""
+  freeRpm: "60"
+  proRpm: "600"
+  proMaxJsonBytes: "4194304"

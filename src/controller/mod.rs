@@ -1,6 +1,9 @@
 use axum::body::{Body, Bytes};
-use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode, Uri, header};
+use axum::extract::{ConnectInfo, Extension, Path, Query, State};
+use axum::http::{
+    Extensions, HeaderMap, HeaderName, HeaderValue, Request, StatusCode, Uri, header,
+};
+use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -11,16 +14,21 @@ use serde::Deserialize;
 use serde::Serialize;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 
 use crate::cache::{self, CachedHttpPayload};
-use crate::config::must_new_render_limits;
+use crate::config::{ProKeyConfig, must_new_pro_key_config, must_new_render_limits};
 use crate::dist::get_static_response;
 use crate::error::{HttpError, HttpResult};
 use crate::examples;
 use crate::llms;
 use crate::maps;
 use crate::normalize::{NormalizeEnv, collect_font_warnings_with_fonts, normalize_chart_value_env};
+use crate::pro_key::{
+    AuthTier, ProKeyService, RateLimitDecision, RateLimiter, WebhookAction, constant_time_eq,
+    parse_sponsor_webhook, verify_webhook_signature,
+};
 use crate::raster::{
     encode_svg_avif, encode_svg_jpeg, encode_svg_png, encode_svg_quantized_png, encode_svg_webp,
 };
@@ -40,12 +48,25 @@ type ThumbsCache = OnceLock<RwLock<HashMap<String, (u64, i32, Arc<CachedHttpPayl
 #[derive(Clone)]
 struct ControllerState {
     short_links: Arc<ShortLinkService>,
+    pro_keys: Arc<ProKeyService>,
+    rate_limiter: Arc<RateLimiter>,
     normalize_env: NormalizeEnv,
 }
 
+#[allow(dead_code)]
 pub fn new_router_with_short_links(short_links: Arc<ShortLinkService>) -> Router {
+    let pro_keys = Arc::new(ProKeyService::new_memory(must_new_pro_key_config()));
+    new_router_with_services(short_links, pro_keys)
+}
+
+pub fn new_router_with_services(
+    short_links: Arc<ShortLinkService>,
+    pro_keys: Arc<ProKeyService>,
+) -> Router {
     build_router(ControllerState {
         short_links,
+        pro_keys,
+        rate_limiter: Arc::new(RateLimiter::default()),
         normalize_env: NormalizeEnv::Runtime,
     })
 }
@@ -55,36 +76,155 @@ pub(crate) fn new_router_with_short_links_and_env(
     short_links: Arc<ShortLinkService>,
     normalize_env: NormalizeEnv,
 ) -> Router {
+    let pro_keys = Arc::new(ProKeyService::new_memory(must_new_pro_key_config()));
+    new_router_with_services_and_env(short_links, pro_keys, normalize_env)
+}
+
+#[cfg(test)]
+pub(crate) fn new_router_with_services_and_env(
+    short_links: Arc<ShortLinkService>,
+    pro_keys: Arc<ProKeyService>,
+    normalize_env: NormalizeEnv,
+) -> Router {
     build_router(ControllerState {
         short_links,
+        pro_keys,
+        rate_limiter: Arc::new(RateLimiter::default()),
         normalize_env,
     })
 }
 
 fn build_router(state: ControllerState) -> Router {
-    Router::new()
-        .route("/ping", get(ping))
-        .route("/llms.txt", get(get_llms_txt))
-        .route("/llms-full.txt", get(get_llms_full_txt))
+    let protected_routes = Router::new()
         .route("/api/charts", get(preview))
         .route("/api/charts/validate", post(validate_chart_http))
         .route("/api/charts/short-links", post(create_short_link))
         .route("/api/charts/short-links/{id}", get(get_short_link_meta))
         .route("/s/{id}", get(preview_short_link))
-        .route("/api/basic-info", get(get_basic_info))
-        .route("/api/examples", get(get_examples))
-        .route("/api/examples/thumbs", get(get_example_thumbs))
-        .route("/api/sources/formats", get(get_source_formats))
         .route("/api/sources/convert", post(convert_source_http))
-        .route("/api/fonts/default", get(get_default_font))
         .route("/api/charts/svg", post(chart_svg))
         .route("/api/charts/pdf", post(chart_pdf))
         .route("/api/charts/png", post(chart_png))
         .route("/api/charts/webp", post(chart_webp))
         .route("/api/charts/avif", post(chart_avif))
         .route("/api/charts/jpeg", post(chart_jpeg))
+        .route_layer(from_fn_with_state(state.clone(), pro_auth_and_rate_limit));
+
+    Router::new()
+        .route("/ping", get(ping))
+        .route("/llms.txt", get(get_llms_txt))
+        .route("/llms-full.txt", get(get_llms_full_txt))
+        .route("/api/basic-info", get(get_basic_info))
+        .route("/api/examples", get(get_examples))
+        .route("/api/examples/thumbs", get(get_example_thumbs))
+        .route("/api/sources/formats", get(get_source_formats))
+        .route("/api/fonts/default", get(get_default_font))
+        .route("/api/admin/pro-keys", post(admin_pro_keys))
+        .route("/api/webhooks/sponsor", post(sponsor_webhook))
+        .merge(protected_routes)
         .fallback(get(serve))
         .with_state(state)
+}
+
+fn extract_pro_key_from_request(headers: &HeaderMap, uri: &Uri) -> Option<String> {
+    if let Some(auth_val) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        let trimmed = auth_val.trim();
+        if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("bearer") {
+            let after = &trimmed[6..];
+            if after.is_empty() || after.starts_with(char::is_whitespace) {
+                return Some(after.trim().to_string());
+            }
+        }
+    }
+    if let Some(header_val) = headers.get("x-pro-key").and_then(|v| v.to_str().ok()) {
+        return Some(header_val.trim().to_string());
+    }
+    if let Some(query) = uri.query() {
+        for pair in query.split('&') {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            if k == "key" {
+                let decoded = urlencoding::decode(v)
+                    .map(|c| c.into_owned())
+                    .unwrap_or_else(|_| v.to_string());
+                return Some(decoded.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_client_ip(headers: &HeaderMap, extensions: &Extensions) -> String {
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
+        && let Some(ip) = xff
+            .split(',')
+            .rev()
+            .map(str::trim)
+            .find_map(|s| s.parse::<IpAddr>().ok())
+    {
+        return ip.to_string();
+    }
+    if let Some(real_ip) = headers.get("x-real-ip").and_then(|v| v.to_str().ok())
+        && let Ok(ip) = real_ip.trim().parse::<IpAddr>()
+    {
+        return ip.to_string();
+    }
+    if let Some(connect_info) = extensions.get::<ConnectInfo<SocketAddr>>() {
+        return connect_info.0.ip().to_string();
+    }
+    "unknown".to_string()
+}
+
+fn render_limits_for_tier(tier: &AuthTier, pro_cfg: &ProKeyConfig) -> RenderLimits {
+    let mut limits = must_new_render_limits();
+    if tier.is_pro() {
+        limits.max_json_bytes = limits.max_json_bytes.max(pro_cfg.pro_max_json_bytes);
+    }
+    limits
+}
+
+async fn pro_auth_and_rate_limit(
+    State(state): State<ControllerState>,
+    mut req: Request<Body>,
+    next: Next,
+) -> Response {
+    let tier = match extract_pro_key_from_request(req.headers(), req.uri()) {
+        None => AuthTier::Free,
+        Some(raw_key) => match state.pro_keys.authenticate(&raw_key).await {
+            Ok(tier) => tier,
+            Err(err) => return HttpError::from(err).into_response(),
+        },
+    };
+
+    let (bucket_key, rpm) = match &tier {
+        AuthTier::Pro { key_id } => (format!("key:{key_id}"), state.pro_keys.config().pro_rpm),
+        AuthTier::Free => {
+            let ip = extract_client_ip(req.headers(), req.extensions());
+            (format!("ip:{ip}"), state.pro_keys.config().free_rpm)
+        }
+    };
+
+    if let RateLimitDecision::Limited { retry_after_secs } =
+        state.rate_limiter.check_and_take(&bucket_key, rpm)
+    {
+        let mut resp = HttpError {
+            message: "rate limit exceeded; retry later".to_string(),
+            category: "rate_limit".to_string(),
+            code: "rate_limited".to_string(),
+            status: 429,
+            extra: None,
+        }
+        .into_response();
+        if let Ok(val) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+            resp.headers_mut().insert(header::RETRY_AFTER, val);
+        }
+        return resp;
+    }
+
+    req.extensions_mut().insert(tier);
+    next.run(req).await
 }
 
 #[derive(Deserialize)]
@@ -125,6 +265,7 @@ fn append_normalization_headers(
 
 async fn preview(
     State(state): State<ControllerState>,
+    tier: Option<Extension<AuthTier>>,
     headers: HeaderMap,
     Query(params): Query<PrevieParams>,
 ) -> HttpResult<Response> {
@@ -144,7 +285,9 @@ async fn preview(
     };
     maps::init_builtin_maps();
     let raw_bytes = Bytes::from(params.opts.into_bytes());
-    validate_render_input(&raw_bytes, params.scale)?;
+    let tier = tier.map(|Extension(t)| t).unwrap_or(AuthTier::Free);
+    let limits = render_limits_for_tier(&tier, state.pro_keys.config());
+    validate_render_input_with_limits(&raw_bytes, params.scale, &limits)?;
     let cfg = state.normalize_env.config();
     let repair = params.repair.unwrap_or(cfg.default_repair);
     let etag = cache::etag_from_digest(&cache::raw_request_key(
@@ -166,6 +309,7 @@ async fn preview(
         raw_bytes,
         format,
         params.scale,
+        limits,
         Some(repair),
         state.normalize_env,
     )
@@ -190,15 +334,34 @@ async fn preview(
     Ok(resp)
 }
 
-/// 读取http body
-async fn read_http_body(request: Request<Body>) -> HttpResult<Bytes> {
-    let (_, body) = request.into_parts();
-    let bytes = body
-        .collect()
-        .await
-        .map_err(|err| HttpError::new_with_category(&err.to_string(), "body_to_bytes"))?
-        .to_bytes();
-    Ok(bytes)
+/// 读取指定字节上限的http body
+async fn read_http_body_with_limit(
+    request: Request<Body>,
+    max_bytes: usize,
+    category: &str,
+    label: &str,
+) -> HttpResult<Bytes> {
+    let (_, mut body) = request.into_parts();
+    let mut buf = Vec::new();
+    while let Some(frame_res) = body.frame().await {
+        let frame = frame_res
+            .map_err(|err| HttpError::new_with_category(&err.to_string(), "body_to_bytes"))?;
+        if let Ok(chunk) = frame.into_data() {
+            let new_len = buf.len().saturating_add(chunk.len());
+            if new_len > max_bytes {
+                return Err(HttpError {
+                    message: format!(
+                        "{label} ({new_len} bytes) exceeds max_json_bytes ({max_bytes})"
+                    ),
+                    category: category.to_string(),
+                    code: "limit_exceeded".to_string(),
+                    ..Default::default()
+                });
+            }
+            buf.extend_from_slice(&chunk);
+        }
+    }
+    Ok(Bytes::from(buf))
 }
 
 async fn ping() -> HttpResult<&'static str> {
@@ -633,14 +796,28 @@ pub fn parse_svg_dimensions(svg: &str) -> Option<(f32, f32)> {
 }
 
 async fn render_from_bdoy(
+    state: ControllerState,
     format: FormatType,
     query: RenderQuery,
-    norm_env: NormalizeEnv,
     req: Request<Body>,
 ) -> HttpResult<Response> {
-    // TODO 是否校验content-type
-    let buf = read_http_body(req).await?;
-    render_with_env(buf, format, query.scale, query.repair, norm_env).await
+    let tier = req
+        .extensions()
+        .get::<AuthTier>()
+        .cloned()
+        .unwrap_or(AuthTier::Free);
+    let limits = render_limits_for_tier(&tier, state.pro_keys.config());
+    let buf =
+        read_http_body_with_limit(req, limits.max_json_bytes, "charts", "JSON payload").await?;
+    render_with_env(
+        buf,
+        format,
+        query.scale,
+        limits,
+        query.repair,
+        state.normalize_env,
+    )
+    .await
 }
 
 /// 将历史/缺省的图表、图语言与工程源格式类型别名规范化为 charts-rs 的规范类型名
@@ -885,8 +1062,11 @@ fn render_chart_value_with_env(
     })
 }
 
-fn validate_render_input(params: &[u8], query_scale: Option<f32>) -> HttpResult<RenderLimits> {
-    let limits = must_new_render_limits();
+fn validate_render_input_with_limits(
+    params: &[u8],
+    query_scale: Option<f32>,
+    limits: &RenderLimits,
+) -> HttpResult<()> {
     if params.len() > limits.max_json_bytes {
         return Err(HttpError {
             message: format!(
@@ -902,22 +1082,37 @@ fn validate_render_input(params: &[u8], query_scale: Option<f32>) -> HttpResult<
     if let Some(q) = query_scale {
         validate_scale(q)?;
     }
-    Ok(limits)
+    Ok(())
 }
 
 async fn render_bytes_with_env(
     params: Bytes,
     format: FormatType,
     query_scale: Option<f32>,
+    limits: RenderLimits,
     repair_override: Option<bool>,
     norm_env: NormalizeEnv,
 ) -> HttpResult<RenderedOutput> {
-    validate_render_input(&params, query_scale)?;
+    validate_render_input_with_limits(&params, query_scale, &limits)?;
     if matches!(format, FormatType::Svg) && params.len() <= 16 * 1024 {
-        render_chart_with_options(&params, format, query_scale, repair_override, &norm_env)
+        render_chart_with_options(
+            &params,
+            format,
+            query_scale,
+            &limits,
+            repair_override,
+            &norm_env,
+        )
     } else {
         tokio::task::spawn_blocking(move || {
-            render_chart_with_options(&params, format, query_scale, repair_override, &norm_env)
+            render_chart_with_options(
+                &params,
+                format,
+                query_scale,
+                &limits,
+                repair_override,
+                &norm_env,
+            )
         })
         .await
         .map_err(|err| HttpError::new_with_category(&err.to_string(), "render_task"))?
@@ -928,12 +1123,20 @@ async fn render_with_env(
     params: Bytes,
     format: FormatType,
     query_scale: Option<f32>,
+    limits: RenderLimits,
     repair_override: Option<bool>,
     norm_env: NormalizeEnv,
 ) -> HttpResult<Response> {
     let content_type = HeaderValue::from_static(format.mime());
-    let rendered =
-        render_bytes_with_env(params, format, query_scale, repair_override, norm_env).await?;
+    let rendered = render_bytes_with_env(
+        params,
+        format,
+        query_scale,
+        limits,
+        repair_override,
+        norm_env,
+    )
+    .await?;
     let mut resp = ([(header::CONTENT_TYPE, content_type)], rendered.bytes).into_response();
     append_normalization_headers(
         resp.headers_mut(),
@@ -955,18 +1158,27 @@ pub fn render_chart_with_scale(
     format: FormatType,
     query_scale: Option<f32>,
 ) -> HttpResult<Bytes> {
-    render_chart_with_options(params, format, query_scale, None, &NormalizeEnv::Runtime)
-        .map(|out| out.bytes)
+    let limits = must_new_render_limits();
+    render_chart_with_options(
+        params,
+        format,
+        query_scale,
+        &limits,
+        None,
+        &NormalizeEnv::Runtime,
+    )
+    .map(|out| out.bytes)
 }
 
 fn render_chart_with_options(
     params: &[u8],
     format: FormatType,
     query_scale: Option<f32>,
+    limits: &RenderLimits,
     repair_override: Option<bool>,
     norm_env: &NormalizeEnv,
 ) -> HttpResult<RenderedOutput> {
-    let limits = validate_render_input(params, query_scale)?;
+    validate_render_input_with_limits(params, query_scale, limits)?;
     let json = std::string::String::from_utf8_lossy(params);
     let mut value: serde_json::Value = serde_json::from_str(&json)?;
     let body_scale = extract_and_strip_scale(&mut value)?;
@@ -980,7 +1192,7 @@ fn render_chart_with_options(
         format,
         quality_override: None,
         scale,
-        limits: &limits,
+        limits,
         repair_override,
         norm_env,
     };
@@ -992,7 +1204,7 @@ async fn chart_svg(
     Query(query): Query<RenderQuery>,
     req: Request<Body>,
 ) -> HttpResult<Response> {
-    render_from_bdoy(FormatType::Svg, query, state.normalize_env, req).await
+    render_from_bdoy(state, FormatType::Svg, query, req).await
 }
 
 async fn chart_pdf(
@@ -1000,7 +1212,7 @@ async fn chart_pdf(
     Query(query): Query<RenderQuery>,
     req: Request<Body>,
 ) -> HttpResult<Response> {
-    render_from_bdoy(FormatType::Pdf, query, state.normalize_env, req).await
+    render_from_bdoy(state, FormatType::Pdf, query, req).await
 }
 
 async fn chart_png(
@@ -1008,7 +1220,7 @@ async fn chart_png(
     Query(query): Query<RenderQuery>,
     req: Request<Body>,
 ) -> HttpResult<Response> {
-    render_from_bdoy(FormatType::Png, query, state.normalize_env, req).await
+    render_from_bdoy(state, FormatType::Png, query, req).await
 }
 
 async fn chart_webp(
@@ -1016,7 +1228,7 @@ async fn chart_webp(
     Query(query): Query<RenderQuery>,
     req: Request<Body>,
 ) -> HttpResult<Response> {
-    render_from_bdoy(FormatType::Webp, query, state.normalize_env, req).await
+    render_from_bdoy(state, FormatType::Webp, query, req).await
 }
 
 async fn chart_avif(
@@ -1024,7 +1236,7 @@ async fn chart_avif(
     Query(query): Query<RenderQuery>,
     req: Request<Body>,
 ) -> HttpResult<Response> {
-    render_from_bdoy(FormatType::Avif, query, state.normalize_env, req).await
+    render_from_bdoy(state, FormatType::Avif, query, req).await
 }
 
 async fn chart_jpeg(
@@ -1032,7 +1244,7 @@ async fn chart_jpeg(
     Query(query): Query<RenderQuery>,
     req: Request<Body>,
 ) -> HttpResult<Response> {
-    render_from_bdoy(FormatType::Jpeg, query, state.normalize_env, req).await
+    render_from_bdoy(state, FormatType::Jpeg, query, req).await
 }
 
 #[derive(Serialize)]
@@ -1046,20 +1258,14 @@ async fn validate_chart_http(
     State(state): State<ControllerState>,
     req: Request<Body>,
 ) -> HttpResult<Json<ValidateChartResponse>> {
-    let limits = must_new_render_limits();
-    let buf = read_http_body(req).await?;
-    if buf.len() > limits.max_json_bytes {
-        return Err(HttpError {
-            message: format!(
-                "JSON payload ({} bytes) exceeds max_json_bytes ({})",
-                buf.len(),
-                limits.max_json_bytes
-            ),
-            category: "charts".to_string(),
-            code: "limit_exceeded".to_string(),
-            ..Default::default()
-        });
-    }
+    let tier = req
+        .extensions()
+        .get::<AuthTier>()
+        .cloned()
+        .unwrap_or(AuthTier::Free);
+    let limits = render_limits_for_tier(&tier, state.pro_keys.config());
+    let buf =
+        read_http_body_with_limit(req, limits.max_json_bytes, "charts", "JSON payload").await?;
     let json = std::string::String::from_utf8_lossy(&buf);
     let mut value: serde_json::Value = serde_json::from_str(&json)?;
     extract_and_strip_scale(&mut value)?;
@@ -1132,20 +1338,14 @@ async fn convert_source_http(
     Query(query): Query<ConvertSourceQuery>,
     req: Request<Body>,
 ) -> HttpResult<Response> {
-    let limits = must_new_render_limits();
-    let buf = read_http_body(req).await?;
-    if buf.len() > limits.max_json_bytes {
-        return Err(HttpError {
-            message: format!(
-                "Input payload ({} bytes) exceeds max_json_bytes ({})",
-                buf.len(),
-                limits.max_json_bytes
-            ),
-            category: "sources".to_string(),
-            code: "limit_exceeded".to_string(),
-            ..Default::default()
-        });
-    }
+    let tier = req
+        .extensions()
+        .get::<AuthTier>()
+        .cloned()
+        .unwrap_or(AuthTier::Free);
+    let limits = render_limits_for_tier(&tier, state.pro_keys.config());
+    let buf =
+        read_http_body_with_limit(req, limits.max_json_bytes, "sources", "Input payload").await?;
 
     let (
         format_str,
@@ -1381,20 +1581,14 @@ async fn create_short_link(
 ) -> HttpResult<Json<CreateShortLinkResponse>> {
     let format = FormatType::from_str_strict(query.format.as_deref().unwrap_or("svg"))?;
     state.short_links.resolve_ttl(query.ttl)?;
-    let limits = must_new_render_limits();
-    let buf = read_http_body(req).await?;
-    if buf.len() > limits.max_json_bytes {
-        return Err(HttpError {
-            message: format!(
-                "JSON payload ({} bytes) exceeds max_json_bytes ({})",
-                buf.len(),
-                limits.max_json_bytes
-            ),
-            category: "charts".to_string(),
-            code: "limit_exceeded".to_string(),
-            ..Default::default()
-        });
-    }
+    let tier = req
+        .extensions()
+        .get::<AuthTier>()
+        .cloned()
+        .unwrap_or(AuthTier::Free);
+    let limits = render_limits_for_tier(&tier, state.pro_keys.config());
+    let buf =
+        read_http_body_with_limit(req, limits.max_json_bytes, "charts", "JSON payload").await?;
     let json = std::string::String::from_utf8_lossy(&buf);
     let mut value: serde_json::Value = serde_json::from_str(&json)?;
     let body_scale = extract_and_strip_scale(&mut value)?;
@@ -1544,8 +1738,10 @@ async fn preview_short_link(
             .into_response());
     }
 
+    let pro_max_json_bytes = state.pro_keys.config().pro_max_json_bytes;
     let render_fn = move || {
-        let limits = must_new_render_limits();
+        let mut limits = must_new_render_limits();
+        limits.max_json_bytes = limits.max_json_bytes.max(pro_max_json_bytes);
         let chart_type = record
             .options
             .get("type")
@@ -1579,6 +1775,221 @@ async fn preview_short_link(
         data,
     )
         .into_response())
+}
+
+#[derive(Deserialize)]
+struct AdminProKeyRequest {
+    action: String,
+    #[serde(default)]
+    key_id: Option<String>,
+    #[serde(default)]
+    pro_key: Option<String>,
+    #[serde(default)]
+    key: Option<String>,
+    #[serde(default)]
+    days: Option<i64>,
+    #[serde(default)]
+    label: Option<String>,
+}
+
+fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
+    if raw.len() < 7 || !raw[..6].eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let after = &raw[6..];
+    if !after.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let token = after.trim();
+    (!token.is_empty()).then_some(token)
+}
+
+async fn admin_pro_keys(
+    State(state): State<ControllerState>,
+    headers: HeaderMap,
+    req: Request<Body>,
+) -> HttpResult<Response> {
+    let admin_token = state.pro_keys.config().admin_token.trim();
+    if admin_token.is_empty() {
+        return Err(HttpError {
+            message: "admin pro-key endpoint is not configured".to_string(),
+            category: "pro_key".to_string(),
+            code: "not_found".to_string(),
+            status: 404,
+            extra: None,
+        });
+    }
+
+    let provided = extract_bearer_token(&headers).ok_or_else(|| HttpError {
+        message: "missing or invalid Authorization Bearer token".to_string(),
+        category: "auth".to_string(),
+        code: "unauthorized".to_string(),
+        status: 401,
+        extra: None,
+    })?;
+
+    if !constant_time_eq(provided.as_bytes(), admin_token.as_bytes()) {
+        return Err(HttpError {
+            message: "invalid admin token".to_string(),
+            category: "auth".to_string(),
+            code: "forbidden".to_string(),
+            status: 403,
+            extra: None,
+        });
+    }
+
+    let buf = read_http_body_with_limit(req, 64 * 1024, "pro_key", "Admin payload").await?;
+    let payload: AdminProKeyRequest = serde_json::from_slice(&buf)?;
+    let action = payload.action.trim().to_ascii_lowercase();
+
+    match action.as_str() {
+        "issue" => {
+            let days = payload.days.ok_or_else(|| {
+                HttpError::new_with_category("`days` is required for `issue`", "pro_key")
+            })?;
+            let issued = state
+                .pro_keys
+                .issue(
+                    payload.key_id.as_deref(),
+                    payload.label.as_deref().unwrap_or(""),
+                    days,
+                )
+                .await?;
+            Ok(Json(issued).into_response())
+        }
+        "extend" => {
+            let target = payload
+                .key_id
+                .as_deref()
+                .or(payload.pro_key.as_deref())
+                .or(payload.key.as_deref())
+                .ok_or_else(|| {
+                    HttpError::new_with_category(
+                        "`key_id` or `pro_key` is required for `extend`",
+                        "pro_key",
+                    )
+                })?;
+            let days = payload.days.ok_or_else(|| {
+                HttpError::new_with_category("`days` is required for `extend`", "pro_key")
+            })?;
+            let updated = state.pro_keys.extend(target, days).await?;
+            Ok(Json(updated).into_response())
+        }
+        "revoke" => {
+            let target = payload
+                .key_id
+                .as_deref()
+                .or(payload.pro_key.as_deref())
+                .or(payload.key.as_deref())
+                .ok_or_else(|| {
+                    HttpError::new_with_category(
+                        "`key_id` or `pro_key` is required for `revoke`",
+                        "pro_key",
+                    )
+                })?;
+            let updated = state.pro_keys.revoke(target).await?;
+            Ok(Json(updated).into_response())
+        }
+        "inspect" => {
+            if let Some(raw_key) = payload.pro_key.as_deref().or(payload.key.as_deref()) {
+                let info = state.pro_keys.inspect_key(raw_key).await?;
+                Ok(Json(info).into_response())
+            } else if let Some(key_id) = payload.key_id.as_deref() {
+                let info = state.pro_keys.inspect_by_id(key_id).await?;
+                Ok(Json(info).into_response())
+            } else {
+                Err(HttpError::new_with_category(
+                    "`pro_key`, `key`, or `key_id` is required for `inspect`",
+                    "pro_key",
+                ))
+            }
+        }
+        other => Err(HttpError {
+            message: format!(
+                "unsupported admin action `{other}`; expected issue, extend, revoke, or inspect"
+            ),
+            category: "pro_key".to_string(),
+            code: "invalid_action".to_string(),
+            ..Default::default()
+        }),
+    }
+}
+
+async fn sponsor_webhook(
+    State(state): State<ControllerState>,
+    headers: HeaderMap,
+    req: Request<Body>,
+) -> HttpResult<Response> {
+    let webhook_secret = state.pro_keys.config().webhook_secret.trim().to_string();
+    if webhook_secret.is_empty() {
+        return Err(HttpError {
+            message: "sponsor webhook endpoint is not configured".to_string(),
+            category: "webhook".to_string(),
+            code: "not_found".to_string(),
+            status: 404,
+            extra: None,
+        });
+    }
+
+    let sig_header = headers
+        .get("x-webhook-signature")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+
+    let buf = read_http_body_with_limit(req, 256 * 1024, "webhook", "Webhook payload").await?;
+    if !verify_webhook_signature(&webhook_secret, &sig_header, &buf) {
+        return Err(HttpError {
+            message: "invalid webhook signature".to_string(),
+            category: "webhook".to_string(),
+            code: "invalid_signature".to_string(),
+            status: 401,
+            extra: None,
+        });
+    }
+
+    let payload: serde_json::Value = serde_json::from_slice(&buf)?;
+    let event = parse_sponsor_webhook(&payload).map_err(|msg| HttpError {
+        message: msg,
+        category: "webhook".to_string(),
+        code: "invalid_webhook_payload".to_string(),
+        ..Default::default()
+    })?;
+
+    match event.action {
+        WebhookAction::IssueOrExtend { days } => {
+            let (issued, created) = state
+                .pro_keys
+                .issue_or_extend_webhook(&event.provider, &event.external_id, &event.label, days)
+                .await?;
+            Ok(Json(serde_json::json!({
+                "ok": true,
+                "provider": event.provider,
+                "action": if created { "issued" } else { "extended" },
+                "key_id": issued.key_id,
+                "pro_key": issued.pro_key,
+                "signing_secret": issued.signing_secret,
+                "expires_at": issued.expires_at,
+                "label": issued.label,
+            }))
+            .into_response())
+        }
+        WebhookAction::Revoke => {
+            let revoked = state
+                .pro_keys
+                .revoke_webhook(&event.provider, &event.external_id)
+                .await?;
+            Ok(Json(serde_json::json!({
+                "ok": true,
+                "provider": event.provider,
+                "action": if revoked.is_some() { "revoked" } else { "ignored" },
+                "revoked": revoked.is_some(),
+                "key_id": revoked.map(|r| r.key_id),
+            }))
+            .into_response())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3822,5 +4233,577 @@ mod tests {
         assert_eq!(vv_json["valid"], true);
         assert!(vv_json["issues"].as_array().unwrap().is_empty());
         assert!(vv_json["warnings"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn pro_key_auth_admin_webhook_rate_limit_and_payload_limits() {
+        use crate::config::{ProKeyConfig, ShortLinkConfig};
+        use crate::pro_key::{ProKeyRecord, ProKeyStore, format_pro_key, hmac_sha256};
+        use crate::short_link::MemoryStore;
+        use tower::ServiceExt;
+
+        let valid_bar = r#"{"type":"bar","width":80,"height":48,"x_axis_data":["a","b"],"series_list":[{"name":"S","data":[1,3]}]}"#;
+
+        // 1. Unconfigured admin/webhook endpoints return 404.
+        let unconfigured_svc = Arc::new(ShortLinkService::new(
+            Arc::new(MemoryStore::new(16)),
+            ShortLinkConfig::default(),
+        ));
+        let unconfigured_pro = Arc::new(ProKeyService::new_memory(ProKeyConfig::default()));
+        let unconfigured_app = new_router_with_services(unconfigured_svc, unconfigured_pro);
+
+        let admin_404 = unconfigured_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/pro-keys")
+                    .body(Body::from(r#"{"action":"issue","days":30}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(admin_404.status(), StatusCode::NOT_FOUND);
+
+        let webhook_404 = unconfigured_app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/webhooks/sponsor")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(webhook_404.status(), StatusCode::NOT_FOUND);
+
+        // 2. Configured admin & webhook + static keys + rate limit (freeRpm=2, proRpm=4)
+        let pro_cfg = ProKeyConfig {
+            master_secret: "http-master-secret".to_string(),
+            static_keys: vec!["static-dev-key".to_string()],
+            admin_token: "adm_secret_token".to_string(),
+            webhook_secret: "wh_secret_token".to_string(),
+            free_rpm: 2,
+            pro_rpm: 4,
+            pro_max_json_bytes: 4_194_304,
+        };
+        let store: Arc<dyn ProKeyStore> = Arc::new(crate::pro_key::MemoryProKeyStore::new());
+        let pro_keys = Arc::new(ProKeyService::new(store.clone(), pro_cfg));
+        let short_links = Arc::new(ShortLinkService::new(
+            Arc::new(MemoryStore::new(16)),
+            ShortLinkConfig::default(),
+        ));
+        let app = new_router_with_services(short_links, pro_keys.clone());
+
+        // Admin auth checks (missing -> 401, wrong -> 403)
+        let admin_401 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/pro-keys")
+                    .body(Body::from(r#"{"action":"issue","days":30}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(admin_401.status(), StatusCode::UNAUTHORIZED);
+
+        let admin_403 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/pro-keys")
+                    .header(header::AUTHORIZATION, "Bearer wrong-token")
+                    .body(Body::from(r#"{"action":"issue","days":30}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(admin_403.status(), StatusCode::FORBIDDEN);
+
+        // Admin issue -> extend -> inspect -> render via Bearer, X-Pro-Key, ?key= -> revoke -> 401
+        let issue_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/pro-keys")
+                    .header(header::AUTHORIZATION, "Bearer adm_secret_token")
+                    .body(Body::from(
+                        r#"{"action":"issue","key_id":"http_pro_1","label":"HTTP User","days":30}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(issue_res.status(), StatusCode::OK);
+        let issued_json: serde_json::Value =
+            serde_json::from_slice(&issue_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let pro_key = issued_json["pro_key"].as_str().unwrap().to_string();
+        let exp1 = issued_json["expires_at"].as_i64().unwrap();
+
+        let extend_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/pro-keys")
+                    .header(header::AUTHORIZATION, "Bearer adm_secret_token")
+                    .body(Body::from(
+                        r#"{"action":"extend","key_id":"http_pro_1","days":30}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(extend_res.status(), StatusCode::OK);
+        let extended_json: serde_json::Value =
+            serde_json::from_slice(&extend_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert!(extended_json["expires_at"].as_i64().unwrap() > exp1);
+
+        let inspect_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/pro-keys")
+                    .header(header::AUTHORIZATION, "Bearer adm_secret_token")
+                    .body(Body::from(
+                        serde_json::json!({"action":"inspect","pro_key":pro_key}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(inspect_res.status(), StatusCode::OK);
+        let inspected: serde_json::Value =
+            serde_json::from_slice(&inspect_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(inspected["valid"], true);
+
+        // Auth extraction via Bearer, X-Pro-Key, ?key=, and 4th request still allowed (proRpm=4), 5th -> 429
+        for (idx, req) in [
+            Request::builder()
+                .method("POST")
+                .uri("/api/charts/svg")
+                .header(header::AUTHORIZATION, format!("Bearer {pro_key}"))
+                .body(Body::from(valid_bar))
+                .unwrap(),
+            Request::builder()
+                .method("POST")
+                .uri("/api/charts/svg")
+                .header("X-Pro-Key", pro_key.as_str())
+                .body(Body::from(valid_bar))
+                .unwrap(),
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/charts/svg?key={}",
+                    urlencoding::encode(&pro_key)
+                ))
+                .body(Body::from(valid_bar))
+                .unwrap(),
+            Request::builder()
+                .method("POST")
+                .uri("/api/charts/svg")
+                .header("X-Pro-Key", pro_key.as_str())
+                .body(Body::from(valid_bar))
+                .unwrap(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "pro request {idx}");
+        }
+
+        let pro_429 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/svg")
+                    .header("X-Pro-Key", pro_key.as_str())
+                    .body(Body::from(valid_bar))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pro_429.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(pro_429.headers().get(header::RETRY_AFTER).is_some());
+        let pro_429_json: serde_json::Value =
+            serde_json::from_slice(&pro_429.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(pro_429_json["code"], "rate_limited");
+
+        // Free tier rate limit per IP (freeRpm=2): 2 allowed, 3rd -> 429; different IP allowed
+        for _ in 0..2 {
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/charts/svg")
+                        .header("X-Forwarded-For", "198.51.100.1")
+                        .body(Body::from(valid_bar))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+        }
+        let free_429 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/svg")
+                    .header("X-Forwarded-For", "198.51.100.1")
+                    .body(Body::from(valid_bar))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(free_429.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(free_429.headers().get(header::RETRY_AFTER).is_some());
+
+        let other_ip_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/svg")
+                    .header("X-Forwarded-For", "198.51.100.2")
+                    .body(Body::from(valid_bar))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(other_ip_ok.status(), StatusCode::OK);
+
+        // Static key succeeds, invalid key -> 401 invalid_pro_key, expired key -> 401 expired_pro_key
+        let static_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/svg")
+                    .header("X-Pro-Key", "static-dev-key")
+                    .body(Body::from(valid_bar))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(static_ok.status(), StatusCode::OK);
+
+        let bad_key_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/svg")
+                    .header("X-Pro-Key", "ck_pro_fake_0000000000000000")
+                    .body(Body::from(valid_bar))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_key_res.status(), StatusCode::UNAUTHORIZED);
+        let bad_key_json: serde_json::Value =
+            serde_json::from_slice(&bad_key_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(bad_key_json["code"], "invalid_pro_key");
+
+        store
+            .insert(&ProKeyRecord {
+                key_id: "exp_http".to_string(),
+                expires_at: Timestamp::now().as_second() - 30,
+                label: "expired".to_string(),
+                revoked: false,
+                created_at: Timestamp::now().as_second() - 60,
+            })
+            .await
+            .unwrap();
+        let exp_key = format_pro_key("http-master-secret", "exp_http");
+        let exp_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/svg")
+                    .header("X-Pro-Key", exp_key)
+                    .body(Body::from(valid_bar))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exp_res.status(), StatusCode::UNAUTHORIZED);
+        let exp_json: serde_json::Value =
+            serde_json::from_slice(&exp_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(exp_json["code"], "expired_pro_key");
+
+        // Revoke key via admin -> static/new key still works while revoked key returns 401
+        let revoke_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/pro-keys")
+                    .header(header::AUTHORIZATION, "Bearer adm_secret_token")
+                    .body(Body::from(r#"{"action":"revoke","key_id":"http_pro_1"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(revoke_res.status(), StatusCode::OK);
+        let revoked_auth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/svg")
+                    .header("X-Pro-Key", pro_key.as_str())
+                    .body(Body::from(valid_bar))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(revoked_auth.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. Sponsor webhook: 401 on bad sig, LemonSqueezy issue -> renew (identical key) -> revoke
+        let ls_create = serde_json::json!({
+            "meta": {
+                "event_name": "subscription_created",
+                "custom_data": { "external_id": "ls_sub_99", "days": 30 }
+            },
+            "data": { "id": "99", "attributes": { "user_email": "sponsor@example.com" } }
+        })
+        .to_string();
+        let bad_sig_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/webhooks/sponsor")
+                    .header("X-Webhook-Signature", "sha256=deadbeef")
+                    .body(Body::from(ls_create.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_sig_res.status(), StatusCode::UNAUTHORIZED);
+
+        let ls_sig = format!(
+            "sha256={}",
+            hex::encode(hmac_sha256(b"wh_secret_token", ls_create.as_bytes()))
+        );
+        let wh_create_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/webhooks/sponsor")
+                    .header("X-Webhook-Signature", ls_sig)
+                    .body(Body::from(ls_create))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wh_create_res.status(), StatusCode::OK);
+        let wh_create_json: serde_json::Value = serde_json::from_slice(
+            &wh_create_res
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(wh_create_json["action"], "issued");
+        let wh_key = wh_create_json["pro_key"].as_str().unwrap().to_string();
+        let wh_exp1 = wh_create_json["expires_at"].as_i64().unwrap();
+
+        let ls_renew = serde_json::json!({
+            "meta": {
+                "event_name": "subscription_payment_success",
+                "custom_data": { "external_id": "ls_sub_99", "days": 30 }
+            },
+            "data": { "id": "inv_100", "attributes": { "subscription_id": 99 } }
+        })
+        .to_string();
+        // Raw hex signature (without sha256= prefix) is also accepted
+        let ls_renew_sig = hex::encode(hmac_sha256(b"wh_secret_token", ls_renew.as_bytes()));
+        let wh_renew_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/webhooks/sponsor")
+                    .header("X-Webhook-Signature", ls_renew_sig)
+                    .body(Body::from(ls_renew))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wh_renew_res.status(), StatusCode::OK);
+        let wh_renew_json: serde_json::Value =
+            serde_json::from_slice(&wh_renew_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(wh_renew_json["action"], "extended");
+        assert_eq!(wh_renew_json["pro_key"], wh_key);
+        assert!(wh_renew_json["expires_at"].as_i64().unwrap() > wh_exp1);
+
+        // Webhook-issued key authenticates cleanly
+        let wh_render = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/svg")
+                    .header("X-Pro-Key", wh_key.as_str())
+                    .body(Body::from(valid_bar))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wh_render.status(), StatusCode::OK);
+
+        // Cancel webhook revokes the key
+        let ls_cancel = serde_json::json!({
+            "meta": {
+                "event_name": "subscription_cancelled",
+                "custom_data": { "external_id": "ls_sub_99" }
+            },
+            "data": { "id": "99", "attributes": {} }
+        })
+        .to_string();
+        let ls_cancel_sig = format!(
+            "sha256={}",
+            hex::encode(hmac_sha256(b"wh_secret_token", ls_cancel.as_bytes()))
+        );
+        let wh_cancel_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/webhooks/sponsor")
+                    .header("X-Webhook-Signature", ls_cancel_sig)
+                    .body(Body::from(ls_cancel))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wh_cancel_res.status(), StatusCode::OK);
+        let wh_revoked_render = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/svg")
+                    .header("X-Pro-Key", wh_key)
+                    .body(Body::from(valid_bar))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wh_revoked_render.status(), StatusCode::UNAUTHORIZED);
+
+        // 4. Tiered JSON payload limit: >1 MiB (<4 MiB) rejected for Free, accepted for Pro; >4 MiB rejected for Pro
+        let unlimited_cfg = ProKeyConfig {
+            master_secret: "payload-secret".to_string(),
+            static_keys: vec!["pro-payload-key".to_string()],
+            free_rpm: 0,
+            pro_rpm: 0,
+            pro_max_json_bytes: 4_194_304,
+            ..Default::default()
+        };
+        let payload_app = new_router_with_services(
+            Arc::new(ShortLinkService::new(
+                Arc::new(MemoryStore::new(8)),
+                ShortLinkConfig::default(),
+            )),
+            Arc::new(ProKeyService::new_memory(unlimited_cfg)),
+        );
+
+        let large_text = "x".repeat(1_500_000);
+        let payload_1_5m = serde_json::json!({
+            "type": "bar",
+            "width": 120,
+            "height": 80,
+            "sub_title_text": large_text,
+            "x_axis_data": ["A", "B"],
+            "series_list": [{"name": "S", "data": [10, 20]}]
+        })
+        .to_string();
+        assert!(payload_1_5m.len() > 1_048_576 && payload_1_5m.len() < 4_194_304);
+
+        let free_large = payload_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/svg")
+                    .body(Body::from(payload_1_5m.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(free_large.status(), StatusCode::BAD_REQUEST);
+        let free_large_json: serde_json::Value =
+            serde_json::from_slice(&free_large.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(free_large_json["code"], "limit_exceeded");
+
+        let pro_large = payload_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/svg")
+                    .header("X-Pro-Key", "pro-payload-key")
+                    .body(Body::from(payload_1_5m))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pro_large.status(), StatusCode::OK);
+        let pro_svg = pro_large.into_body().collect().await.unwrap().to_bytes();
+        assert!(pro_svg.starts_with(b"<svg"));
+
+        // Over 4 MiB still rejected for Pro
+        let huge_text = "y".repeat(4_300_000);
+        let payload_4_3m = serde_json::json!({
+            "type": "bar",
+            "sub_title_text": huge_text,
+            "x_axis_data": ["A"],
+            "series_list": [{"name": "S", "data": [1]}]
+        })
+        .to_string();
+        let pro_too_large = payload_app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/svg")
+                    .header("X-Pro-Key", "pro-payload-key")
+                    .body(Body::from(payload_4_3m))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pro_too_large.status(), StatusCode::BAD_REQUEST);
+        let pro_too_large_json: serde_json::Value = serde_json::from_slice(
+            &pro_too_large
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(pro_too_large_json["code"], "limit_exceeded");
     }
 }
