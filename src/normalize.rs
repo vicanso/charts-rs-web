@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use charts_rs::{AppliedFix, DiagramLanguage, RenderLimits};
 use serde_json::{Map, Value};
@@ -11,6 +12,10 @@ use crate::config::{ChartsConfig, must_new_charts_config};
 pub enum NormalizeEnv {
     #[default]
     Runtime,
+    Scoped {
+        config: ChartsConfig,
+        chart_env: Arc<charts_rs::ChartEnv>,
+    },
     #[cfg(test)]
     Fixed {
         config: ChartsConfig,
@@ -19,9 +24,29 @@ pub enum NormalizeEnv {
 }
 
 impl NormalizeEnv {
+    #[allow(dead_code)]
+    pub fn with_chart_env(config: ChartsConfig, chart_env: charts_rs::ChartEnv) -> Self {
+        Self::Scoped {
+            config,
+            chart_env: Arc::new(chart_env),
+        }
+    }
+
+    pub fn is_scoped(&self) -> bool {
+        matches!(self, Self::Scoped { .. })
+    }
+
+    pub fn scope<R>(&self, f: impl FnOnce() -> R) -> R {
+        match self {
+            Self::Scoped { chart_env, .. } => chart_env.scope(f),
+            _ => f(),
+        }
+    }
+
     pub fn config(&self) -> ChartsConfig {
         match self {
             Self::Runtime => must_new_charts_config(),
+            Self::Scoped { config, .. } => config.clone(),
             #[cfg(test)]
             Self::Fixed { config, .. } => config.clone(),
         }
@@ -30,6 +55,7 @@ impl NormalizeEnv {
     pub fn loaded_fonts(&self) -> Vec<String> {
         match self {
             Self::Runtime => loaded_fonts_ordered(),
+            Self::Scoped { chart_env, .. } => chart_env.scope(loaded_fonts_ordered),
             #[cfg(test)]
             Self::Fixed { loaded_fonts, .. } => loaded_fonts.clone(),
         }

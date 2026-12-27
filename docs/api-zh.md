@@ -65,7 +65,7 @@ HTTP 接口与 `/mcp` 均支持可选 **Pro Key**（通过 `Authorization: Beare
 - **`theme`**：支持 10 种内置主题：`light`、`dark`、`ant`、`vintage`、`shine`、`walden`、`westeros`、`chalk`、`grafana`、`shadcn`（以及通过 `CHARTS_THEME_<name>` 注册的自定义主题），也支持直接传入内联主题覆盖对象（`{ "extends"?: "<name>", ... }`）。
 - **`dark_theme`**：可选内置主题名或内联主题对象，在 SVG 中嵌入 `@media (prefers-color-scheme: dark)` 规则实现浅/深色自适应。
 - **`scale`**：位图或 PDF 的缩放倍率，范围 `1.0`–`4.0`（`svg` 会忽略）。HTTP API 与 MCP `pdf` 默认 `1.0`，MCP 与 Web 工作台位图默认 `2.0`，缩放后边长仍受 `LIMITS_MAXCANVASSIDE` 限制（PDF 同时受 `14400` pt 上限约束）。
-- **`quality`**：范围 `0`–`100`（默认 `0`）。对 **PNG**：`0` 保持无损 32-bit RGBA PNG，`1`–`100` 使用 NeuQuant 减色（64–256 色、deflate 1–9）；对 **JPEG / AVIF**：`0` 分别使用默认质量 `92` / `90`；**WebP** 为无损编码。
+- **`quality`**：范围 `0`–`100`（默认 `0`）。对 **PNG**：`0` 保持无损 32-bit RGBA PNG，`1`–`100` 使用 `charts-rs` 内置 8-bit 调色板量化（`16`–`256` 色，含精确调色板快速路径、NeuQuant 与透明通道 `tRNS`）；对 **JPEG**：透明像素自动与白底合成且 `0` 默认质量 `92`；对 **AVIF**：`0` 默认质量 `90`（速度预设 `9`）；**WebP** 为无损编码。
 - **`compact`**：设为 `true` 时压缩 SVG（去空白、相对路径、合并网格线，画面不变体积缩小约 20–30%；位图输出会先压缩 SVG 再栅格化）。
 - **`sketch`**：设为 `true` 或 `{"roughness", "seed", "font_family"}` 时为任意图表开启手绘草图渲染风格。
 - **`animation`**：设为 `true` 或 `{"duration_ms", "stagger_ms", "easing"}` 可为全部 41 类图表（32 种核心图表、`multi` 与 8 种图语言）开启 SVG 入场动画。
@@ -112,7 +112,7 @@ HTTP 接口与 `/mcp` 均支持可选 **Pro Key**（通过 `Authorization: Beare
 
 服务在 `/mcp` 提供无状态 Streamable HTTP MCP 接口，支持可选 Pro Key 鉴权（`Authorization: Bearer <key>`、`X-Pro-Key: <key>` 或 `/mcp?key=<key>`，非法或过期密钥返回 HTTP `401`）与分级限流，暴露 9 个工具与 11 个资源/模板：
 
-- **工具（9 个）**：`list_chart_types`、`get_chart_schema`（`essential` / `full`）、`validate_chart`（严格校验）、`render_chart`（内联输出或 `output: "short_link"`）、`validate_diagram`（严格校验）、`render_diagram`（亦支持 `dark_theme`、`text_as_paths`、`animation` 及 `output: "short_link"`）、`render_report`（Markdown 多图报表输出 A4 矢量 PDF、连续长图 PNG/SVG、JPEG、WebP 或 `output: "short_link"`）、`render_template`（绑定内置预设或内联 JSON/Markdown 模板并输出内联结果或短链）、`convert_source`（MCP 位图输出默认 `png`、`scale: 2`，同时支持 `jpeg`、`webp`、`svg` 及以 `application/pdf` 内嵌二进制资源返回的矢量 `pdf`，`pdf` 默认 `scale: 1`）。
+- **工具（9 个）**：`list_chart_types`、`get_chart_schema`（`essential` / `full`）、`validate_chart`（严格校验）、`render_chart`（内联输出或 `output: "short_link"`）、`validate_diagram`（严格校验）、`render_diagram`（支持主题名或内联 `theme` / `dark_theme` 对象、`text_as_paths`、`animation` 及 `output: "short_link"`）、`render_report`（Markdown 多图报表输出 A4 矢量 PDF、连续长图 PNG/SVG、JPEG、WebP 或 `output: "short_link"`）、`render_template`（绑定内置预设或内联 JSON/Markdown 模板并输出内联结果或短链）、`convert_source`（MCP 位图输出默认 `png`、`scale: 2`，同时支持 `jpeg`、`webp`、`svg` 及以 `application/pdf` 内嵌二进制资源返回的矢量 `pdf`，`pdf` 默认 `scale: 1`）。
 - **资源与模板（11 个）**：`charts://themes`、`charts://fonts`、`charts://maps`、`charts://diagrams`、`charts://sources`、`charts://mermaid/capabilities`、`charts://selection-guide`、`charts://llms.txt`、`charts://llms-full.txt`、`charts://examples/{type}`、`charts://examples/mermaid/{diagram}`。
 
 在 Claude Code 中或 `.mcp.json` 中接入（可附带 `Authorization: Bearer <Pro Key>` 或 `/mcp?key=<Pro Key>` 启用去水印与 90d 短链）：

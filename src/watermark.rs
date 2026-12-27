@@ -15,7 +15,7 @@ struct CachedBadge {
     inner_svg: String,
 }
 
-type BadgeMap = HashMap<(u64, String, bool), Arc<CachedBadge>>;
+type BadgeMap = HashMap<(u64, String, String, bool), Arc<CachedBadge>>;
 type BadgeCache = OnceLock<RwLock<BadgeMap>>;
 
 fn badge_cache() -> &'static RwLock<BadgeMap> {
@@ -250,7 +250,8 @@ fn build_badge(text: &str, dark_hint: bool) -> CachedBadge {
 
 fn get_or_build_badge(text: &str, dark_hint: bool) -> Arc<CachedBadge> {
     let epoch = cache::runtime_epoch();
-    let key = (epoch, text.to_string(), dark_hint);
+    let fingerprint = charts_rs::render_fingerprint();
+    let key = (epoch, fingerprint, text.to_string(), dark_hint);
     {
         let cache = badge_cache().read();
         if let Some(entry) = cache.get(&key) {

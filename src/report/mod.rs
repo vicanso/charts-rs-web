@@ -95,64 +95,66 @@ pub fn render_markdown_report(
     limits: &RenderLimits,
     norm_env: &NormalizeEnv,
 ) -> Result<ReportRenderResult, HttpError> {
-    crate::maps::init_builtin_maps();
-    let blocks = parse_report_markdown(req.markdown)?;
-    let (font_family, prose_auto_font) =
-        resolve_report_font_family(req.font_family, req.markdown, req.title, norm_env);
+    norm_env.scope(|| {
+        crate::maps::init_builtin_maps();
+        let blocks = parse_report_markdown(req.markdown)?;
+        let (font_family, prose_auto_font) =
+            resolve_report_font_family(req.font_family, req.markdown, req.title, norm_env);
 
-    let embed_width = if matches!(req.format, FormatType::Pdf) {
-        layout::A4_WIDTH_PT - 80.0
-    } else {
-        TALL_CARD_WIDTH - 72.0
-    };
+        let embed_width = if matches!(req.format, FormatType::Pdf) {
+            layout::A4_WIDTH_PT - 80.0
+        } else {
+            TALL_CARD_WIDTH - 72.0
+        };
 
-    let embed_res = render_embedded_chart_and_table_blocks(
-        &blocks,
-        embed_width,
-        req.theme,
-        Some(font_family.as_str()),
-        req.repair,
-        limits,
-        norm_env,
-    )?;
-    let graphics = embed_res.graphics;
-    let applied_fixes = embed_res.applied_fixes;
-    let auto_font = prose_auto_font.or(embed_res.auto_font);
-
-    if matches!(req.format, FormatType::Pdf) {
-        let page_svgs = render_a4_page_svgs(
+        let embed_res = render_embedded_chart_and_table_blocks(
             &blocks,
-            &graphics,
-            req.title,
+            embed_width,
             req.theme,
-            &font_family,
-            req.watermark_text,
+            Some(font_family.as_str()),
+            req.repair,
+            limits,
+            norm_env,
         )?;
-        let page_count = page_svgs.len();
-        let pdf_bytes = compose_pdf_from_page_svgs(&page_svgs, report_fontdb())?;
-        Ok(ReportRenderResult {
-            bytes: Bytes::from(pdf_bytes),
-            applied_fixes,
-            auto_font,
-            page_count,
-        })
-    } else {
-        let tall_svg = render_tall_card_svg(
-            &blocks,
-            &graphics,
-            req.title,
-            req.theme,
-            &font_family,
-            req.watermark_text,
-        );
-        let bytes = encode_svg_owned(tall_svg, req.format, req.quality, req.scale, limits)?;
-        Ok(ReportRenderResult {
-            bytes,
-            applied_fixes,
-            auto_font,
-            page_count: 1,
-        })
-    }
+        let graphics = embed_res.graphics;
+        let applied_fixes = embed_res.applied_fixes;
+        let auto_font = prose_auto_font.or(embed_res.auto_font);
+
+        if matches!(req.format, FormatType::Pdf) {
+            let page_svgs = render_a4_page_svgs(
+                &blocks,
+                &graphics,
+                req.title,
+                req.theme,
+                &font_family,
+                req.watermark_text,
+            )?;
+            let page_count = page_svgs.len();
+            let pdf_bytes = compose_pdf_from_page_svgs(&page_svgs, report_fontdb())?;
+            Ok(ReportRenderResult {
+                bytes: Bytes::from(pdf_bytes),
+                applied_fixes,
+                auto_font,
+                page_count,
+            })
+        } else {
+            let tall_svg = render_tall_card_svg(
+                &blocks,
+                &graphics,
+                req.title,
+                req.theme,
+                &font_family,
+                req.watermark_text,
+            );
+            let bytes = encode_svg_owned(tall_svg, req.format, req.quality, req.scale, limits)?;
+            Ok(ReportRenderResult {
+                bytes,
+                applied_fixes,
+                auto_font,
+                page_count: 1,
+            })
+        }
+    })
 }
 
 pub fn render_markdown_report_from_value(

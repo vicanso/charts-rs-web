@@ -362,18 +362,47 @@ struct ValidateDiagramParams {
     font_family: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(untagged)]
+#[schemars(inline)]
+enum ThemeParam {
+    Name(String),
+    Inline(Map<String, Value>),
+}
+
+impl From<&str> for ThemeParam {
+    fn from(value: &str) -> Self {
+        Self::Name(value.to_string())
+    }
+}
+
+impl From<String> for ThemeParam {
+    fn from(value: String) -> Self {
+        Self::Name(value)
+    }
+}
+
+impl ThemeParam {
+    fn into_non_empty_value(self) -> Option<Value> {
+        match self {
+            Self::Name(s) => (!s.trim().is_empty()).then_some(Value::String(s)),
+            Self::Inline(map) => Some(Value::Object(map)),
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 struct RenderDiagramParams {
     /// Explicit diagram language slug or alias ("mermaid", "dot", "dbml", "wavedrom", "svgbob", "plantuml", "c4", "d2").
     language: DiagramLanguageParam,
     /// Diagram source text.
     source: String,
-    /// Optional theme name (e.g. "light", "dark", "grafana", "shadcn").
+    /// Optional theme name (e.g. "light", "dark", "grafana", "shadcn") or inline theme override object (`{"extends"?: "dark", ...}`).
     #[serde(default)]
-    theme: Option<String>,
-    /// Optional dark-mode theme name for adaptive `@media (prefers-color-scheme: dark)` SVGs (e.g. "dark", "grafana").
+    theme: Option<ThemeParam>,
+    /// Optional dark-mode theme name or inline color override object (`{"extends"?: "dark", ...}`) for adaptive `@media (prefers-color-scheme: dark)` SVGs.
     #[serde(default)]
-    dark_theme: Option<String>,
+    dark_theme: Option<ThemeParam>,
     /// Optional font family from loaded server fonts (set a CJK font like "Noto Sans SC" when text contains CJK characters).
     #[serde(default)]
     font_family: Option<String>,
@@ -440,7 +469,7 @@ struct RenderReportParams {
     /// Optional raster scale factor in 1.0..=4.0 (default 2.0 for raster, 1.0 for PDF/SVG).
     #[serde(default)]
     scale: Option<f32>,
-    /// JPEG/WebP quality (1..=100; 0 keeps lossless PNG).
+    /// PNG/JPEG quality (1..=100; 0 keeps lossless RGBA PNG or JPEG=92; WebP is lossless).
     #[serde(default)]
     quality: Option<u8>,
     /// Whether to normalize & repair embedded charts/diagrams (defaults to server `defaultRepair`).
@@ -473,7 +502,7 @@ struct RenderTemplateParams {
     /// Optional raster scale factor in 1.0..=4.0 (default 2.0 for raster, 1.0 for PDF/SVG).
     #[serde(default)]
     scale: Option<f32>,
-    /// JPEG/WebP quality (1..=100; 0 keeps lossless PNG).
+    /// PNG/JPEG quality (1..=100; 0 keeps lossless RGBA PNG or JPEG=92; WebP is lossless).
     #[serde(default)]
     quality: Option<u8>,
     /// Whether to normalize & repair rendered output (defaults to server `defaultRepair`).
@@ -499,9 +528,9 @@ struct ConvertSourceParams {
     /// Set true to also render the transpiled diagram to an image/PDF/SVG (default: false, returns converted source only).
     #[serde(default)]
     render: Option<bool>,
-    /// Optional theme name when `render` is true.
+    /// Optional theme name or inline theme override object (`{"extends"?: "dark", ...}`) when `render` is true.
     #[serde(default)]
-    theme: Option<String>,
+    theme: Option<ThemeParam>,
     /// Optional font family when `render` is true.
     #[serde(default)]
     font_family: Option<String>,
@@ -575,6 +604,7 @@ pub(crate) const CHART_SELECTION_GUIDE: &[SelectionGuideEntry] = &[
             "x_axis_data",
             "series_list",
             "bar_style",
+            "radius",
             "stack",
             "stack_percent",
             "series_label_position",
@@ -617,6 +647,7 @@ pub(crate) const CHART_SELECTION_GUIDE: &[SelectionGuideEntry] = &[
             "inner_radius",
             "end_angle",
             "ring",
+            "avoid_label_overlap",
         ],
         note: "Note `rose_type` defaults to `true`; set `rose_type: false` for proportional-angle pie/donut.",
     },
@@ -1080,27 +1111,8 @@ fn disambiguation_rules_for(chart_type: &str) -> Vec<&'static DisambiguationRule
         .collect()
 }
 
-pub(crate) fn diagram_source_limit(
-    lang: charts_rs::DiagramLanguage,
-    limits: &RenderLimits,
-) -> (&'static str, usize) {
-    match lang {
-        charts_rs::DiagramLanguage::Mermaid => ("max_mermaid_source", limits.max_mermaid_source),
-        charts_rs::DiagramLanguage::Dot => ("max_dot_source", limits.max_dot_source),
-        charts_rs::DiagramLanguage::Dbml => ("max_dbml_source", limits.max_dbml_source),
-        charts_rs::DiagramLanguage::WaveDrom => ("max_wavedrom_source", limits.max_wavedrom_source),
-        charts_rs::DiagramLanguage::Svgbob => ("max_svgbob_source", limits.max_svgbob_source),
-        charts_rs::DiagramLanguage::PlantUml => ("max_plantuml_source", limits.max_plantuml_source),
-        charts_rs::DiagramLanguage::C4 => ("max_c4_source", limits.max_c4_source),
-        charts_rs::DiagramLanguage::D2 => ("max_d2_source", limits.max_d2_source),
-        _ => ("max_diagram_source", limits.max_diagram_source),
-    }
-}
-
 pub(crate) fn sorted_themes() -> Vec<String> {
-    let mut themes = charts_rs::list_theme_name();
-    themes.sort_unstable();
-    themes
+    charts_rs::list_registered_themes()
 }
 
 pub(crate) fn loaded_fonts() -> Vec<String> {
@@ -1563,6 +1575,7 @@ struct McpRenderOptions {
     report: NormalizationReport,
     loaded_fonts: Vec<String>,
     watermark: WatermarkConfig,
+    norm_env: NormalizeEnv,
 }
 
 async fn render_validated_options_with_metadata(
@@ -1578,6 +1591,7 @@ async fn render_validated_options_with_metadata(
         report,
         loaded_fonts,
         watermark,
+        norm_env,
     } = opts;
     let body_scale = match extract_and_strip_scale(&mut options) {
         Ok(s) => s,
@@ -1596,11 +1610,12 @@ async fn render_validated_options_with_metadata(
         None => body_scale.unwrap_or(default_scale),
     };
 
-    let (issues, mut warnings) =
-        match validate_with_warnings_with_fonts(chart_type, &options, &limits, &loaded_fonts) {
-            Ok(res) => res,
-            Err(msg) => return Ok(CallToolResult::error(vec![ContentBlock::text(msg)])),
-        };
+    let (issues, mut warnings) = match norm_env
+        .scope(|| validate_with_warnings_with_fonts(chart_type, &options, &limits, &loaded_fonts))
+    {
+        Ok(res) => res,
+        Err(msg) => return Ok(CallToolResult::error(vec![ContentBlock::text(msg)])),
+    };
     for extra in extra_warnings {
         if !warnings.contains(&extra) {
             warnings.push(extra);
@@ -1619,28 +1634,34 @@ async fn render_validated_options_with_metadata(
         .unwrap_or(0);
 
     let data = if matches!(format, FormatType::Svg) {
-        let mut svg = charts_rs::render_chart_from_value_with_limits(chart_type, &options, &limits)
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        let mut svg = match norm_env
+            .scope(|| charts_rs::render_chart_from_value_with_limits(chart_type, &options, &limits))
+        {
+            Ok(svg) => svg,
+            Err(e) => return Err(ErrorData::internal_error(e.to_string(), None)),
+        };
         if watermark.enabled {
-            svg = crate::watermark::apply_watermark(&svg, &watermark.text);
+            svg = norm_env.scope(|| crate::watermark::apply_watermark(&svg, &watermark.text));
         }
-        match encode_svg_owned(svg, format, quality, scale, &limits) {
+        match norm_env.scope(|| encode_svg_owned(svg, format, quality, scale, &limits)) {
             Ok(bytes) => bytes,
             Err(err) => return Ok(CallToolResult::error(vec![ContentBlock::text(err.message)])),
         }
     } else {
         let chart_type_owned = chart_type.to_string();
         let rendered = tokio::task::spawn_blocking(move || {
-            let mut svg = charts_rs::render_chart_from_value_with_limits(
-                &chart_type_owned,
-                &options,
-                &limits,
-            )
-            .map_err(|e| e.to_string())?;
-            if watermark.enabled {
-                svg = crate::watermark::apply_watermark(&svg, &watermark.text);
-            }
-            encode_svg_owned(svg, format, quality, scale, &limits).map_err(|e| e.message)
+            norm_env.scope(|| {
+                let mut svg = charts_rs::render_chart_from_value_with_limits(
+                    &chart_type_owned,
+                    &options,
+                    &limits,
+                )
+                .map_err(|e| e.to_string())?;
+                if watermark.enabled {
+                    svg = crate::watermark::apply_watermark(&svg, &watermark.text);
+                }
+                encode_svg_owned(svg, format, quality, scale, &limits).map_err(|e| e.message)
+            })
         })
         .await;
 
@@ -1886,16 +1907,8 @@ fn static_resource_cache() -> &'static RwLock<HashMap<&'static str, (u64, String
     CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-fn read_resource_content(uri: &str) -> Result<(String, &'static str), ErrorData> {
-    let epoch = cache::runtime_epoch();
-    if let Some(static_uri) = static_resource_cache_key(uri)
-        && let Some((cached_epoch, text, mime)) = static_resource_cache().read().get(static_uri)
-        && *cached_epoch == epoch
-    {
-        return Ok((text.clone(), *mime));
-    }
-
-    let result = match uri {
+fn read_resource_content_uncached(uri: &str) -> Result<(String, &'static str), ErrorData> {
+    match uri {
         "charts://llms.txt" => Ok((llms::render_llms_txt(), "text/markdown; charset=utf-8")),
         "charts://llms-full.txt" => {
             Ok((llms::render_llms_full_txt(), "text/markdown; charset=utf-8"))
@@ -1905,7 +1918,19 @@ fn read_resource_content(uri: &str) -> Result<(String, &'static str), ErrorData>
             let text = serde_json::to_string_pretty(&value).unwrap_or_default();
             Ok((text, "application/json"))
         }
-    }?;
+    }
+}
+
+fn read_resource_content(uri: &str) -> Result<(String, &'static str), ErrorData> {
+    let epoch = cache::runtime_epoch();
+    if let Some(static_uri) = static_resource_cache_key(uri)
+        && let Some((cached_epoch, text, mime)) = static_resource_cache().read().get(static_uri)
+        && *cached_epoch == epoch
+    {
+        return Ok((text.clone(), *mime));
+    }
+
+    let result = read_resource_content_uncached(uri)?;
 
     if let Some(static_uri) = static_resource_cache_key(uri) {
         static_resource_cache()
@@ -2273,6 +2298,11 @@ impl ChartServer {
         )
     )]
     async fn list_chart_types(&self) -> Result<CallToolResult, ErrorData> {
+        if self.normalize_env.is_scoped() {
+            let payload = self.normalize_env.scope(build_list_chart_types_payload);
+            let text = serde_json::to_string_pretty(&payload).unwrap_or_default();
+            return Ok(CallToolResult::success(vec![ContentBlock::text(text)]));
+        }
         static CACHE: ListTypesCache = OnceLock::new();
         let epoch = cache::runtime_epoch();
         let lock = CACHE.get_or_init(|| RwLock::new(None));
@@ -2302,6 +2332,21 @@ impl ChartServer {
         &self,
         Parameters(params): Parameters<GetChartSchemaParams>,
     ) -> Result<CallToolResult, ErrorData> {
+        if self.normalize_env.is_scoped() {
+            return match self.normalize_env.scope(|| {
+                build_enriched_schema(
+                    params.chart_type,
+                    params.level.into(),
+                    params.diagram_type.as_deref(),
+                )
+            }) {
+                Ok(payload) => {
+                    let text = serde_json::to_string_pretty(&payload).unwrap_or_default();
+                    Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+                }
+                Err(msg) => Ok(CallToolResult::error(vec![ContentBlock::text(msg)])),
+            };
+        }
         static SCHEMA_CACHE: SchemaCache = OnceLock::new();
         let is_full = matches!(params.level, SchemaLevelParam::Full);
         let can_cache = params
@@ -2355,7 +2400,10 @@ impl ChartServer {
             return Ok(CallToolResult::error(vec![ContentBlock::text(err.message)]));
         }
         let loaded = self.normalize_env.loaded_fonts();
-        match validate_with_warnings_with_fonts(chart_type, &value, &limits, &loaded) {
+        match self
+            .normalize_env
+            .scope(|| validate_with_warnings_with_fonts(chart_type, &value, &limits, &loaded))
+        {
             Ok((issues, warnings)) => {
                 let payload = json!({
                     "valid": issues.is_empty(),
@@ -2434,13 +2482,15 @@ impl ChartServer {
             };
         }
 
-        let report = match normalize_chart_value_env(
-            chart_type,
-            &mut value,
-            &limits,
-            params.repair,
-            &self.normalize_env,
-        ) {
+        let report = match self.normalize_env.scope(|| {
+            normalize_chart_value_env(
+                chart_type,
+                &mut value,
+                &limits,
+                params.repair,
+                &self.normalize_env,
+            )
+        }) {
             Ok(report) => report,
             Err(err) => {
                 return Ok(CallToolResult::error(vec![ContentBlock::text(
@@ -2460,6 +2510,7 @@ impl ChartServer {
                 report,
                 loaded_fonts: loaded,
                 watermark: self.effective_watermark(&req_ctx.tier),
+                norm_env: self.normalize_env.clone(),
             },
         )
         .await
@@ -2488,36 +2539,17 @@ impl ChartServer {
         let loaded = self.normalize_env.loaded_fonts();
         let font_warnings = collect_font_warnings_with_fonts(&Value::Object(font_obj), &loaded);
 
-        let validation = charts_rs::validate_diagram(lang, &params.source);
-        let mut issues: Vec<Value> = validation
+        let validation = self
+            .normalize_env
+            .scope(|| charts_rs::validate_diagram_with_limits(lang, &params.source, &limits));
+        let issues: Vec<Value> = validation
             .issues
             .iter()
             .filter_map(|issue| serde_json::to_value(issue).ok())
             .collect();
-        let mut valid = validation.valid;
-        let (limit_field, max_source_bytes) = diagram_source_limit(lang, &limits);
-        if params.source.len() > max_source_bytes {
-            valid = false;
-            issues.insert(
-                0,
-                json!({
-                    "severity": "error",
-                    "code": "limit_exceeded",
-                    "line": Value::Null,
-                    "message": format!(
-                        "{} source ({} bytes) exceeds {limit_field} ({max_source_bytes})",
-                        lang.as_str(),
-                        params.source.len(),
-                    ),
-                    "suggestion": format!(
-                        "reduce source size to <= {max_source_bytes} bytes or increase {limit_field}"
-                    ),
-                }),
-            );
-        }
 
         let payload = json!({
-            "valid": valid,
+            "valid": validation.valid,
             "language": lang.as_str(),
             "issue_count": issues.len(),
             "issues": issues,
@@ -2551,11 +2583,11 @@ impl ChartServer {
             "allow_links".to_string(),
             Value::Bool(params.allow_links.unwrap_or(false)),
         );
-        if let Some(theme) = params.theme {
-            options.insert("theme".to_string(), Value::String(theme));
+        if let Some(theme) = params.theme.and_then(ThemeParam::into_non_empty_value) {
+            options.insert("theme".to_string(), theme);
         }
-        if let Some(dark_theme) = params.dark_theme {
-            options.insert("dark_theme".to_string(), Value::String(dark_theme));
+        if let Some(dark_theme) = params.dark_theme.and_then(ThemeParam::into_non_empty_value) {
+            options.insert("dark_theme".to_string(), dark_theme);
         }
         if let Some(font) = params.font_family.filter(|s| !s.trim().is_empty()) {
             options.insert("font_family".to_string(), Value::String(font));
@@ -2588,46 +2620,16 @@ impl ChartServer {
             options.insert("animation".to_string(), Value::Bool(animation));
         }
 
-        let (repaired_source, report, mut issues) = normalize_diagram_input_env(
-            lang,
-            &params.source,
-            &mut options,
-            &limits,
-            params.repair,
-            &self.normalize_env,
-        );
-        let (limit_field, max_source_bytes) = diagram_source_limit(lang, &limits);
-        if repaired_source.len() > max_source_bytes {
-            let mut font_obj = options.clone();
-            font_obj.insert("source".to_string(), Value::String(repaired_source.clone()));
-            let loaded = self.normalize_env.loaded_fonts();
-            let warnings = collect_font_warnings_with_fonts(&Value::Object(font_obj), &loaded);
-            let limit_issue = json!({
-                "severity": "error",
-                "code": "limit_exceeded",
-                "line": Value::Null,
-                "message": format!(
-                    "{} source ({} bytes) exceeds {limit_field} ({max_source_bytes})",
-                    lang.as_str(),
-                    repaired_source.len(),
-                ),
-                "suggestion": format!(
-                    "reduce source size to <= {max_source_bytes} bytes or increase {limit_field}"
-                ),
-            });
-            let mut all_issues: Vec<Value> = vec![limit_issue];
-            all_issues.extend(issues.iter().filter_map(|i| serde_json::to_value(i).ok()));
-            let payload = json!({
-                "valid": false,
-                "language": lang.as_str(),
-                "issue_count": all_issues.len(),
-                "issues": all_issues,
-                "warnings": warnings,
-            });
-            return Ok(CallToolResult::error(vec![ContentBlock::text(
-                serde_json::to_string_pretty(&payload).unwrap_or_default(),
-            )]));
-        }
+        let (repaired_source, report, mut issues) = self.normalize_env.scope(|| {
+            normalize_diagram_input_env(
+                lang,
+                &params.source,
+                &mut options,
+                &limits,
+                params.repair,
+                &self.normalize_env,
+            )
+        });
 
         let has_error = issues
             .iter()
@@ -2706,6 +2708,7 @@ impl ChartServer {
                 report,
                 loaded_fonts: loaded,
                 watermark: self.effective_watermark(&req_ctx.tier),
+                norm_env: self.normalize_env.clone(),
             },
         )
         .await
@@ -2875,13 +2878,15 @@ impl ChartServer {
                         "bound template JSON must include non-empty `type`",
                     )]));
                 }
-                let report = match normalize_chart_value_env(
-                    &chart_type,
-                    &mut bound,
-                    &limits,
-                    params.repair,
-                    &self.normalize_env,
-                ) {
+                let report = match self.normalize_env.scope(|| {
+                    normalize_chart_value_env(
+                        &chart_type,
+                        &mut bound,
+                        &limits,
+                        params.repair,
+                        &self.normalize_env,
+                    )
+                }) {
                     Ok(report) => report,
                     Err(err) => {
                         return Ok(CallToolResult::error(vec![ContentBlock::text(
@@ -2901,6 +2906,7 @@ impl ChartServer {
                         report,
                         loaded_fonts: loaded,
                         watermark: self.effective_watermark(&req_ctx.tier),
+                        norm_env: self.normalize_env.clone(),
                     },
                 )
                 .await
@@ -2934,11 +2940,14 @@ impl ChartServer {
         }
 
         let input = params.input;
-        let converted = tokio::task::spawn_blocking(move || charts_rs::convert_source(fmt, &input))
-            .await
-            .map_err(|err| {
-                ErrorData::internal_error(format!("convert task failed: {err}"), None)
-            })?;
+        let limits_for_convert = limits.clone();
+        let norm_env_for_convert = self.normalize_env.clone();
+        let converted = tokio::task::spawn_blocking(move || {
+            norm_env_for_convert
+                .scope(|| charts_rs::convert_source_with_limits(fmt, &input, &limits_for_convert))
+        })
+        .await
+        .map_err(|err| ErrorData::internal_error(format!("convert task failed: {err}"), None))?;
 
         let converted = match converted {
             Ok(res) => res,
@@ -2964,8 +2973,8 @@ impl ChartServer {
         let mut options = Map::new();
         options.insert("source".to_string(), Value::String(converted.source));
         options.insert("allow_links".to_string(), Value::Bool(false));
-        if let Some(theme) = params.theme {
-            options.insert("theme".to_string(), Value::String(theme));
+        if let Some(theme) = params.theme.and_then(ThemeParam::into_non_empty_value) {
+            options.insert("theme".to_string(), theme);
         }
         if let Some(font) = params.font_family.filter(|s| !s.trim().is_empty()) {
             options.insert("font_family".to_string(), Value::String(font));
@@ -2981,13 +2990,15 @@ impl ChartServer {
         }
 
         let mut value = Value::Object(options);
-        let report = match normalize_chart_value_env(
-            converted.language.as_str(),
-            &mut value,
-            &limits,
-            params.repair,
-            &self.normalize_env,
-        ) {
+        let report = match self.normalize_env.scope(|| {
+            normalize_chart_value_env(
+                converted.language.as_str(),
+                &mut value,
+                &limits,
+                params.repair,
+                &self.normalize_env,
+            )
+        }) {
             Ok(report) => report,
             Err(err) => {
                 return Ok(CallToolResult::error(vec![ContentBlock::text(
@@ -3007,6 +3018,7 @@ impl ChartServer {
                 report,
                 loaded_fonts: loaded,
                 watermark: self.effective_watermark(&req_ctx.tier),
+                norm_env: self.normalize_env.clone(),
             },
         )
         .await?;
@@ -3058,12 +3070,16 @@ impl ServerHandler for ChartServer {
     ) -> Result<ReadResourceResponse, ErrorData> {
         let uri = request.uri;
         let uri_for_blocking = uri.clone();
-        let (text, mime) =
-            tokio::task::spawn_blocking(move || read_resource_content(uri_for_blocking.as_str()))
-                .await
-                .map_err(|err| {
-                    ErrorData::internal_error(format!("read resource failed: {err}"), None)
-                })??;
+        let norm_env = self.normalize_env.clone();
+        let (text, mime) = tokio::task::spawn_blocking(move || {
+            if norm_env.is_scoped() {
+                norm_env.scope(|| read_resource_content_uncached(uri_for_blocking.as_str()))
+            } else {
+                read_resource_content(uri_for_blocking.as_str())
+            }
+        })
+        .await
+        .map_err(|err| ErrorData::internal_error(format!("read resource failed: {err}"), None))??;
         Ok(
             ReadResourceResult::new(vec![ResourceContents::text(text, uri).with_mime_type(mime)])
                 .into(),
@@ -3293,48 +3309,124 @@ mod tests {
         }
     }
 
-    #[test]
-    fn diagram_source_limit_maps_every_language_to_its_limit_field() {
-        let mut limits = RenderLimits::default();
-        limits.max_mermaid_source = 101;
-        limits.max_dot_source = 102;
-        limits.max_dbml_source = 103;
-        limits.max_wavedrom_source = 104;
-        limits.max_svgbob_source = 105;
-        limits.max_plantuml_source = 106;
-        limits.max_c4_source = 107;
-        limits.max_d2_source = 108;
-        assert_eq!(
-            diagram_source_limit(charts_rs::DiagramLanguage::Mermaid, &limits),
-            ("max_mermaid_source", 101)
+    #[tokio::test]
+    async fn validate_and_render_diagram_enforce_source_and_node_limits() {
+        let server = ChartServer::default();
+        let limits = must_new_render_limits();
+
+        let mut oversized_src = String::from("flowchart LR\n");
+        while oversized_src.len() <= limits.max_mermaid_source {
+            oversized_src.push_str("  A --> B\n");
+        }
+        let val_oversized = server
+            .validate_diagram(Parameters(ValidateDiagramParams {
+                language: DiagramLanguageParam::Mermaid,
+                source: oversized_src.clone(),
+                font_family: None,
+            }))
+            .await
+            .unwrap();
+        let val_json: Value =
+            serde_json::from_str(val_oversized.content[0].as_text().unwrap().text.as_str())
+                .unwrap();
+        assert_eq!(val_json["valid"], false);
+        assert_eq!(val_json["issues"][0]["code"], "limit_exceeded");
+
+        let ren_oversized = server
+            .render_diagram(
+                rmcp::model::Extensions::default(),
+                Parameters(RenderDiagramParams {
+                    language: DiagramLanguageParam::Mermaid,
+                    source: oversized_src,
+                    theme: None,
+                    dark_theme: None,
+                    font_family: None,
+                    width: None,
+                    height: None,
+                    title_text: None,
+                    compact: None,
+                    sketch: None,
+                    text_as_paths: None,
+                    animation: None,
+                    allow_links: None,
+                    format: ImageFormat::Svg,
+                    scale: None,
+                    repair: None,
+                    output: None,
+                    ttl: None,
+                    signed_read: None,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ren_oversized.is_error, Some(true));
+        let ren_json: Value =
+            serde_json::from_str(ren_oversized.content[0].as_text().unwrap().text.as_str())
+                .unwrap();
+        assert_eq!(ren_json["issues"][0]["code"], "limit_exceeded");
+
+        let mut too_many_nodes = String::from("flowchart LR\n");
+        for i in 0..=(limits.max_nodes / 2) {
+            too_many_nodes.push_str(&format!("  a{i}-->b{i}\n"));
+        }
+        assert!(too_many_nodes.len() < limits.max_mermaid_source);
+        let val_nodes = server
+            .validate_diagram(Parameters(ValidateDiagramParams {
+                language: DiagramLanguageParam::Mermaid,
+                source: too_many_nodes.clone(),
+                font_family: None,
+            }))
+            .await
+            .unwrap();
+        let nodes_json: Value =
+            serde_json::from_str(val_nodes.content[0].as_text().unwrap().text.as_str()).unwrap();
+        assert_eq!(nodes_json["valid"], false);
+        assert!(
+            nodes_json["issues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["code"] == "limit_exceeded" && i["feature"] == "limit.max_nodes"),
+            "expected limit.max_nodes issue, got {nodes_json}"
         );
-        assert_eq!(
-            diagram_source_limit(charts_rs::DiagramLanguage::Dot, &limits),
-            ("max_dot_source", 102)
-        );
-        assert_eq!(
-            diagram_source_limit(charts_rs::DiagramLanguage::Dbml, &limits),
-            ("max_dbml_source", 103)
-        );
-        assert_eq!(
-            diagram_source_limit(charts_rs::DiagramLanguage::WaveDrom, &limits),
-            ("max_wavedrom_source", 104)
-        );
-        assert_eq!(
-            diagram_source_limit(charts_rs::DiagramLanguage::Svgbob, &limits),
-            ("max_svgbob_source", 105)
-        );
-        assert_eq!(
-            diagram_source_limit(charts_rs::DiagramLanguage::PlantUml, &limits),
-            ("max_plantuml_source", 106)
-        );
-        assert_eq!(
-            diagram_source_limit(charts_rs::DiagramLanguage::C4, &limits),
-            ("max_c4_source", 107)
-        );
-        assert_eq!(
-            diagram_source_limit(charts_rs::DiagramLanguage::D2, &limits),
-            ("max_d2_source", 108)
+
+        let ren_nodes = server
+            .render_diagram(
+                rmcp::model::Extensions::default(),
+                Parameters(RenderDiagramParams {
+                    language: DiagramLanguageParam::Mermaid,
+                    source: too_many_nodes,
+                    theme: None,
+                    dark_theme: None,
+                    font_family: None,
+                    width: None,
+                    height: None,
+                    title_text: None,
+                    compact: None,
+                    sketch: None,
+                    text_as_paths: None,
+                    animation: None,
+                    allow_links: None,
+                    format: ImageFormat::Svg,
+                    scale: None,
+                    repair: None,
+                    output: None,
+                    ttl: None,
+                    signed_read: None,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ren_nodes.is_error, Some(true));
+        let ren_nodes_json: Value =
+            serde_json::from_str(ren_nodes.content[0].as_text().unwrap().text.as_str()).unwrap();
+        assert!(
+            ren_nodes_json["issues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["code"] == "limit_exceeded" && i["feature"] == "limit.max_nodes"),
+            "expected limit.max_nodes error in render_diagram, got {ren_nodes_json}"
         );
     }
 
@@ -3999,7 +4091,7 @@ mod tests {
                     source_format: SourceFormatParam::SqlDdl,
                     input: sql.to_string(),
                     render: Some(true),
-                    theme: Some("ant".to_string()),
+                    theme: Some("ant".into()),
                     font_family: None,
                     title_text: None,
                     format: ImageFormat::Png,
@@ -4197,8 +4289,8 @@ mod tests {
                     Parameters(RenderDiagramParams {
                         language: DiagramLanguageParam::Mermaid,
                         source: src.to_string(),
-                        theme: Some("light".to_string()),
-                        dark_theme: Some("dark".to_string()),
+                        theme: Some("light".into()),
+                        dark_theme: Some("dark".into()),
                         font_family: None,
                         width: None,
                         height: None,
@@ -5289,5 +5381,219 @@ mod tests {
             .as_str()
             .unwrap();
         assert!(STANDARD.decode(rep_blob).unwrap().starts_with(b"%PDF-"));
+    }
+
+    #[tokio::test]
+    async fn mcp_tools_support_charts_rs_2_9_features() {
+        use crate::config::ChartsConfig;
+
+        let server = ChartServer::default();
+        let themes_before = charts_rs::list_registered_themes();
+
+        // 1. render_diagram accepts inline theme and dark_theme override objects
+        let inline_diagram = server
+            .render_diagram(
+                rmcp::model::Extensions::default(),
+                Parameters(RenderDiagramParams {
+                    language: DiagramLanguageParam::Dot,
+                    source: "digraph G {\n  A -> B;\n}".to_string(),
+                    theme: Some(ThemeParam::Inline(
+                        serde_json::from_str::<Map<String, Value>>(
+                            r##"{"extends":"light","background_color":"#f8fafc"}"##,
+                        )
+                        .unwrap(),
+                    )),
+                    dark_theme: Some(ThemeParam::Inline(
+                        serde_json::from_str::<Map<String, Value>>(
+                            r##"{"extends":"dark","background_color":"#020617"}"##,
+                        )
+                        .unwrap(),
+                    )),
+                    font_family: None,
+                    width: None,
+                    height: None,
+                    title_text: None,
+                    compact: None,
+                    sketch: None,
+                    text_as_paths: None,
+                    animation: None,
+                    allow_links: None,
+                    format: ImageFormat::Svg,
+                    scale: None,
+                    repair: None,
+                    output: None,
+                    ttl: None,
+                    signed_read: None,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_ne!(inline_diagram.is_error, Some(true));
+        let inline_svg = inline_diagram.content[0].as_text().unwrap().text.as_str();
+        assert!(inline_svg.contains("@media (prefers-color-scheme: dark)"));
+        assert!(inline_svg.to_ascii_lowercase().contains("#020617"));
+        assert_eq!(themes_before, charts_rs::list_registered_themes());
+
+        // 2. Newly exposed 2.9.0 chart options: horizontal_bar `radius` and pie `avoid_label_overlap`
+        let hbar_res = server
+            .render_chart(
+                rmcp::model::Extensions::default(),
+                Parameters(RenderChartParams {
+                    chart_type: ChartType::HorizontalBar,
+                    options: serde_json::from_str::<Map<String, Value>>(
+                        r#"{"radius":6,"x_axis_data":["A","B"],"series_list":[{"name":"S","data":[10,20]}]}"#,
+                    )
+                    .unwrap(),
+                    format: ImageFormat::Svg,
+                    scale: None,
+                    repair: None,
+                    output: None,
+                    ttl: None,
+                    signed_read: None,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_ne!(hbar_res.is_error, Some(true));
+        assert!(
+            hbar_res.content[0]
+                .as_text()
+                .unwrap()
+                .text
+                .starts_with("<svg")
+        );
+
+        let pie_res = server
+            .render_chart(
+                rmcp::model::Extensions::default(),
+                Parameters(RenderChartParams {
+                    chart_type: ChartType::Pie,
+                    options: serde_json::from_str::<Map<String, Value>>(
+                        r#"{"rose_type":false,"avoid_label_overlap":true,"series_list":[{"name":"A","data":[40]},{"name":"B","data":[30]},{"name":"C","data":[2]}]}"#,
+                    )
+                    .unwrap(),
+                    format: ImageFormat::Svg,
+                    scale: None,
+                    repair: None,
+                    output: None,
+                    ttl: None,
+                    signed_read: None,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_ne!(pie_res.is_error, Some(true));
+        assert!(
+            pie_res.content[0]
+                .as_text()
+                .unwrap()
+                .text
+                .starts_with("<svg")
+        );
+
+        // 3. Isolated ChartEnv scopes list_chart_types, get_chart_schema, and render_chart
+        let mut chart_env = charts_rs::ChartEnv::new();
+        let mut brand_theme = (*charts_rs::get_theme("light")).clone();
+        brand_theme.background_color = "#122436".into();
+        brand_theme.is_light = false;
+        chart_env.add_theme("mcp_env_theme", brand_theme);
+        chart_env
+            .register_geo_json(
+                "mcp_env_map",
+                json!({
+                    "type": "FeatureCollection",
+                    "features": [{
+                        "type": "Feature",
+                        "properties": {"name": "EnvRegion"},
+                        "geometry": {
+                            "type": "Polygon",
+                            "coordinates": [[[0.0, 0.0], [5.0, 0.0], [5.0, 5.0], [0.0, 5.0], [0.0, 0.0]]]
+                        }
+                    }]
+                }),
+            )
+            .unwrap();
+
+        let scoped_server = ChartServer::with_normalize_env(NormalizeEnv::with_chart_env(
+            ChartsConfig::default(),
+            chart_env,
+        ));
+
+        let listed = scoped_server.list_chart_types().await.unwrap();
+        let listed_json: Value =
+            serde_json::from_str(listed.content[0].as_text().unwrap().text.as_str()).unwrap();
+        assert!(
+            listed_json["runtime"]["themes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t == "mcp_env_theme")
+        );
+        assert!(
+            listed_json["runtime"]["maps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["name"] == "mcp_env_map")
+        );
+
+        let schema_res = scoped_server
+            .get_chart_schema(Parameters(GetChartSchemaParams {
+                chart_type: ChartType::Map,
+                level: SchemaLevelParam::Essential,
+                diagram_type: None,
+            }))
+            .await
+            .unwrap();
+        let schema_json: Value =
+            serde_json::from_str(schema_res.content[0].as_text().unwrap().text.as_str()).unwrap();
+        assert!(
+            schema_json["runtime"]["themes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t == "mcp_env_theme")
+        );
+        assert!(
+            schema_json["registered_maps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["name"] == "mcp_env_map")
+        );
+
+        let rendered_map = scoped_server
+            .render_chart(
+                rmcp::model::Extensions::default(),
+                Parameters(RenderChartParams {
+                    chart_type: ChartType::Map,
+                    options: serde_json::from_str::<Map<String, Value>>(
+                        r#"{"theme":"mcp_env_theme","geo_json":"mcp_env_map","data":[["EnvRegion",88]]}"#,
+                    )
+                    .unwrap(),
+                    format: ImageFormat::Svg,
+                    scale: None,
+                    repair: None,
+                    output: None,
+                    ttl: None,
+                    signed_read: None,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_ne!(rendered_map.is_error, Some(true));
+        let map_svg = rendered_map.content[0].as_text().unwrap().text.as_str();
+        assert!(map_svg.to_ascii_lowercase().contains("#122436"));
+
+        assert!(
+            !charts_rs::list_registered_themes()
+                .iter()
+                .any(|t| t == "mcp_env_theme")
+        );
+        assert!(
+            !charts_rs::list_geo_json()
+                .iter()
+                .any(|m| m == "mcp_env_map")
+        );
     }
 }

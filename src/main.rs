@@ -33,7 +33,6 @@ mod middleware;
 mod normalize;
 mod openapi;
 mod pro_key;
-mod raster;
 mod report;
 mod short_link;
 mod template;
@@ -468,7 +467,7 @@ fn main() {
         }
     }
     let families = charts_rs::get_font_families().unwrap();
-    let themes = charts_rs::list_theme_name();
+    let themes = charts_rs::list_registered_themes();
     let map_names: Vec<String> = maps::list_maps().into_iter().map(|m| m.name).collect();
     info!(
         families = families.join(","),

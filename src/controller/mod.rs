@@ -33,16 +33,11 @@ use crate::pro_key::{
     constant_time_eq, parse_sponsor_webhook, short_link_read_secret, sign_short_link_read_hmac,
     sign_url_hmac, verify_short_link_read_hmac, verify_signed_url_hmac, verify_webhook_signature,
 };
-use crate::raster::{
-    encode_svg_avif, encode_svg_jpeg, encode_svg_png, encode_svg_quantized_png, encode_svg_webp,
-};
 use crate::report::{self, ReportRenderRequest};
 use crate::short_link::{CreateShortLinkOptions, ShortLinkService};
 use crate::template::{self, TemplateSpec};
 use charts_rs::RenderLimits;
 
-#[cfg(test)]
-use crate::raster::{png_encode_settings, quantize_png};
 #[cfg(test)]
 use image::{ImageFormat, load};
 #[cfg(test)]
@@ -511,14 +506,16 @@ async fn preview(
     let cfg = state.normalize_env.config();
     let repair = params.repair.unwrap_or(cfg.default_repair);
     let watermark_text = effective_watermark_text(&state.watermark, &tier);
-    let etag = cache::etag_from_digest(&cache::raw_request_key(
-        format,
-        params.scale,
-        repair,
-        &cfg.default_cjk_font,
-        watermark_text.as_deref(),
-        &raw_bytes,
-    ));
+    let etag = state.normalize_env.scope(|| {
+        cache::etag_from_digest(&cache::raw_request_key(
+            format,
+            params.scale,
+            repair,
+            &cfg.default_cjk_font,
+            watermark_text.as_deref(),
+            &raw_bytes,
+        ))
+    });
     let cache_control = match signed_exp {
         Some(Extension(SignedUrlExpiry(exp))) => {
             let remaining = (exp - Timestamp::now().as_second()).clamp(1, 86_400);
@@ -631,9 +628,7 @@ fn build_basic_info_payload() -> HttpResult<Arc<CachedHttpPayload>> {
         let family = families.remove(index);
         families.insert(0, family);
     }
-    // 主题的顺序不固定，按名称排序
-    let mut themes = charts_rs::list_theme_name();
-    themes.sort_unstable();
+    let themes = charts_rs::list_registered_themes();
     let maps = charts_rs::list_geo_json();
     let chart_types = charts_rs::list_chart_types().to_vec();
     let diagram_languages = charts_rs::list_diagram_languages();
@@ -655,7 +650,14 @@ fn build_basic_info_payload() -> HttpResult<Arc<CachedHttpPayload>> {
     )))
 }
 
-async fn get_basic_info(headers: HeaderMap) -> HttpResult<Response> {
+async fn get_basic_info(
+    State(state): State<ControllerState>,
+    headers: HeaderMap,
+) -> HttpResult<Response> {
+    if state.normalize_env.is_scoped() {
+        let payload = state.normalize_env.scope(build_basic_info_payload)?;
+        return Ok(payload.to_response(&headers));
+    }
     static CACHE: EpochPayloadCache = OnceLock::new();
     let epoch = cache::runtime_epoch();
     let lock = CACHE.get_or_init(|| RwLock::new(None));
@@ -775,7 +777,10 @@ async fn get_example_thumbs(
     } else {
         requested
     };
-    if !charts_rs::list_theme_name().iter().any(|t| t == theme_name) {
+    if !charts_rs::list_registered_themes()
+        .iter()
+        .any(|t| t == theme_name)
+    {
         return Err(HttpError {
             message: format!("unsupported theme `{theme_name}`"),
             category: "charts".to_string(),
@@ -1222,19 +1227,23 @@ pub fn encode_svg(
         return Ok(Bytes::from(charts_rs::svg_to_pdf_with(svg, &pdf_opts)?));
     }
     let (target_w, target_h) = resolve_scaled_dimensions(svg, scale, limits)?;
+    let mut raster_opts = charts_rs::RasterOptions::default();
+    raster_opts.width = target_w;
+    raster_opts.height = target_h;
+    raster_opts.quality = (quality > 0).then_some(quality.min(100));
+    let max_side = if limits.max_canvas_side.is_finite() && limits.max_canvas_side > 0.0 {
+        limits.max_canvas_side.ceil() as u64
+    } else {
+        u64::MAX
+    };
+    raster_opts.max_pixels = max_side.saturating_mul(max_side);
 
     let data = match format {
         FormatType::Svg | FormatType::Pdf => unreachable!(),
-        FormatType::Webp => Bytes::from(encode_svg_webp(svg, target_w, target_h)?),
-        FormatType::Avif => Bytes::from(encode_svg_avif(svg, target_w, target_h, quality)?),
-        FormatType::Jpeg => Bytes::from(encode_svg_jpeg(svg, target_w, target_h, quality)?),
-        FormatType::Png => {
-            if quality == 0 {
-                Bytes::from(encode_svg_png(svg, target_w, target_h)?)
-            } else {
-                Bytes::from(encode_svg_quantized_png(svg, target_w, target_h, quality)?)
-            }
-        }
+        FormatType::Png => Bytes::from(charts_rs::svg_to_png_with(svg, &raster_opts)?),
+        FormatType::Jpeg => Bytes::from(charts_rs::svg_to_jpeg_with(svg, &raster_opts)?),
+        FormatType::Webp => Bytes::from(charts_rs::svg_to_webp_with(svg, &raster_opts)?),
+        FormatType::Avif => Bytes::from(charts_rs::svg_to_avif_with(svg, &raster_opts)?),
     };
     Ok(data)
 }
@@ -1305,34 +1314,36 @@ pub(crate) fn render_chart_value_with_env(
     value: &serde_json::Value,
     spec: &RenderSpec<'_>,
 ) -> HttpResult<RenderedOutput> {
-    maps::init_builtin_maps();
-    let canonical = normalize_chart_type(chart_type);
-    let (target_type, target_value) = resolve_render_target(canonical, value, spec.limits)?;
-    let mut normalized = target_value.into_owned();
-    let report = normalize_chart_value_env(
-        target_type,
-        &mut normalized,
-        spec.limits,
-        spec.repair_override,
-        spec.norm_env,
-    )?;
-    let quality = spec.quality_override.unwrap_or_else(|| {
-        normalized
-            .get("quality")
-            .and_then(|item| item.as_u64())
-            .map(|q| q.min(100) as u8)
-            .unwrap_or(0)
-    });
-    let mut svg =
-        charts_rs::render_chart_from_value_with_limits(target_type, &normalized, spec.limits)?;
-    if let Some(wm_text) = spec.watermark_text {
-        svg = crate::watermark::apply_watermark(&svg, wm_text);
-    }
-    let bytes = encode_svg_owned(svg, spec.format, quality, spec.scale, spec.limits)?;
-    Ok(RenderedOutput {
-        bytes,
-        applied_fixes: report.applied_fix_count(),
-        auto_font: report.auto_font,
+    spec.norm_env.scope(|| {
+        maps::init_builtin_maps();
+        let canonical = normalize_chart_type(chart_type);
+        let (target_type, target_value) = resolve_render_target(canonical, value, spec.limits)?;
+        let mut normalized = target_value.into_owned();
+        let report = normalize_chart_value_env(
+            target_type,
+            &mut normalized,
+            spec.limits,
+            spec.repair_override,
+            spec.norm_env,
+        )?;
+        let quality = spec.quality_override.unwrap_or_else(|| {
+            normalized
+                .get("quality")
+                .and_then(|item| item.as_u64())
+                .map(|q| q.min(100) as u8)
+                .unwrap_or(0)
+        });
+        let mut svg =
+            charts_rs::render_chart_from_value_with_limits(target_type, &normalized, spec.limits)?;
+        if let Some(wm_text) = spec.watermark_text {
+            svg = crate::watermark::apply_watermark(&svg, wm_text);
+        }
+        let bytes = encode_svg_owned(svg, spec.format, quality, spec.scale, spec.limits)?;
+        Ok(RenderedOutput {
+            bytes,
+            applied_fixes: report.applied_fix_count(),
+            auto_font: report.auto_font,
+        })
     })
 }
 
@@ -1556,15 +1567,18 @@ async fn validate_chart_http(
         .and_then(|item| item.as_str())
         .unwrap_or_default()
         .to_string();
-    let loaded_fonts = state.normalize_env.loaded_fonts();
+    let norm_env = state.normalize_env;
     let (issues, warnings) = tokio::task::spawn_blocking(move || -> HttpResult<_> {
-        maps::init_builtin_maps();
-        let canonical = normalize_chart_type(&chart_type);
-        let (target_type, target_value) = resolve_render_target(canonical, &value, &limits)?;
-        let issues =
-            charts_rs::validate_chart_json_with_limits(target_type, &target_value, &limits)?;
-        let warnings = collect_font_warnings_with_fonts(&target_value, &loaded_fonts);
-        Ok((issues, warnings))
+        norm_env.scope(|| {
+            maps::init_builtin_maps();
+            let loaded_fonts = norm_env.loaded_fonts();
+            let canonical = normalize_chart_type(&chart_type);
+            let (target_type, target_value) = resolve_render_target(canonical, &value, &limits)?;
+            let issues =
+                charts_rs::validate_chart_json_with_limits(target_type, &target_value, &limits)?;
+            let warnings = collect_font_warnings_with_fonts(&target_value, &loaded_fonts);
+            Ok((issues, warnings))
+        })
     })
     .await
     .map_err(|err| HttpError::new_with_category(&err.to_string(), "render_task"))??;
@@ -1582,6 +1596,7 @@ struct ConvertSourceQuery {
     render: Option<String>,
     scale: Option<f32>,
     theme: Option<String>,
+    dark_theme: Option<String>,
     font_family: Option<String>,
     title_text: Option<String>,
     compact: Option<bool>,
@@ -1597,7 +1612,9 @@ struct ConvertSourceRequest {
     #[serde(default)]
     scale: Option<f32>,
     #[serde(default)]
-    theme: Option<String>,
+    theme: Option<serde_json::Value>,
+    #[serde(default)]
+    dark_theme: Option<serde_json::Value>,
     #[serde(default)]
     font_family: Option<String>,
     #[serde(default)]
@@ -1606,6 +1623,20 @@ struct ConvertSourceRequest {
     compact: Option<bool>,
     #[serde(default)]
     repair: Option<bool>,
+}
+
+fn resolve_theme_option(
+    query_val: Option<String>,
+    body_val: Option<serde_json::Value>,
+) -> Option<serde_json::Value> {
+    if let Some(q) = query_val.filter(|s| !s.trim().is_empty()) {
+        return Some(serde_json::Value::String(q));
+    }
+    match body_val {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) if s.trim().is_empty() => None,
+        Some(other) => Some(other),
+    }
 }
 
 #[derive(Serialize)]
@@ -1635,6 +1666,7 @@ async fn convert_source_http(
         render_fmt,
         scale_opt,
         theme,
+        dark_theme,
         font_family,
         title_text,
         compact,
@@ -1645,7 +1677,8 @@ async fn convert_source_http(
             std::string::String::from_utf8_lossy(&buf).into_owned(),
             query.render,
             query.scale,
-            query.theme,
+            resolve_theme_option(query.theme, None),
+            resolve_theme_option(query.dark_theme, None),
             query.font_family,
             query.title_text,
             query.compact,
@@ -1658,7 +1691,8 @@ async fn convert_source_http(
             payload.input,
             query.render.or(payload.render),
             query.scale.or(payload.scale),
-            query.theme.or(payload.theme),
+            resolve_theme_option(query.theme, payload.theme),
+            resolve_theme_option(query.dark_theme, payload.dark_theme),
             query.font_family.or(payload.font_family),
             query.title_text.or(payload.title_text),
             query.compact.or(payload.compact),
@@ -1674,8 +1708,11 @@ async fn convert_source_http(
     })?;
 
     let limits_for_convert = limits.clone();
+    let norm_env_for_convert = state.normalize_env.clone();
     let converted = tokio::task::spawn_blocking(move || {
-        charts_rs::convert_source_with_limits(source_fmt, &input, &limits_for_convert)
+        norm_env_for_convert.scope(|| {
+            charts_rs::convert_source_with_limits(source_fmt, &input, &limits_for_convert)
+        })
     })
     .await
     .map_err(|err| HttpError::new_with_category(&err.to_string(), "render_task"))??;
@@ -1701,8 +1738,11 @@ async fn convert_source_http(
             serde_json::Value::String(converted.source),
         );
         opts.insert("allow_links".to_string(), serde_json::Value::Bool(false));
-        if let Some(t) = theme.filter(|s| !s.trim().is_empty()) {
-            opts.insert("theme".to_string(), serde_json::Value::String(t));
+        if let Some(t) = theme {
+            opts.insert("theme".to_string(), t);
+        }
+        if let Some(dt) = dark_theme {
+            opts.insert("dark_theme".to_string(), dt);
         }
         if let Some(f) = font_family.filter(|s| !s.trim().is_empty()) {
             opts.insert("font_family".to_string(), serde_json::Value::String(f));
@@ -1981,69 +2021,76 @@ pub(crate) async fn persist_short_link_core(
     let norm_env = normalize_env.clone();
     let (persisted_value, applied_fixes, auto_font) =
         tokio::task::spawn_blocking(move || -> HttpResult<_> {
-            maps::init_builtin_maps();
-            let canonical = normalize_chart_type(&chart_type);
-            if canonical == "markdown_report" {
-                let quality = value
-                    .get("quality")
-                    .and_then(|item| item.as_u64())
-                    .map(|q| q.min(100) as u8)
-                    .unwrap_or(0);
-                let mut report_val = value.clone();
-                if let Some(r) = repair_override
-                    && let Some(obj) = report_val.as_object_mut()
-                {
-                    obj.insert("repair".to_string(), serde_json::json!(r));
+            let scope_env = norm_env.clone();
+            scope_env.scope(|| {
+                maps::init_builtin_maps();
+                let canonical = normalize_chart_type(&chart_type);
+                if canonical == "markdown_report" {
+                    let quality = value
+                        .get("quality")
+                        .and_then(|item| item.as_u64())
+                        .map(|q| q.min(100) as u8)
+                        .unwrap_or(0);
+                    let mut report_val = value.clone();
+                    if let Some(r) = repair_override
+                        && let Some(obj) = report_val.as_object_mut()
+                    {
+                        obj.insert("repair".to_string(), serde_json::json!(r));
+                    }
+                    let rendered = report::render_markdown_report_from_value(
+                        &report_val,
+                        format,
+                        quality,
+                        scale,
+                        &limits,
+                        None,
+                        &norm_env,
+                    )?;
+                    return Ok((report_val, rendered.applied_fixes, rendered.auto_font));
                 }
-                let rendered = report::render_markdown_report_from_value(
-                    &report_val,
-                    format,
-                    quality,
-                    scale,
+                let is_source = is_source_chart_type(canonical);
+                let (target_type, target_value) =
+                    resolve_render_target(canonical, &value, &limits)?;
+                let mut normalized = target_value.into_owned();
+                let report = normalize_chart_value_env(
+                    target_type,
+                    &mut normalized,
                     &limits,
-                    None,
+                    repair_override,
                     &norm_env,
                 )?;
-                return Ok((report_val, rendered.applied_fixes, rendered.auto_font));
-            }
-            let is_source = is_source_chart_type(canonical);
-            let (target_type, target_value) = resolve_render_target(canonical, &value, &limits)?;
-            let mut normalized = target_value.into_owned();
-            let report = normalize_chart_value_env(
-                target_type,
-                &mut normalized,
-                &limits,
-                repair_override,
-                &norm_env,
-            )?;
-            let issues =
-                charts_rs::validate_chart_json_with_limits(target_type, &normalized, &limits)?;
-            if !issues.is_empty() {
-                let messages: Vec<String> = issues
-                    .into_iter()
-                    .map(|issue| format!("{}: {}", issue.path, issue.message))
-                    .collect();
-                return Err(HttpError {
-                    message: messages[0].clone(),
-                    category: "charts".to_string(),
-                    code: "validation_failed".to_string(),
-                    extra: Some(messages),
-                    ..Default::default()
-                });
-            }
-            // Trial-render SVG (and check raster scale bounds) before persisting so created links always render.
-            let svg =
-                charts_rs::render_chart_from_value_with_limits(target_type, &normalized, &limits)?;
-            if !matches!(format, FormatType::Svg) {
-                resolve_scaled_dimensions(&svg, scale, &limits)?;
-            }
-            if is_source {
-                merge_source_normalization(&mut value, &normalized);
-            } else {
-                value = normalized;
-            }
-            let fixes = report.applied_fix_count();
-            Ok((value, fixes, report.auto_font))
+                let issues =
+                    charts_rs::validate_chart_json_with_limits(target_type, &normalized, &limits)?;
+                if !issues.is_empty() {
+                    let messages: Vec<String> = issues
+                        .into_iter()
+                        .map(|issue| format!("{}: {}", issue.path, issue.message))
+                        .collect();
+                    return Err(HttpError {
+                        message: messages[0].clone(),
+                        category: "charts".to_string(),
+                        code: "validation_failed".to_string(),
+                        extra: Some(messages),
+                        ..Default::default()
+                    });
+                }
+                // Trial-render SVG (and check raster scale bounds) before persisting so created links always render.
+                let svg = charts_rs::render_chart_from_value_with_limits(
+                    target_type,
+                    &normalized,
+                    &limits,
+                )?;
+                if !matches!(format, FormatType::Svg) {
+                    resolve_scaled_dimensions(&svg, scale, &limits)?;
+                }
+                if is_source {
+                    merge_source_normalization(&mut value, &normalized);
+                } else {
+                    value = normalized;
+                }
+                let fixes = report.applied_fix_count();
+                Ok((value, fixes, report.auto_font))
+            })
         })
         .await
         .map_err(|err| HttpError::new_with_category(&err.to_string(), "render_task"))??;
@@ -2724,45 +2771,48 @@ async fn create_signed_url(
     let norm_env = state.normalize_env;
     let limits_for_render = limits.clone();
     let canonical_value = tokio::task::spawn_blocking(move || -> HttpResult<serde_json::Value> {
-        maps::init_builtin_maps();
-        let canonical = normalize_chart_type(&chart_type);
-        let (target_type, target_value) =
-            resolve_render_target(canonical, &value, &limits_for_render)?;
-        let mut normalized = target_value.into_owned();
-        normalize_chart_value_env(
-            target_type,
-            &mut normalized,
-            &limits_for_render,
-            Some(repair),
-            &norm_env,
-        )?;
-        let issues = charts_rs::validate_chart_json_with_limits(
-            target_type,
-            &normalized,
-            &limits_for_render,
-        )?;
-        if !issues.is_empty() {
-            let messages: Vec<String> = issues
-                .into_iter()
-                .map(|issue| format!("{}: {}", issue.path, issue.message))
-                .collect();
-            return Err(HttpError {
-                message: messages[0].clone(),
-                category: "charts".to_string(),
-                code: "validation_failed".to_string(),
-                extra: Some(messages),
-                ..Default::default()
-            });
-        }
-        let svg = charts_rs::render_chart_from_value_with_limits(
-            target_type,
-            &normalized,
-            &limits_for_render,
-        )?;
-        if !matches!(format, FormatType::Svg) {
-            resolve_scaled_dimensions(&svg, scale, &limits_for_render)?;
-        }
-        Ok(normalized)
+        let scope_env = norm_env.clone();
+        scope_env.scope(|| {
+            maps::init_builtin_maps();
+            let canonical = normalize_chart_type(&chart_type);
+            let (target_type, target_value) =
+                resolve_render_target(canonical, &value, &limits_for_render)?;
+            let mut normalized = target_value.into_owned();
+            normalize_chart_value_env(
+                target_type,
+                &mut normalized,
+                &limits_for_render,
+                Some(repair),
+                &norm_env,
+            )?;
+            let issues = charts_rs::validate_chart_json_with_limits(
+                target_type,
+                &normalized,
+                &limits_for_render,
+            )?;
+            if !issues.is_empty() {
+                let messages: Vec<String> = issues
+                    .into_iter()
+                    .map(|issue| format!("{}: {}", issue.path, issue.message))
+                    .collect();
+                return Err(HttpError {
+                    message: messages[0].clone(),
+                    category: "charts".to_string(),
+                    code: "validation_failed".to_string(),
+                    extra: Some(messages),
+                    ..Default::default()
+                });
+            }
+            let svg = charts_rs::render_chart_from_value_with_limits(
+                target_type,
+                &normalized,
+                &limits_for_render,
+            )?;
+            if !matches!(format, FormatType::Svg) {
+                resolve_scaled_dimensions(&svg, scale, &limits_for_render)?;
+            }
+            Ok(normalized)
+        })
     })
     .await
     .map_err(|err| HttpError::new_with_category(&err.to_string(), "render_task"))??;
@@ -2959,13 +3009,15 @@ async fn preview_short_link(
     } else {
         None
     };
-    let cache_key = cache::short_link_key(
-        id,
-        record.created_at,
-        format,
-        scale,
-        watermark_text.as_deref(),
-    );
+    let cache_key = state.normalize_env.scope(|| {
+        cache::short_link_key(
+            id,
+            record.created_at,
+            format,
+            scale,
+            watermark_text.as_deref(),
+        )
+    });
     let etag = cache::etag_from_digest(&cache_key);
     if cache::matches_if_none_match(&headers, &etag) {
         return Ok((
@@ -2978,40 +3030,43 @@ async fn preview_short_link(
     let pro_max_json_bytes = state.pro_keys.config().pro_max_json_bytes;
     let norm_env = state.normalize_env.clone();
     let render_fn = move || {
-        let mut limits = must_new_render_limits();
-        limits.max_json_bytes = limits.max_json_bytes.max(pro_max_json_bytes);
-        let chart_type = record
-            .options
-            .get("type")
-            .and_then(|item| item.as_str())
-            .unwrap_or_default();
-        let quality: u8 = record
-            .options
-            .get("quality")
-            .and_then(|item| item.as_u64())
-            .map(|q| q.min(100) as u8)
-            .unwrap_or(0);
-        if chart_type == "markdown_report" {
-            return report::render_markdown_report_from_value(
+        let scope_env = norm_env.clone();
+        scope_env.scope(|| {
+            let mut limits = must_new_render_limits();
+            limits.max_json_bytes = limits.max_json_bytes.max(pro_max_json_bytes);
+            let chart_type = record
+                .options
+                .get("type")
+                .and_then(|item| item.as_str())
+                .unwrap_or_default();
+            let quality: u8 = record
+                .options
+                .get("quality")
+                .and_then(|item| item.as_u64())
+                .map(|q| q.min(100) as u8)
+                .unwrap_or(0);
+            if chart_type == "markdown_report" {
+                return report::render_markdown_report_from_value(
+                    &record.options,
+                    format,
+                    quality,
+                    scale,
+                    &limits,
+                    watermark_text.as_deref(),
+                    &norm_env,
+                )
+                .map(|res| res.bytes);
+            }
+            render_chart_value_with_watermark(
+                chart_type,
                 &record.options,
                 format,
                 quality,
                 scale,
                 &limits,
                 watermark_text.as_deref(),
-                &norm_env,
             )
-            .map(|res| res.bytes);
-        }
-        render_chart_value_with_watermark(
-            chart_type,
-            &record.options,
-            format,
-            quality,
-            scale,
-            &limits,
-            watermark_text.as_deref(),
-        )
+        })
     };
     let data = if matches!(format, FormatType::Svg) {
         render_fn()?
@@ -3253,18 +3308,6 @@ async fn sponsor_webhook(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::RgbaImage;
-
-    fn gradient_png() -> Vec<u8> {
-        let image = RgbaImage::from_fn(48, 32, |x, y| {
-            image::Rgba([(x * 5) as u8, (y * 7) as u8, 90, 255])
-        });
-        let mut buf = Cursor::new(Vec::new());
-        image
-            .write_to(&mut buf, ImageFormat::Png)
-            .expect("encode gradient");
-        buf.into_inner()
-    }
 
     fn assert_png(data: &[u8], width: u32, height: u32) {
         assert_eq!(&data[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
@@ -3284,35 +3327,37 @@ mod tests {
     }
 
     #[test]
-    fn png_encode_settings_follows_quality() {
-        assert_eq!(png_encode_settings(1), (30, 64, 1));
-        assert_eq!(png_encode_settings(80), (6, 217, 7));
-        assert_eq!(png_encode_settings(100), (1, 256, 9));
-        assert_eq!(png_encode_settings(0), png_encode_settings(1));
-        assert_eq!(png_encode_settings(255), png_encode_settings(100));
-    }
+    fn encode_svg_quantizes_png_palette_and_composites_translucent_jpeg() {
+        let limits = must_new_render_limits();
+        let gradient_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128"><defs><linearGradient id="gx" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#ff0000"/><stop offset="100%" stop-color="#00ff00"/></linearGradient><linearGradient id="gy" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="#0000ff" stop-opacity="0"/><stop offset="100%" stop-color="#0000ff" stop-opacity="1"/></linearGradient></defs><rect width="128" height="128" fill="url(#gx)"/><rect width="128" height="128" fill="url(#gy)"/></svg>"##;
 
-    #[test]
-    fn quantize_png_is_valid_and_smaller() {
-        let raw = gradient_png();
-        let low = quantize_png(&raw, 40).expect("q40");
-        let mid = quantize_png(&raw, 80).expect("q80");
-        let high = quantize_png(&raw, 100).expect("q100");
-        for data in [&low, &mid, &high] {
-            assert_png(data, 48, 32);
+        let q0 = encode_svg(gradient_svg, FormatType::Png, 0, 1.0, &limits).expect("q0");
+        let q40 = encode_svg(gradient_svg, FormatType::Png, 40, 1.0, &limits).expect("q40");
+        let q80 = encode_svg(gradient_svg, FormatType::Png, 80, 1.0, &limits).expect("q80");
+        let q100 = encode_svg(gradient_svg, FormatType::Png, 100, 1.0, &limits).expect("q100");
+        for data in [&q0, &q40, &q80, &q100] {
+            assert_png(data, 128, 128);
         }
-        let (low_n, mid_n, high_n) = (
-            unique_colors(&low),
-            unique_colors(&mid),
-            unique_colors(&high),
+        let n0 = unique_colors(&q0);
+        let n40 = unique_colors(&q40);
+        let n100 = unique_colors(&q100);
+        assert!(n0 > 256, "gradient SVG should exceed 256 colors, got {n0}");
+        assert!(n40 <= 128, "q40 unique colors {n40} > 128");
+        assert!(n100 <= 256, "q100 unique colors {n100} > 256");
+        assert!(n40 < n100, "expected n40 ({n40}) < n100 ({n100})");
+        assert!(q40.len() < q0.len());
+
+        let transparent_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32"><rect x="8" y="8" width="16" height="16" fill="#2563eb"/></svg>"##;
+        let jpg = encode_svg(transparent_svg, FormatType::Jpeg, 0, 1.0, &limits).expect("jpeg");
+        assert_eq!(&jpg[..2], &[0xFF, 0xD8]);
+        let rgb = load(Cursor::new(&jpg), ImageFormat::Jpeg)
+            .expect("decode jpeg")
+            .into_rgb8();
+        let corner = rgb.get_pixel(0, 0);
+        assert!(
+            corner[0] >= 250 && corner[1] >= 250 && corner[2] >= 250,
+            "expected transparent JPEG corner composited onto white, got {corner:?}"
         );
-        let (_, low_cap, _) = png_encode_settings(40);
-        let (_, mid_cap, _) = png_encode_settings(80);
-        let (_, high_cap, _) = png_encode_settings(100);
-        assert!(low_n <= low_cap && mid_n <= mid_cap && high_n <= high_cap);
-        assert!(low_n < high_n);
-        assert_ne!(low, mid);
-        assert_ne!(mid, high);
     }
 
     #[test]
@@ -8001,6 +8046,199 @@ flowchart LR
         assert_eq!(
             configured_json["servers"][0]["url"],
             "https://configured.example.com"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_isolated_chart_env_scopes_themes_maps_and_etags() {
+        use crate::config::{ChartsConfig, ShortLinkConfig};
+        use crate::short_link::{MemoryStore, ShortLinkStore};
+        use tower::ServiceExt;
+
+        let mut chart_env = charts_rs::ChartEnv::new();
+        let mut custom_theme = (*charts_rs::get_theme("light")).clone();
+        custom_theme.background_color = "#102030".into();
+        custom_theme.is_light = false;
+        chart_env.add_theme("env_only_brand", custom_theme);
+        chart_env
+            .register_geo_json(
+                "env_only_island",
+                serde_json::json!({
+                    "type": "FeatureCollection",
+                    "features": [{
+                        "type": "Feature",
+                        "properties": {"name": "IsleAlpha"},
+                        "geometry": {
+                            "type": "Polygon",
+                            "coordinates": [[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]]]
+                        }
+                    }]
+                }),
+            )
+            .unwrap();
+
+        let store: Arc<dyn ShortLinkStore> = Arc::new(MemoryStore::new(32));
+        let short_links = Arc::new(ShortLinkService::new(
+            store.clone(),
+            ShortLinkConfig::default(),
+        ));
+        let pro_keys = Arc::new(ProKeyService::new_memory(ProKeyConfig::default()));
+        let scoped_env = NormalizeEnv::with_chart_env(ChartsConfig::default(), chart_env);
+        let scoped_app = new_router_with_all(
+            short_links.clone(),
+            pro_keys.clone(),
+            scoped_env,
+            WatermarkConfig::default(),
+        );
+        let default_app = new_router_with_all(
+            short_links,
+            pro_keys,
+            NormalizeEnv::Runtime,
+            WatermarkConfig::default(),
+        );
+
+        let info_res = scoped_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/basic-info")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(info_res.status(), StatusCode::OK);
+        let info_json: serde_json::Value =
+            serde_json::from_slice(&info_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert!(
+            info_json["themes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t == "env_only_brand")
+        );
+        assert!(
+            info_json["maps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m == "env_only_island")
+        );
+
+        let map_payload = serde_json::json!({
+            "type": "map",
+            "theme": "env_only_brand",
+            "geo_json": "env_only_island",
+            "data": [["IsleAlpha", 42]]
+        })
+        .to_string();
+
+        let val_res = scoped_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/validate")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(map_payload.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(val_res.status(), StatusCode::OK);
+        let val_json: serde_json::Value =
+            serde_json::from_slice(&val_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(val_json["valid"], true);
+        assert!(val_json["issues"].as_array().unwrap().is_empty());
+
+        let svg_res = scoped_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/svg")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(map_payload.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(svg_res.status(), StatusCode::OK);
+        let svg_text = String::from_utf8(
+            svg_res
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(svg_text.to_ascii_lowercase().contains("#102030"));
+
+        let png_res = scoped_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/png")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(map_payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(png_res.status(), StatusCode::OK);
+        assert!(
+            png_res
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .starts_with(b"\x89PNG")
+        );
+
+        let bar_opts = urlencoding::encode(
+            r#"{"type":"bar","x_axis_data":["A"],"series_list":[{"name":"S","data":[1]}]}"#,
+        );
+        let preview_uri = format!("/api/charts?opts={bar_opts}");
+        let scoped_preview = scoped_app
+            .oneshot(
+                Request::builder()
+                    .uri(&preview_uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let default_preview = default_app
+            .oneshot(
+                Request::builder()
+                    .uri(&preview_uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(scoped_preview.status(), StatusCode::OK);
+        assert_eq!(default_preview.status(), StatusCode::OK);
+        assert_ne!(
+            scoped_preview.headers().get(header::ETAG).unwrap(),
+            default_preview.headers().get(header::ETAG).unwrap()
+        );
+
+        assert!(
+            !charts_rs::list_registered_themes()
+                .iter()
+                .any(|t| t == "env_only_brand")
+        );
+        assert!(
+            !charts_rs::list_geo_json()
+                .iter()
+                .any(|m| m == "env_only_island")
         );
     }
 }
