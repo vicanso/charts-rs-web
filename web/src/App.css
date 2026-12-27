@@ -677,11 +677,10 @@
 
 .preview-viewport {
   flex: 1;
+  min-width: 0;
   min-height: 0;
   overflow: auto;
   display: flex;
-  align-items: center;
-  justify-content: center;
   padding: 24px;
   position: relative;
   container-type: size;
@@ -692,6 +691,8 @@
 
 .preview-canvas {
   position: relative;
+  flex-shrink: 0;
+  margin: auto;
   line-height: 0;
   border-radius: var(--radius-card);
   overflow: hidden;
@@ -724,7 +725,6 @@
 .preview-viewport.is-actual .preview-canvas svg {
   display: block;
   max-width: none;
-  height: auto;
 }
 
 .preview-pdf {
@@ -738,6 +738,7 @@
 }
 
 .preview-empty {
+  margin: auto;
   width: min(380px, 100%);
   padding: 28px 24px;
   border-radius: var(--radius-card);
