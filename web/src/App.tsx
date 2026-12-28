@@ -1331,6 +1331,7 @@ class App extends Component<any, AppState> {
   resizeStartValue: number;
   ignoreContentChange: boolean;
   savedChartType: string;
+  workflowEverOpened: boolean;
 
   constructor(props: any) {
     super(props);
@@ -1350,6 +1351,7 @@ class App extends Component<any, AppState> {
     this.resizeStartPos = 0;
     this.resizeStartValue = DEFAULT_EDITOR_HEIGHT;
     this.ignoreContentChange = false;
+    this.workflowEverOpened = false;
 
     const prefs = loadPrefs();
     const uiTheme: UiTheme = prefs.uiTheme === "dark" ? "dark" : "light";
@@ -1920,13 +1922,10 @@ class App extends Component<any, AppState> {
     });
   }
 
-  getChartOption(silent = false): Record<string, unknown> | null {
+  peekChartOption(): Record<string, unknown> | null {
     const ed = this.editorInstance || this.state.editor;
     const rawText = ed ? (ed.getValue() as string) : this.pendingEditorText;
     if (this.state.editorMode === "source" && this.state.sourceChartType) {
-      if (this.state.jsonError) {
-        this.setState({ jsonError: "" });
-      }
       const base = Object.assign({}, this.state.sourceOptions || {});
       base.type = this.state.sourceChartType;
       base.source = rawText;
@@ -1937,21 +1936,49 @@ class App extends Component<any, AppState> {
       }
       return base;
     }
-    if (!ed && !rawText) {
+    if (!rawText.trim()) {
       return null;
     }
     try {
-      const parsed = JSON.parse(rawText) as Record<string, unknown>;
+      const parsed = JSON.parse(rawText) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  getChartOption(silent = false): Record<string, unknown> | null {
+    const ed = this.editorInstance || this.state.editor;
+    const rawText = ed ? (ed.getValue() as string) : this.pendingEditorText;
+    if (this.state.editorMode === "source" && this.state.sourceChartType) {
       if (this.state.jsonError) {
         this.setState({ jsonError: "" });
       }
-      return parsed;
+      return this.peekChartOption();
+    }
+    if (!rawText.trim() && (!ed || !this.state.examplesLoaded)) {
+      return null;
+    }
+    try {
+      const parsed = JSON.parse(rawText) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error(this.t("invalidJson"));
+      }
+      if (this.state.jsonError) {
+        this.setState({ jsonError: "" });
+      }
+      return parsed as Record<string, unknown>;
     } catch (err: any) {
       const msg = (err?.message as string) || this.t("invalidJson");
       if (!silent) {
         message.error(msg);
       }
-      this.setState({ jsonError: msg });
+      if (this.state.jsonError !== msg) {
+        this.setState({ jsonError: msg });
+      }
       return null;
     }
   }
@@ -2330,9 +2357,15 @@ class App extends Component<any, AppState> {
       workflowMintedUrl,
       workflowMinting,
     } = this.state;
+    if (workflowOpen) {
+      this.workflowEverOpened = true;
+    }
+    if (!this.workflowEverOpened) {
+      return null;
+    }
     const baseHref = window.location.href.split("#")[0].split("?")[0];
     const origin = new URL(".", baseHref).href.replace(/\/$/, "");
-    const activePayload = this.getChartOption(true) || {
+    const activePayload = this.peekChartOption() || {
       type: "bar",
       x_axis_data: ["Mon", "Tue", "Wed"],
       series_list: [{ name: "Visits", data: [120, 185, 240] }],
