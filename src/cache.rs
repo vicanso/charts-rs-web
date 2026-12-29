@@ -103,9 +103,22 @@ pub fn raw_request_key(
 }
 
 /// Content-addressed key for stored short-link previews (`GET /s/{id}`).
+#[cfg(test)]
 pub fn short_link_key(
     id: &str,
     created_at: i64,
+    format: FormatType,
+    scale: f32,
+    watermark_text: Option<&str>,
+) -> RenderKey {
+    short_link_key_with_revision(id, created_at, 1, format, scale, watermark_text)
+}
+
+/// Content-addressed key for stored short-link previews (`GET /s/{id}`) including monotonic `revision`.
+pub fn short_link_key_with_revision(
+    id: &str,
+    created_at: i64,
+    revision: u64,
     format: FormatType,
     scale: f32,
     watermark_text: Option<&str>,
@@ -131,6 +144,10 @@ pub fn short_link_key(
         None => {
             hasher.update([0u8]);
         }
+    }
+    if revision > 1 {
+        hasher.update(b":rev:");
+        hasher.update(revision.to_le_bytes());
     }
     hasher.finalize().into()
 }
@@ -481,6 +498,18 @@ mod tests {
         assert_ne!(
             etag_from_digest(&link_pdf_1x),
             etag_from_digest(&link_pdf_2x)
+        );
+        let link_pdf_rev1 =
+            short_link_key_with_revision("abc123", 1_700_000_000, 1, FormatType::Pdf, 1.0, None);
+        let link_pdf_rev2 =
+            short_link_key_with_revision("abc123", 1_700_000_000, 2, FormatType::Pdf, 1.0, None);
+        assert_eq!(
+            etag_from_digest(&link_pdf_1x),
+            etag_from_digest(&link_pdf_rev1)
+        );
+        assert_ne!(
+            etag_from_digest(&link_pdf_rev1),
+            etag_from_digest(&link_pdf_rev2)
         );
     }
 

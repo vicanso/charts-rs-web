@@ -913,6 +913,7 @@ mod tests {
                 scale: 1.0,
                 repair: true,
                 watermark_text: None,
+                footer_text: None,
             },
             &crate::config::must_new_render_limits(),
             &crate::normalize::NormalizeEnv::Runtime,

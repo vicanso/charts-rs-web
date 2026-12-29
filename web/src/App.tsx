@@ -134,10 +134,24 @@ function BrandMark() {
       aria-hidden="true"
       className="brand-mark"
     >
-      <rect x="3" y="10" width="3" height="6.5" rx="1" fill="currentColor" opacity="0.45" />
+      <rect
+        x="3"
+        y="10"
+        width="3"
+        height="6.5"
+        rx="1"
+        fill="currentColor"
+        opacity="0.45"
+      />
       <rect x="8.5" y="6" width="3" height="10.5" rx="1" fill="var(--accent)" />
       <rect x="14" y="3.5" width="3" height="13" rx="1" fill="currentColor" />
-      <path d="M2 17.5h16" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" opacity="0.55" />
+      <path
+        d="M2 17.5h16"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+        opacity="0.55"
+      />
     </svg>
   );
 }
@@ -145,14 +159,34 @@ function BrandMark() {
 function ThemeIcon({ uiTheme }: { uiTheme: UiTheme }) {
   if (uiTheme === "dark") {
     return (
-      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <svg
+        width="16"
+        height="16"
+        viewBox="0 0 16 16"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
         <circle cx="8" cy="8" r="3" />
         <path d="M8 1.75v1.5M8 12.75v1.5M2.93 2.93l1.06 1.06M12.01 12.01l1.06 1.06M1.75 8h1.5M12.75 8h1.5M2.93 13.07l1.06-1.06M12.01 3.99l1.06-1.06" />
       </svg>
     );
   }
   return (
-    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <svg
+      width="16"
+      height="16"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
       <path d="M13.5 9.8A5.5 5.5 0 0 1 6.2 2.5a5.5 5.5 0 1 0 7.3 7.3Z" />
     </svg>
   );
@@ -161,14 +195,34 @@ function ThemeIcon({ uiTheme }: { uiTheme: UiTheme }) {
 function SplitIcon({ splitMode }: { splitMode: SplitMode }) {
   if (splitMode === "horizontal") {
     return (
-      <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <svg
+        width="15"
+        height="15"
+        viewBox="0 0 16 16"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
         <rect x="2" y="2.5" width="12" height="11" rx="2" />
         <path d="M2 8.5h12" />
       </svg>
     );
   }
   return (
-    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <svg
+      width="15"
+      height="15"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.4"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
       <rect x="2" y="2.5" width="12" height="11" rx="2" />
       <path d="M7.5 2.5v11" />
     </svg>
@@ -177,7 +231,17 @@ function SplitIcon({ splitMode }: { splitMode: SplitMode }) {
 
 function SidebarToggleIcon() {
   return (
-    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <svg
+      width="16"
+      height="16"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
       <rect x="2" y="2.5" width="12" height="11" rx="2" />
       <path d="M6.2 2.5v11" />
     </svg>
@@ -281,15 +345,35 @@ const SOURCE_CHART_META: Record<
     editorLang?: "json" | "plaintext";
   }
 > = {
-  mermaid: { badge: "Mermaid", titleZh: "Mermaid 源码", titleEn: "Mermaid source" },
+  mermaid: {
+    badge: "Mermaid",
+    titleZh: "Mermaid 源码",
+    titleEn: "Mermaid source",
+  },
   dot: { badge: "DOT", titleZh: "DOT 源码", titleEn: "DOT source" },
   c4: { badge: "C4", titleZh: "C4 / Structurizr 源码", titleEn: "C4 source" },
   d2: { badge: "D2", titleZh: "D2 源码", titleEn: "D2 source" },
   dbml: { badge: "DBML", titleZh: "DBML 源码", titleEn: "DBML source" },
-  plantuml: { badge: "PlantUML", titleZh: "PlantUML 源码", titleEn: "PlantUML source" },
-  wavedrom: { badge: "WaveDrom", titleZh: "WaveJSON 源码", titleEn: "WaveJSON source" },
-  svgbob: { badge: "svgbob", titleZh: "svgbob ASCII 源码", titleEn: "svgbob source" },
-  sql_ddl: { badge: "SQL DDL", titleZh: "SQL DDL 源码", titleEn: "SQL DDL source" },
+  plantuml: {
+    badge: "PlantUML",
+    titleZh: "PlantUML 源码",
+    titleEn: "PlantUML source",
+  },
+  wavedrom: {
+    badge: "WaveDrom",
+    titleZh: "WaveJSON 源码",
+    titleEn: "WaveJSON source",
+  },
+  svgbob: {
+    badge: "svgbob",
+    titleZh: "svgbob ASCII 源码",
+    titleEn: "svgbob source",
+  },
+  sql_ddl: {
+    badge: "SQL DDL",
+    titleZh: "SQL DDL 源码",
+    titleEn: "SQL DDL source",
+  },
   markdown_outline: {
     badge: "Markdown",
     titleZh: "Markdown 大纲",
@@ -351,7 +435,9 @@ function asSourceChartType(chartType: unknown): SourceChartType | null {
 function sourceEditorLang(
   sourceType: SourceChartType | null,
 ): "json" | "plaintext" {
-  return (sourceType && SOURCE_CHART_META[sourceType]?.editorLang) || "plaintext";
+  return (
+    (sourceType && SOURCE_CHART_META[sourceType]?.editorLang) || "plaintext"
+  );
 }
 
 type SourceFormatInfo = {
@@ -632,7 +718,10 @@ function ChartGlyph({ kind, size = 16 }: { kind: GlyphKind; size?: number }) {
       return (
         <svg {...common}>
           <circle cx="9" cy="9" r="6.3" />
-          <path d="M4.5 4.6Q9 9 13.5 4.6M3 10.8Q9 9 12.6 14.2" strokeOpacity="0.55" />
+          <path
+            d="M4.5 4.6Q9 9 13.5 4.6M3 10.8Q9 9 12.6 14.2"
+            strokeOpacity="0.55"
+          />
         </svg>
       );
     case "bubble":
@@ -904,7 +993,9 @@ function savePrefs(partial: LabPrefs) {
 }
 
 function isMac() {
-  return /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+  return /Mac|iPhone|iPad|iPod/i.test(
+    navigator.platform || navigator.userAgent,
+  );
 }
 
 const formatOptions = [
@@ -961,7 +1052,10 @@ function parseSvgSize(svg: string): { width: number; height: number } {
   }
   const vbMatch = openTag.match(/\bviewBox=["']\s*([^"']+)\s*["']/i);
   if (vbMatch) {
-    const parts = vbMatch[1].trim().split(/[\s,]+/).map(Number);
+    const parts = vbMatch[1]
+      .trim()
+      .split(/[\s,]+/)
+      .map(Number);
     if (parts.length >= 4 && parts[2] > 0 && parts[3] > 0) {
       return { width: Math.round(parts[2]), height: Math.round(parts[3]) };
     }
@@ -1054,6 +1148,8 @@ interface AppState {
   workflowOpen: boolean;
   workflowTab: WorkflowTab;
   proKey: string;
+  workflowShortLinkId: string;
+  workflowWatermarkText: string;
   workflowMintedUrl: string;
   workflowMinting: boolean;
   sourceFormats: SourceFormatInfo[];
@@ -1078,7 +1174,10 @@ loadChartFont();
 
 const THUMB_CONCURRENCY = 4;
 const thumbCache = new Map<string, Promise<string>>();
-const themeThumbBundleCache = new Map<string, Promise<Record<string, string>>>();
+const themeThumbBundleCache = new Map<
+  string,
+  Promise<Record<string, string>>
+>();
 const thumbQueue: Array<() => void> = [];
 let thumbRunning = 0;
 
@@ -1386,7 +1485,8 @@ class App extends Component<any, AppState> {
       splitMode: prefs.splitMode === "vertical" ? "vertical" : "horizontal",
       editorWidthPct: prefs.editorWidthPct || DEFAULT_EDITOR_WIDTH_PCT,
       mobileNavOpen: false,
-      lang: prefs.lang === "zh" || prefs.lang === "en" ? prefs.lang : detectLang(),
+      lang:
+        prefs.lang === "zh" || prefs.lang === "en" ? prefs.lang : detectLang(),
       version: "",
       theme: chartTheme,
       format: prefs.format || formatOptions[0].value,
@@ -1427,6 +1527,8 @@ class App extends Component<any, AppState> {
       workflowOpen: false,
       workflowTab: "curl",
       proKey: loadProKey(),
+      workflowShortLinkId: "",
+      workflowWatermarkText: "",
       workflowMintedUrl: "",
       workflowMinting: false,
       sourceFormats: [],
@@ -1503,7 +1605,10 @@ class App extends Component<any, AppState> {
           : data.themes[0];
         nextState.theme = fallbackTheme;
       }
-      if (Array.isArray(data.source_formats) && data.source_formats.length > 0) {
+      if (
+        Array.isArray(data.source_formats) &&
+        data.source_formats.length > 0
+      ) {
         nextState.sourceFormats = data.source_formats;
         nextState.sourceFormatSlug = data.source_formats[0].slug;
       }
@@ -1767,13 +1872,10 @@ class App extends Component<any, AppState> {
   setChartTheme(nextTheme: string) {
     const paired = defaultChartThemeFor(this.state.uiTheme);
     const manual = nextTheme !== paired;
-    this.setState(
-      { theme: nextTheme, chartThemeManual: manual },
-      () => {
-        this.persistPrefs({ theme: nextTheme, chartThemeManual: manual });
-        this.refreshChartOption();
-      },
-    );
+    this.setState({ theme: nextTheme, chartThemeManual: manual }, () => {
+      this.persistPrefs({ theme: nextTheme, chartThemeManual: manual });
+      this.refreshChartOption();
+    });
   }
 
   bindEditorChange() {
@@ -1871,12 +1973,17 @@ class App extends Component<any, AppState> {
     }
     if (this.resizingMode === "horizontal") {
       const stageEl = this.splitStageRef.current;
-      const totalWidth = stageEl?.getBoundingClientRect().width || window.innerWidth;
+      const totalWidth =
+        stageEl?.getBoundingClientRect().width || window.innerWidth;
       if (totalWidth <= 0) return;
-      const deltaPct = ((event.clientX - this.resizeStartPos) / totalWidth) * 100;
+      const deltaPct =
+        ((event.clientX - this.resizeStartPos) / totalWidth) * 100;
       const next = Math.min(
         MAX_EDITOR_WIDTH_PCT,
-        Math.max(MIN_EDITOR_WIDTH_PCT, Math.round((this.resizeStartValue + deltaPct) * 10) / 10),
+        Math.max(
+          MIN_EDITOR_WIDTH_PCT,
+          Math.round((this.resizeStartValue + deltaPct) * 10) / 10,
+        ),
       );
       this.setState({ editorWidthPct: next, editorCollapsed: false }, () => {
         this.state.editor?.layout();
@@ -2306,28 +2413,62 @@ class App extends Component<any, AppState> {
     if (!value) {
       return;
     }
-    const { format, scale, proKey } = this.state;
+    const {
+      format,
+      scale,
+      proKey,
+      workflowShortLinkId,
+      workflowWatermarkText,
+    } = this.state;
     const trimmedKey = proKey.trim();
+    const fixedId = workflowShortLinkId.trim();
+    const wmText = workflowWatermarkText.trim();
     if (kind === "signed_url" && !trimmedKey) {
       message.warning(this.t("workflowProKeyMissing"));
       return;
     }
-    const scaleParam =
-      format !== "svg" && format !== "pdf" ? `&scale=${scale}` : "";
+    if (kind === "short_link" && fixedId) {
+      if (!trimmedKey) {
+        message.warning(this.t("workflowProKeyRequiredForFixed"));
+        return;
+      }
+      if (!/^[A-Za-z0-9_-]{4,64}$/.test(fixedId)) {
+        message.warning(this.t("workflowFixedIdInvalid"));
+        return;
+      }
+    }
+    const queryParts = [`format=${encodeURIComponent(format)}`];
+    if (format !== "svg" && format !== "pdf") {
+      queryParts.push(`scale=${encodeURIComponent(String(scale))}`);
+    }
+    if (wmText) {
+      queryParts.push(`watermark_text=${encodeURIComponent(wmText)}`);
+    }
+    const qs = queryParts.join("&");
     const headers = trimmedKey
       ? { Authorization: `Bearer ${trimmedKey}` }
       : undefined;
-    const endpoint =
-      kind === "signed_url"
-        ? `./api/charts/signed-url?format=${format}${scaleParam}`
-        : `./api/charts/short-links?format=${format}${scaleParam}`;
     this.setState({ workflowMinting: true });
     try {
-      const { data } = await axios.post<{ url?: string; path?: string }>(
-        endpoint,
-        value,
-        headers ? { headers } : undefined,
-      );
+      const request =
+        kind === "signed_url"
+          ? axios.post<{ url?: string; path?: string }>(
+              `./api/charts/signed-url?${qs}`,
+              value,
+              headers ? { headers } : undefined,
+            )
+          : fixedId
+            ? axios.put<{ url?: string; path?: string }>(
+                `./api/charts/short-links/${encodeURIComponent(fixedId)}?${qs}`,
+                value,
+                headers ? { headers } : undefined,
+              )
+            : axios.post<{ url?: string; path?: string }>(
+                `./api/charts/short-links?${qs}`,
+                value,
+                headers ? { headers } : undefined,
+              );
+      const { data } = await request;
       const resolved =
         data.url && /^https?:\/\//i.test(data.url)
           ? data.url
@@ -2352,6 +2493,8 @@ class App extends Component<any, AppState> {
       workflowOpen,
       workflowTab,
       proKey,
+      workflowShortLinkId,
+      workflowWatermarkText,
       format,
       scale,
       workflowMintedUrl,
@@ -2372,10 +2515,33 @@ class App extends Component<any, AppState> {
     };
     const payloadPretty = JSON.stringify(activePayload, null, 2);
     const payloadCompact = JSON.stringify(activePayload);
-    const scaleQuery =
-      format !== "svg" && format !== "pdf" ? `?scale=${scale}` : "";
-    const slScaleParam =
-      format !== "svg" && format !== "pdf" ? `&scale=${scale}` : "";
+    const fixedId = workflowShortLinkId.trim();
+    const wmText = workflowWatermarkText.trim();
+    const directQueryParts: string[] = [];
+    if (format !== "svg" && format !== "pdf") {
+      directQueryParts.push(`scale=${scale}`);
+    }
+    if (wmText) {
+      directQueryParts.push(`watermark_text=${encodeURIComponent(wmText)}`);
+    }
+    const scaleQuery = directQueryParts.length
+      ? `?${directQueryParts.join("&")}`
+      : "";
+    const slQueryParts = [`format=${format}`];
+    if (format !== "svg" && format !== "pdf") {
+      slQueryParts.push(`scale=${scale}`);
+    }
+    if (wmText) {
+      slQueryParts.push(`watermark_text=${encodeURIComponent(wmText)}`);
+    }
+    const slQuery = slQueryParts.join("&");
+    const shortLinkMethod = fixedId ? "PUT" : "POST";
+    const shortLinkEndpoint = fixedId
+      ? `${origin}/api/charts/short-links/${encodeURIComponent(fixedId)}?${slQuery}`
+      : `${origin}/api/charts/short-links?${slQuery}`;
+    const shortLinkCurlComment = fixedId
+      ? `# Upsert fixed /s/${fixedId} short link`
+      : "# Persistent /s/{id} short link";
     const trimmedKey = proKey.trim();
     const authHeaderLine = trimmedKey
       ? `  -H 'Authorization: Bearer ${trimmedKey}' \\\n`
@@ -2386,8 +2552,8 @@ class App extends Component<any, AppState> {
       `  -H 'Content-Type: application/json' \\\n` +
       authHeaderLine +
       `  -d '${payloadCompact.replace(/'/g, "'\\''")}' -o chart.${format}\n\n` +
-      `# Persistent /s/{id} short link\n` +
-      `curl -sX POST '${origin}/api/charts/short-links?format=${format}${slScaleParam}' \\\n` +
+      `${shortLinkCurlComment}\n` +
+      `curl -sX ${shortLinkMethod} '${shortLinkEndpoint}' \\\n` +
       `  -H 'Content-Type: application/json' \\\n` +
       authHeaderLine +
       `  -d '${payloadCompact.replace(/'/g, "'\\''")}'`;
@@ -2399,8 +2565,8 @@ class App extends Component<any, AppState> {
         type: "n8n-nodes-base.httpRequest",
         typeVersion: 4.2,
         parameters: {
-          method: "POST",
-          url: `${origin}/api/charts/short-links?format=${format}${slScaleParam}`,
+          method: shortLinkMethod,
+          url: shortLinkEndpoint,
           sendHeaders: Boolean(trimmedKey),
           headerParameters: trimmedKey
             ? {
@@ -2424,9 +2590,12 @@ class App extends Component<any, AppState> {
     const cardFmt = format === "pdf" ? "png" : format;
     const cardScale =
       cardFmt !== "svg" && cardFmt !== "pdf" ? `&scale=${scale}` : "";
+    const cardWm = wmText
+      ? `&watermark_text=${encodeURIComponent(wmText)}`
+      : "";
     const chartUrl =
       workflowMintedUrl ||
-      `${origin}/api/charts?format=${cardFmt}${cardScale}&opts=${encodeURIComponent(payloadCompact)}`;
+      `${origin}/api/charts?format=${cardFmt}${cardScale}${cardWm}&opts=${encodeURIComponent(payloadCompact)}`;
     const cardTitle =
       typeof activePayload.title_text === "string" &&
       activePayload.title_text.trim()
@@ -2513,7 +2682,9 @@ class App extends Component<any, AppState> {
               loading={workflowMinting}
               onClick={() => void this.mintWorkflowUrl("short_link")}
             >
-              {this.t("workflowMintShortLink")}
+              {fixedId
+                ? this.t("workflowUpsertShortLink")
+                : this.t("workflowMintShortLink")}
             </Button>
             <Button
               size="small"
@@ -2522,6 +2693,38 @@ class App extends Component<any, AppState> {
             >
               {this.t("workflowMintSignedUrl")}
             </Button>
+          </div>
+          <div className="workflow-options-row">
+            <div className="workflow-option-field">
+              <div className="workflow-option-label">
+                {this.t("workflowFixedIdLabel")}
+              </div>
+              <Input
+                size="small"
+                value={workflowShortLinkId}
+                maxLength={64}
+                onChange={(e) =>
+                  this.setState({ workflowShortLinkId: e.target.value })
+                }
+                placeholder={this.t("workflowFixedIdPlaceholder")}
+                allowClear
+              />
+            </div>
+            <div className="workflow-option-field">
+              <div className="workflow-option-label">
+                {this.t("workflowWatermarkLabel")}
+              </div>
+              <Input
+                size="small"
+                value={workflowWatermarkText}
+                maxLength={64}
+                onChange={(e) =>
+                  this.setState({ workflowWatermarkText: e.target.value })
+                }
+                placeholder={this.t("workflowWatermarkPlaceholder")}
+                allowClear
+              />
+            </div>
           </div>
           <p className="workflow-hint">{this.t("workflowProKeyHint")}</p>
         </section>
@@ -2676,7 +2879,11 @@ class App extends Component<any, AppState> {
         onCancel={this.closeSourceModal}
         width={680}
         footer={[
-          <Button key="sample" onClick={this.loadSourceSample} disabled={!selected}>
+          <Button
+            key="sample"
+            onClick={this.loadSourceSample}
+            disabled={!selected}
+          >
             {this.t("loadSample")}
           </Button>,
           <Button key="cancel" onClick={this.closeSourceModal}>
@@ -2699,7 +2906,9 @@ class App extends Component<any, AppState> {
             style={{ width: "100%" }}
             value={sourceFormatSlug}
             options={selectOptions}
-            onChange={(nextSlug) => this.setState({ sourceFormatSlug: nextSlug })}
+            onChange={(nextSlug) =>
+              this.setState({ sourceFormatSlug: nextSlug })
+            }
           />
           {selected?.description && (
             <p className="mcp-note" style={{ marginTop: 6, marginBottom: 0 }}>
@@ -2747,9 +2956,7 @@ class App extends Component<any, AppState> {
       const blob = await res.blob();
       const type = blob.type || `image/${format}`;
       if (typeof ClipboardItem !== "undefined" && navigator.clipboard.write) {
-        await navigator.clipboard.write([
-          new ClipboardItem({ [type]: blob }),
-        ]);
+        await navigator.clipboard.write([new ClipboardItem({ [type]: blob })]);
         message.success(this.t("imageCopied"));
       } else {
         message.info(this.t("copyImageUnsupported"));
@@ -3025,20 +3232,18 @@ class App extends Component<any, AppState> {
       mcpOpen: false,
       galleryCategory: nextCat,
     });
-    this.syncUrlHash(
-      formatHashRoute({ kind: "gallery", category: nextCat }),
-      { clearShortParam: true },
-    );
+    this.syncUrlHash(formatHashRoute({ kind: "gallery", category: nextCat }), {
+      clearShortParam: true,
+    });
   };
 
   selectGalleryCategory = (category: string) => {
     const nextCat = this.resolveGalleryCategory(category);
     this.setState({ galleryCategory: nextCat });
     this.persistPrefs({ galleryCategory: nextCat });
-    this.syncUrlHash(
-      formatHashRoute({ kind: "gallery", category: nextCat }),
-      { clearShortParam: true },
-    );
+    this.syncUrlHash(formatHashRoute({ kind: "gallery", category: nextCat }), {
+      clearShortParam: true,
+    });
   };
 
   openMcpModal = () => {
@@ -3261,9 +3466,11 @@ class App extends Component<any, AppState> {
 
     const allRegularCats = this.displayCategories(false);
     const featuredCategory = sidebarCategories.find((c) => c.isFeatured);
-    const galleryFilterTabs: Array<{ key: string; title: string; count: number }> = [
-      { key: "all", title: t("categoryAll"), count: totalCount },
-    ];
+    const galleryFilterTabs: Array<{
+      key: string;
+      title: string;
+      count: number;
+    }> = [{ key: "all", title: t("categoryAll"), count: totalCount }];
     if (!galleryQuery.trim() && featuredCategory) {
       galleryFilterTabs.push({
         key: "featured",
@@ -3423,7 +3630,9 @@ class App extends Component<any, AppState> {
                 <Button
                   type="text"
                   className="topbar-icon-btn"
-                  aria-label={t(dark ? "themeLightTooltip" : "themeDarkTooltip")}
+                  aria-label={t(
+                    dark ? "themeLightTooltip" : "themeDarkTooltip",
+                  )}
                   onClick={this.toggleUiTheme}
                 >
                   <ThemeIcon uiTheme={uiTheme} />
@@ -3466,7 +3675,9 @@ class App extends Component<any, AppState> {
           </nav>
 
           {/* ---------- Workbench View (kept mounted so Monaco preserves state) ---------- */}
-          <div className={`workbench-frame${galleryExpanded ? " is-hidden" : ""}`}>
+          <div
+            className={`workbench-frame${galleryExpanded ? " is-hidden" : ""}`}
+          >
             {mobileNavOpen && (
               <div
                 className="sidebar-backdrop"
@@ -3573,7 +3784,9 @@ class App extends Component<any, AppState> {
 
                   <Select
                     style={{ width: 120 }}
-                    prefix={<span className="select-prefix">{t("format")}</span>}
+                    prefix={
+                      <span className="select-prefix">{t("format")}</span>
+                    }
                     options={formatOptions}
                     value={format}
                     popupMatchSelectWidth={false}
@@ -3739,7 +3952,9 @@ class App extends Component<any, AppState> {
                                 });
                               }}
                             />
-                            <span className="switch-label">{t("simpleOn")}</span>
+                            <span className="switch-label">
+                              {t("simpleOn")}
+                            </span>
                           </span>
                         </Tooltip>
                       )}
@@ -3827,7 +4042,9 @@ class App extends Component<any, AppState> {
 
                     <div className="preview-actions">
                       <Tooltip
-                        title={t(previewFit ? "actualSizeTooltip" : "fitTooltip")}
+                        title={t(
+                          previewFit ? "actualSizeTooltip" : "fitTooltip",
+                        )}
                       >
                         <Button
                           size="small"
@@ -3900,8 +4117,8 @@ class App extends Component<any, AppState> {
                             </>
                           ) : (
                             <>
-                              Pick an example from the sidebar, or edit the options.
-                              Changes render after 0.5s, or press{" "}
+                              Pick an example from the sidebar, or edit the
+                              options. Changes render after 0.5s, or press{" "}
                               <kbd className="kbd num">{runShortcut}</kbd>.
                             </>
                           )}
@@ -3994,7 +4211,9 @@ class App extends Component<any, AppState> {
 
                     <Select
                       style={{ width: 146 }}
-                      prefix={<span className="select-prefix">{t("theme")}</span>}
+                      prefix={
+                        <span className="select-prefix">{t("theme")}</span>
+                      }
                       options={themeOptions}
                       value={this.state.theme}
                       popupMatchSelectWidth={false}
@@ -4038,12 +4257,16 @@ class App extends Component<any, AppState> {
                     </div>
                   )}
                   {examplesLoaded && gallerySections.length === 0 && (
-                    <div className="gallery-empty-state">{t("galleryEmpty")}</div>
+                    <div className="gallery-empty-state">
+                      {t("galleryEmpty")}
+                    </div>
                   )}
                   {gallerySections.map((section) => (
                     <section className="gallery-section" key={section.key}>
                       <div className="gallery-section-head">
-                        <h2 className="gallery-section-title">{section.title}</h2>
+                        <h2 className="gallery-section-title">
+                          {section.title}
+                        </h2>
                         <span className="gallery-section-count num">
                           {section.items.length}
                         </span>

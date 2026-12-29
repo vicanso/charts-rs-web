@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use crate::config::RedisConfig;
-use crate::short_link::{ShortLinkRecord, ShortLinkStore, StoreFuture};
+use crate::short_link::{ShortLinkRecord, ShortLinkStore, StoreFuture, UpsertOutcome};
 
 #[derive(Clone)]
 enum RedisConn {
@@ -125,7 +125,57 @@ impl RedisStore {
             }
         }
     }
+
+    async fn query_eval_ints(&self, cmd: &redis::Cmd) -> Result<Vec<i64>, String> {
+        match &self.conn {
+            RedisConn::Single(conn) => {
+                let mut c = conn.clone();
+                cmd.query_async(&mut c)
+                    .await
+                    .map_err(|e| format!("Redis short-link EVAL failed: {e}"))
+            }
+            RedisConn::Cluster(conn) => {
+                let mut c = conn.clone();
+                cmd.query_async(&mut c)
+                    .await
+                    .map_err(|e| format!("Redis cluster short-link EVAL failed: {e}"))
+            }
+        }
+    }
 }
+
+const REDIS_UPSERT_SCRIPT: &str = r#"
+local cur = redis.call('GET', KEYS[1])
+local ttl = tonumber(ARGV[3])
+local function write_val(v)
+  if ttl and ttl > 0 then
+    redis.call('SET', KEYS[1], v, 'EX', ttl)
+  else
+    redis.call('SET', KEYS[1], v)
+  end
+end
+if not cur then
+  write_val(ARGV[4])
+  return {1, 1}
+end
+local ok, old = pcall(cjson.decode, cur)
+if ok and type(old) == 'table' then
+  local exp = tonumber(old.expires_at)
+  if exp and exp <= tonumber(ARGV[2]) then
+    write_val(ARGV[4])
+    return {1, 1}
+  end
+  if type(old.owner_key_id) ~= 'string' or old.owner_key_id ~= ARGV[1] then
+    return {0, 0}
+  end
+  local rev = (tonumber(old.revision) or 1) + 1
+  if rev < 2 then rev = 2 end
+  local updated = string.gsub(ARGV[4], '^%{"revision":1,', '{"revision":' .. rev .. ',', 1)
+  write_val(updated)
+  return {2, rev}
+end
+return {0, 0}
+"#;
 
 impl ShortLinkStore for RedisStore {
     fn backend_name(&self) -> &'static str {
@@ -157,6 +207,47 @@ impl ShortLinkStore for RedisStore {
             }
             let reply = self.query_set_nx(&cmd).await?;
             Ok(reply.is_some())
+        })
+    }
+
+    fn upsert<'a>(
+        &'a self,
+        id: &'a str,
+        record: &'a ShortLinkRecord,
+        owner_key_id: &'a str,
+        ttl: Option<Duration>,
+    ) -> StoreFuture<'a, Result<UpsertOutcome, String>> {
+        Box::pin(async move {
+            let key = self.prefixed_key(id);
+            let mut normalized = record.clone();
+            normalized.revision = 1;
+            normalized.is_fixed = true;
+            normalized.owner_key_id = Some(owner_key_id.to_string());
+            let payload = serde_json::to_string(&normalized)
+                .map_err(|e| format!("failed to serialize short-link record: {e}"))?;
+            debug_assert!(payload.starts_with("{\"revision\":1,"));
+            let now_secs = jiff::Timestamp::now().as_second();
+            let ttl_secs = ttl.map(|d| d.as_secs().max(1)).unwrap_or(0);
+
+            let mut cmd = redis::cmd("EVAL");
+            cmd.arg(REDIS_UPSERT_SCRIPT)
+                .arg(1)
+                .arg(&key)
+                .arg(owner_key_id)
+                .arg(now_secs)
+                .arg(ttl_secs)
+                .arg(payload);
+            let reply = self.query_eval_ints(&cmd).await?;
+            match reply.as_slice() {
+                [1, rev] => Ok(UpsertOutcome::Created {
+                    revision: (*rev).max(1) as u64,
+                }),
+                [2, rev] => Ok(UpsertOutcome::Updated {
+                    revision: (*rev).max(2) as u64,
+                }),
+                [0, _] => Ok(UpsertOutcome::Forbidden),
+                other => Err(format!("unexpected Redis upsert reply: {other:?}")),
+            }
         })
     }
 
@@ -345,6 +436,107 @@ mod tests {
                 .insert("ttl1234567", &rec2, Some(Duration::from_secs(30)))
                 .await
                 .unwrap()
+        );
+
+        // Fixed short-link upsert: create, same-owner update (preserving empty JSON arrays), wrong-owner forbid, expired takeover.
+        let fixed_rec1 = ShortLinkRecord {
+            revision: 1,
+            format: "png".to_string(),
+            scale: 2.0,
+            options: json!({"type": "bar", "x_axis_data": [], "series_list": []}),
+            created_at: now,
+            expires_at: Some(now + 60),
+            watermarked: true,
+            watermark_text: Some("BrandA".to_string()),
+            owner_key_id: Some("pk_a".to_string()),
+            expose_meta: false,
+            require_read_sig: false,
+            is_fixed: true,
+        };
+        assert_eq!(
+            store
+                .upsert(
+                    "daily-kpi",
+                    &fixed_rec1,
+                    "pk_a",
+                    Some(Duration::from_secs(60))
+                )
+                .await
+                .unwrap(),
+            UpsertOutcome::Created { revision: 1 }
+        );
+        let fixed_rec2 = ShortLinkRecord {
+            format: "svg".to_string(),
+            scale: 1.0,
+            options: json!({"type": "line", "empty_arr": []}),
+            ..fixed_rec1.clone()
+        };
+        assert_eq!(
+            store
+                .upsert(
+                    "daily-kpi",
+                    &fixed_rec2,
+                    "pk_a",
+                    Some(Duration::from_secs(60))
+                )
+                .await
+                .unwrap(),
+            UpsertOutcome::Updated { revision: 2 }
+        );
+        let loaded_fixed = store.get("daily-kpi").await.unwrap().expect("fixed link");
+        assert_eq!(loaded_fixed.revision, 2);
+        assert!(loaded_fixed.is_fixed);
+        assert_eq!(loaded_fixed.options["empty_arr"], json!([]));
+        assert_eq!(loaded_fixed.watermark_text.as_deref(), Some("BrandA"));
+
+        assert_eq!(
+            store
+                .upsert(
+                    "daily-kpi",
+                    &fixed_rec2,
+                    "pk_b",
+                    Some(Duration::from_secs(60))
+                )
+                .await
+                .unwrap(),
+            UpsertOutcome::Forbidden
+        );
+        assert_eq!(
+            store
+                .upsert(
+                    "abc1234567",
+                    &fixed_rec2,
+                    "pk_b",
+                    Some(Duration::from_secs(60))
+                )
+                .await
+                .unwrap(),
+            UpsertOutcome::Forbidden
+        );
+
+        let exp_fixed = ShortLinkRecord {
+            expires_at: Some(now + 1),
+            ..fixed_rec1.clone()
+        };
+        assert_eq!(
+            store
+                .upsert("exp-kpi", &exp_fixed, "pk_a", Some(Duration::from_secs(1)))
+                .await
+                .unwrap(),
+            UpsertOutcome::Created { revision: 1 }
+        );
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert_eq!(
+            store
+                .upsert(
+                    "exp-kpi",
+                    &fixed_rec2,
+                    "pk_b",
+                    Some(Duration::from_secs(30))
+                )
+                .await
+                .unwrap(),
+            UpsertOutcome::Created { revision: 1 }
         );
     }
 }

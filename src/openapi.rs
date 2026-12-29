@@ -31,7 +31,7 @@ pub fn build_openapi_spec(server_url: &str) -> Value {
                     "type": "http",
                     "scheme": "bearer",
                     "bearerFormat": "Pro Key",
-                    "description": "Optional Pro Key (`ck_pro_...`) to omit Free `vicanso` watermark badges, unlock 90d short links, and mint Signed URLs."
+                    "description": "Optional Pro Key (`ck_pro_...`) to omit Free `vicanso` watermark badges, unlock 90d short links, create/update fixed short links (`PUT /api/charts/short-links/{id}`), customize white-label `watermark_text`/`footer_text`, and mint Signed URLs."
                 }
             },
             "schemas": {
@@ -66,6 +66,11 @@ pub fn build_openapi_spec(server_url: &str) -> Value {
                         "source": {
                             "type": "string",
                             "description": "Diagram or source format text when `type` is a diagram DSL or source transpiler."
+                        },
+                        "watermark_text": {
+                            "type": "string",
+                            "maxLength": 64,
+                            "description": "Optional white-label corner badge text (max 64 single-line chars; requires Pro Key when server watermark is enabled)."
                         }
                     },
                     "additionalProperties": true
@@ -82,8 +87,12 @@ pub fn build_openapi_spec(server_url: &str) -> Value {
                         "expires_at": { "type": ["integer", "null"] },
                         "applied_fixes": { "type": "integer" },
                         "watermarked": { "type": "boolean" },
+                        "watermark_text": { "type": ["string", "null"] },
                         "expose_meta": { "type": "boolean" },
-                        "signed_read": { "type": "boolean" }
+                        "signed_read": { "type": "boolean" },
+                        "revision": { "type": "integer" },
+                        "is_fixed": { "type": "boolean" },
+                        "updated": { "type": ["boolean", "null"] }
                     }
                 },
                 "SignedUrlResponse": {
@@ -93,7 +102,8 @@ pub fn build_openapi_spec(server_url: &str) -> Value {
                         "path": { "type": "string" },
                         "format": { "type": "string" },
                         "scale": { "type": "number" },
-                        "expires_at": { "type": "integer" }
+                        "expires_at": { "type": "integer" },
+                        "watermark_text": { "type": ["string", "null"] }
                     }
                 },
                 "ReportRenderRequest": {
@@ -120,9 +130,24 @@ pub fn build_openapi_spec(server_url: &str) -> Value {
                             "enum": ["binary", "short_link"],
                             "default": "binary"
                         },
+                        "short_link_id": {
+                            "type": "string",
+                            "pattern": "^[A-Za-z0-9_-]{4,64}$",
+                            "description": "Fixed short-link ID (Pro Key required) to idempotently create or update `/s/{id}` in place."
+                        },
                         "ttl": { "type": "integer", "minimum": 1 },
                         "signed_read": { "type": "boolean" },
-                        "expose_meta": { "type": "boolean" }
+                        "expose_meta": { "type": "boolean" },
+                        "watermark_text": {
+                            "type": "string",
+                            "maxLength": 64,
+                            "description": "Optional white-label corner badge text (max 64 single-line chars; requires Pro Key when server watermark is enabled)."
+                        },
+                        "footer_text": {
+                            "type": "string",
+                            "maxLength": 64,
+                            "description": "Optional white-label report footer text (max 64 single-line chars; requires Pro Key when server watermark is enabled)."
+                        }
                     }
                 },
                 "TemplateRenderRequest": {
@@ -153,9 +178,22 @@ pub fn build_openapi_spec(server_url: &str) -> Value {
                             "enum": ["binary", "short_link"],
                             "default": "binary"
                         },
+                        "short_link_id": {
+                            "type": "string",
+                            "pattern": "^[A-Za-z0-9_-]{4,64}$",
+                            "description": "Fixed short-link ID (Pro Key required) to idempotently create or update `/s/{id}` in place."
+                        },
                         "ttl": { "type": "integer", "minimum": 1 },
                         "signed_read": { "type": "boolean" },
-                        "expose_meta": { "type": "boolean" }
+                        "expose_meta": { "type": "boolean" },
+                        "watermark_text": {
+                            "type": "string",
+                            "maxLength": 64
+                        },
+                        "footer_text": {
+                            "type": "string",
+                            "maxLength": 64
+                        }
                     }
                 },
                 "PresetListResponse": {
@@ -197,6 +235,12 @@ pub fn build_openapi_spec(server_url: &str) -> Value {
                             "in": "query",
                             "required": false,
                             "schema": { "type": "boolean", "default": true }
+                        },
+                        {
+                            "name": "watermark_text",
+                            "in": "query",
+                            "required": false,
+                            "schema": { "type": "string", "maxLength": 64 }
                         }
                     ],
                     "requestBody": {
@@ -259,6 +303,16 @@ pub fn build_openapi_spec(server_url: &str) -> Value {
                             "name": "repair",
                             "in": "query",
                             "schema": { "type": "boolean", "default": true }
+                        },
+                        {
+                            "name": "watermark_text",
+                            "in": "query",
+                            "schema": { "type": "string", "maxLength": 64 }
+                        },
+                        {
+                            "name": "short_link_id",
+                            "in": "query",
+                            "schema": { "type": "string", "pattern": "^[A-Za-z0-9_-]{4,64}$" }
                         }
                     ],
                     "requestBody": {
@@ -278,6 +332,98 @@ pub fn build_openapi_spec(server_url: &str) -> Value {
                                 }
                             }
                         }
+                    }
+                }
+            },
+            "/api/charts/short-links/{id}": {
+                "get": {
+                    "operationId": "getShortLinkMeta",
+                    "summary": "Retrieve stored short link metadata and chart options",
+                    "parameters": [
+                        {
+                            "name": "id",
+                            "in": "path",
+                            "required": true,
+                            "schema": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" }
+                        }
+                    ],
+                    "responses": {
+                        "200": { "description": "Stored short link metadata and options" },
+                        "403": { "description": "Metadata is private to the owning Pro Key" },
+                        "404": { "description": "Short link not found or expired" }
+                    }
+                },
+                "put": {
+                    "operationId": "upsertShortLink",
+                    "summary": "Create or update a fixed short link in place (Pro Key required)",
+                    "description": "Idempotently creates `/s/{id}` or updates an active short link owned by the same Pro Key, incrementing `revision`, refreshing TTL, busting ETag, and serving `Cache-Control: public, max-age=60, must-revalidate`.",
+                    "security": [{ "BearerAuth": [] }],
+                    "parameters": [
+                        {
+                            "name": "id",
+                            "in": "path",
+                            "required": true,
+                            "schema": { "type": "string", "pattern": "^[A-Za-z0-9_-]{4,64}$" }
+                        },
+                        {
+                            "name": "format",
+                            "in": "query",
+                            "schema": {
+                                "type": "string",
+                                "enum": ["svg", "png", "pdf", "webp", "jpeg", "avif"],
+                                "default": "svg"
+                            }
+                        },
+                        {
+                            "name": "scale",
+                            "in": "query",
+                            "schema": { "type": "number", "minimum": 1, "maximum": 4 }
+                        },
+                        {
+                            "name": "ttl",
+                            "in": "query",
+                            "schema": { "type": "integer", "minimum": 1 }
+                        },
+                        {
+                            "name": "signed_read",
+                            "in": "query",
+                            "schema": { "type": "boolean", "default": false }
+                        },
+                        {
+                            "name": "expose_meta",
+                            "in": "query",
+                            "schema": { "type": "boolean", "default": false }
+                        },
+                        {
+                            "name": "repair",
+                            "in": "query",
+                            "schema": { "type": "boolean", "default": true }
+                        },
+                        {
+                            "name": "watermark_text",
+                            "in": "query",
+                            "schema": { "type": "string", "maxLength": 64 }
+                        }
+                    ],
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": { "$ref": "#/components/schemas/ChartRenderRequest" }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Created or updated fixed short link",
+                            "content": {
+                                "application/json": {
+                                    "schema": { "$ref": "#/components/schemas/ShortLinkResponse" }
+                                }
+                            }
+                        },
+                        "401": { "description": "Valid Pro Key required" },
+                        "403": { "description": "Short link owned by another key or anonymous" }
                     }
                 }
             },
@@ -306,6 +452,11 @@ pub fn build_openapi_spec(server_url: &str) -> Value {
                             "name": "ttl",
                             "in": "query",
                             "schema": { "type": "integer", "minimum": 1, "default": 86400 }
+                        },
+                        {
+                            "name": "watermark_text",
+                            "in": "query",
+                            "schema": { "type": "string", "maxLength": 64 }
                         }
                     ],
                     "requestBody": {
@@ -441,6 +592,14 @@ mod tests {
         assert_eq!(
             paths["/api/charts/short-links"]["post"]["operationId"],
             "createShortLink"
+        );
+        assert_eq!(
+            paths["/api/charts/short-links/{id}"]["get"]["operationId"],
+            "getShortLinkMeta"
+        );
+        assert_eq!(
+            paths["/api/charts/short-links/{id}"]["put"]["operationId"],
+            "upsertShortLink"
         );
         assert_eq!(
             paths["/api/charts/signed-url"]["post"]["operationId"],

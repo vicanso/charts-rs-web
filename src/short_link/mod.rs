@@ -20,11 +20,20 @@ pub mod redis_store;
 pub mod sqlx_store;
 
 pub const NANOID_LENGTH: usize = 10;
+pub const MIN_CUSTOM_ID_LEN: usize = 4;
+pub const MAX_CUSTOM_ID_LEN: usize = 64;
 pub const MAX_ID_ALLOCATION_ATTEMPTS: usize = 5;
 const NANOID_ALPHABET: &[u8; 64] =
     b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_-";
 
 pub type StoreFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpsertOutcome {
+    Created { revision: u64 },
+    Updated { revision: u64 },
+    Forbidden,
+}
 
 /// Pluggable asynchronous storage abstraction for chart short links.
 pub trait ShortLinkStore: Send + Sync {
@@ -45,6 +54,15 @@ pub trait ShortLinkStore: Send + Sync {
         record: &'a ShortLinkRecord,
         ttl: Option<Duration>,
     ) -> StoreFuture<'a, Result<bool, String>>;
+
+    /// Atomically create a fixed short link or update an active record owned by `owner_key_id`.
+    fn upsert<'a>(
+        &'a self,
+        id: &'a str,
+        record: &'a ShortLinkRecord,
+        owner_key_id: &'a str,
+        ttl: Option<Duration>,
+    ) -> StoreFuture<'a, Result<UpsertOutcome, String>>;
 
     fn get<'a>(&'a self, id: &'a str) -> StoreFuture<'a, Result<Option<ShortLinkRecord>, String>>;
 
@@ -238,6 +256,92 @@ impl ShortLinkStore for MemoryStore {
         })
     }
 
+    fn upsert<'a>(
+        &'a self,
+        id: &'a str,
+        record: &'a ShortLinkRecord,
+        owner_key_id: &'a str,
+        ttl: Option<Duration>,
+    ) -> StoreFuture<'a, Result<UpsertOutcome, String>> {
+        Box::pin(async move {
+            let mut map = self
+                .entries
+                .write()
+                .map_err(|_| "memory store lock poisoned".to_string())?;
+            let now = Instant::now();
+            let now_secs = Timestamp::now().as_second();
+
+            let active_owner_match = if let Some(existing) = map.get(id) {
+                let is_active = existing.expires_at.is_none_or(|exp| exp > now)
+                    && existing.record.expires_at.is_none_or(|exp| exp > now_secs);
+                if is_active {
+                    let owner_ok = existing
+                        .record
+                        .owner_key_id
+                        .as_deref()
+                        .is_some_and(|owner| {
+                            crate::pro_key::constant_time_eq(
+                                owner.as_bytes(),
+                                owner_key_id.as_bytes(),
+                            )
+                        });
+                    if !owner_ok {
+                        return Ok(UpsertOutcome::Forbidden);
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            let expires_at = ttl.map(|d| now.checked_add(d).unwrap_or(now));
+            if active_owner_match {
+                let entry = map.get_mut(id).expect("checked active entry");
+                let revision = entry.record.revision.saturating_add(1).max(2);
+                let mut updated = record.clone();
+                updated.revision = revision;
+                updated.is_fixed = true;
+                updated.owner_key_id = Some(owner_key_id.to_string());
+                *entry = MemoryEntry {
+                    record: Arc::new(updated),
+                    expires_at,
+                };
+                return Ok(UpsertOutcome::Updated { revision });
+            }
+
+            map.remove(id);
+            if map.len() >= self.max_entries {
+                map.retain(|_, entry| {
+                    entry.expires_at.is_none_or(|exp| exp > now)
+                        && entry.record.expires_at.is_none_or(|exp| exp > now_secs)
+                });
+                if map.len() >= self.max_entries
+                    && let Some(evict_key) = map
+                        .iter()
+                        .min_by_key(|(_, entry)| (entry.expires_at.is_none(), entry.expires_at))
+                        .map(|(k, _)| k.clone())
+                {
+                    map.remove(&evict_key);
+                }
+            }
+
+            let mut created = record.clone();
+            created.revision = 1;
+            created.is_fixed = true;
+            created.owner_key_id = Some(owner_key_id.to_string());
+            map.insert(
+                id.to_string(),
+                MemoryEntry {
+                    record: Arc::new(created),
+                    expires_at,
+                },
+            );
+            Ok(UpsertOutcome::Created { revision: 1 })
+        })
+    }
+
     fn get<'a>(&'a self, id: &'a str) -> StoreFuture<'a, Result<Option<ShortLinkRecord>, String>> {
         Box::pin(async move { Ok(self.get_arc(id).await?.map(|arc| (*arc).clone())) })
     }
@@ -309,12 +413,24 @@ pub fn is_valid_id(id: &str) -> bool {
     (1..=64).contains(&id.len()) && id.as_bytes().iter().all(|b| NANOID_ALPHABET.contains(b))
 }
 
+pub fn is_valid_custom_id(id: &str) -> bool {
+    (MIN_CUSTOM_ID_LEN..=MAX_CUSTOM_ID_LEN).contains(&id.len())
+        && id.as_bytes().iter().all(|b| NANOID_ALPHABET.contains(b))
+}
+
 fn default_expose_meta() -> bool {
     true
 }
 
+fn default_revision() -> u64 {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ShortLinkRecord {
+    // Keep `revision` first so serialized JSON always starts with `{"revision":1,...}` for Redis Lua.
+    #[serde(default = "default_revision")]
+    pub revision: u64,
     pub format: String,
     pub scale: f32,
     pub options: Value,
@@ -323,26 +439,33 @@ pub struct ShortLinkRecord {
     pub expires_at: Option<i64>,
     #[serde(default)]
     pub watermarked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watermark_text: Option<String>,
     #[serde(default)]
     pub owner_key_id: Option<String>,
     #[serde(default = "default_expose_meta")]
     pub expose_meta: bool,
     #[serde(default)]
     pub require_read_sig: bool,
+    #[serde(default)]
+    pub is_fixed: bool,
 }
 
 impl Default for ShortLinkRecord {
     fn default() -> Self {
         Self {
+            revision: 1,
             format: "svg".to_string(),
             scale: 1.0,
             options: Value::Null,
             created_at: 0,
             expires_at: None,
             watermarked: false,
+            watermark_text: None,
             owner_key_id: None,
             expose_meta: true,
             require_read_sig: false,
+            is_fixed: false,
         }
     }
 }
@@ -352,6 +475,7 @@ pub struct CreateShortLinkOptions {
     pub ttl: Option<u64>,
     pub tier: AuthTier,
     pub watermarked: bool,
+    pub watermark_text: Option<String>,
     pub expose_meta: Option<bool>,
     pub require_read_sig: bool,
 }
@@ -375,8 +499,12 @@ pub struct CreatedShortLink {
     pub created_at: i64,
     pub expires_at: Option<i64>,
     pub watermarked: bool,
+    pub watermark_text: Option<String>,
     pub expose_meta: bool,
     pub require_read_sig: bool,
+    pub revision: u64,
+    pub is_fixed: bool,
+    pub updated: Option<bool>,
 }
 
 pub struct ShortLinkService {
@@ -506,16 +634,20 @@ impl ShortLinkService {
             created_at.saturating_add(i64::try_from(effective_ttl).unwrap_or(i64::MAX / 2));
         let owner_key_id = opts.owner_key_id();
         let expose_meta = opts.expose_meta.unwrap_or(!opts.tier.is_pro());
+        let watermarked = opts.watermarked || opts.watermark_text.is_some();
         let record = ShortLinkRecord {
+            revision: 1,
             format: format.to_string(),
             scale,
             options,
             created_at,
             expires_at: Some(expires_at),
-            watermarked: opts.watermarked,
+            watermarked,
+            watermark_text: opts.watermark_text,
             owner_key_id,
             expose_meta,
             require_read_sig: opts.require_read_sig,
+            is_fixed: false,
         };
         let store_ttl = if self.store.supports_ttl() {
             Some(Duration::from_secs(effective_ttl))
@@ -554,8 +686,106 @@ impl ShortLinkService {
             created_at,
             expires_at: Some(expires_at),
             watermarked: record.watermarked,
+            watermark_text: record.watermark_text,
             expose_meta: record.expose_meta,
             require_read_sig: record.require_read_sig,
+            revision: 1,
+            is_fixed: false,
+            updated: None,
+        })
+    }
+
+    pub async fn upsert_with_options(
+        &self,
+        raw_id: &str,
+        format: &str,
+        scale: f32,
+        options: Value,
+        opts: CreateShortLinkOptions,
+    ) -> HttpResult<CreatedShortLink> {
+        let AuthTier::Pro { key_id } = &opts.tier else {
+            return Err(HttpError {
+                message: "valid Pro Key required to create or update fixed short links".to_string(),
+                category: "auth".to_string(),
+                code: "pro_key_required".to_string(),
+                status: 401,
+                extra: None,
+            });
+        };
+        let id = raw_id.trim();
+        if !is_valid_custom_id(id) {
+            return Err(HttpError {
+                message: format!(
+                    "short_link_id must be {MIN_CUSTOM_ID_LEN}..={MAX_CUSTOM_ID_LEN} characters of ASCII letters, digits, '_', or '-'"
+                ),
+                category: "short_link".to_string(),
+                code: "invalid_short_link_id".to_string(),
+                status: 400,
+                extra: None,
+            });
+        }
+        let effective_ttl = self.resolve_ttl_for_tier(&opts.tier, opts.ttl)?;
+        let created_at = Timestamp::now().as_second();
+        let expires_at =
+            created_at.saturating_add(i64::try_from(effective_ttl).unwrap_or(i64::MAX / 2));
+        let expose_meta = opts.expose_meta.unwrap_or(false);
+        let watermarked = opts.watermarked || opts.watermark_text.is_some();
+        let record = ShortLinkRecord {
+            revision: 1,
+            format: format.to_string(),
+            scale,
+            options,
+            created_at,
+            expires_at: Some(expires_at),
+            watermarked,
+            watermark_text: opts.watermark_text,
+            owner_key_id: Some(key_id.clone()),
+            expose_meta,
+            require_read_sig: opts.require_read_sig,
+            is_fixed: true,
+        };
+        let store_ttl = if self.store.supports_ttl() {
+            Some(Duration::from_secs(effective_ttl))
+        } else {
+            None
+        };
+
+        let outcome = self
+            .store
+            .upsert(id, &record, key_id, store_ttl)
+            .await
+            .map_err(|msg| HttpError::new_with_category(&msg, "short_link"))?;
+
+        let (revision, updated) = match outcome {
+            UpsertOutcome::Forbidden => {
+                return Err(HttpError {
+                    message: "short link is owned by another key or cannot be overwritten"
+                        .to_string(),
+                    category: "short_link".to_string(),
+                    code: "short_link_forbidden".to_string(),
+                    status: 403,
+                    extra: None,
+                });
+            }
+            UpsertOutcome::Created { revision } => (revision, false),
+            UpsertOutcome::Updated { revision } => (revision, true),
+        };
+
+        Ok(CreatedShortLink {
+            path: format!("/s/{id}"),
+            id: id.to_string(),
+            format: format.to_string(),
+            scale,
+            ttl: Some(effective_ttl),
+            created_at,
+            expires_at: Some(expires_at),
+            watermarked: record.watermarked,
+            watermark_text: record.watermark_text,
+            expose_meta: record.expose_meta,
+            require_read_sig: record.require_read_sig,
+            revision,
+            is_fixed: true,
+            updated: Some(updated),
         })
     }
 
@@ -962,6 +1192,16 @@ mod tests {
                 id: &'a str,
             ) -> StoreFuture<'a, Result<Option<ShortLinkRecord>, String>> {
                 self.inner.get(id)
+            }
+
+            fn upsert<'a>(
+                &'a self,
+                id: &'a str,
+                record: &'a ShortLinkRecord,
+                owner_key_id: &'a str,
+                ttl: Option<Duration>,
+            ) -> StoreFuture<'a, Result<UpsertOutcome, String>> {
+                self.inner.upsert(id, record, owner_key_id, ttl)
             }
         }
 

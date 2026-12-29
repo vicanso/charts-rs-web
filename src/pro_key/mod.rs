@@ -164,7 +164,32 @@ pub fn canonical_signed_url_message(
     )
 }
 
+/// Build the canonical string signed by stateless Signed URLs, supporting optional custom `watermark_text` (`v2`).
+pub fn canonical_signed_url_message_with_wm(
+    opts: &str,
+    format: &str,
+    scale: f32,
+    repair: bool,
+    exp: i64,
+    watermark_text: Option<&str>,
+) -> String {
+    let custom_wm = watermark_text.map(str::trim).filter(|s| !s.is_empty());
+    match custom_wm {
+        None => canonical_signed_url_message(opts, format, scale, repair, exp),
+        Some(wm) => format!(
+            "v2\n{}\n{}\n{}\n{}\n{}\n{}",
+            format.trim().to_ascii_lowercase(),
+            scale,
+            repair,
+            exp,
+            wm,
+            opts
+        ),
+    }
+}
+
 /// Compute hex-encoded HMAC-SHA256 signature for a stateless Signed URL.
+#[cfg(test)]
 pub fn sign_url_hmac(
     signing_secret: &str,
     opts: &str,
@@ -177,7 +202,23 @@ pub fn sign_url_hmac(
     hex::encode(hmac_sha256(signing_secret.as_bytes(), msg.as_bytes()))
 }
 
+/// Compute hex-encoded HMAC-SHA256 signature for a stateless Signed URL with optional custom `watermark_text`.
+pub fn sign_url_hmac_with_wm(
+    signing_secret: &str,
+    opts: &str,
+    format: &str,
+    scale: f32,
+    repair: bool,
+    exp: i64,
+    watermark_text: Option<&str>,
+) -> String {
+    let msg =
+        canonical_signed_url_message_with_wm(opts, format, scale, repair, exp, watermark_text);
+    hex::encode(hmac_sha256(signing_secret.as_bytes(), msg.as_bytes()))
+}
+
 /// Verify a stateless Signed URL hex signature in constant time.
+#[cfg(test)]
 pub fn verify_signed_url_hmac(
     signing_secret: &str,
     sig_hex: &str,
@@ -187,10 +228,35 @@ pub fn verify_signed_url_hmac(
     repair: bool,
     exp: i64,
 ) -> bool {
+    verify_signed_url_hmac_with_wm(
+        signing_secret,
+        sig_hex,
+        opts,
+        format,
+        scale,
+        repair,
+        exp,
+        None,
+    )
+}
+
+/// Verify a stateless Signed URL hex signature in constant time with optional custom `watermark_text`.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_signed_url_hmac_with_wm(
+    signing_secret: &str,
+    sig_hex: &str,
+    opts: &str,
+    format: &str,
+    scale: f32,
+    repair: bool,
+    exp: i64,
+    watermark_text: Option<&str>,
+) -> bool {
     let Ok(provided) = hex::decode(sig_hex.trim()) else {
         return false;
     };
-    let msg = canonical_signed_url_message(opts, format, scale, repair, exp);
+    let msg =
+        canonical_signed_url_message_with_wm(opts, format, scale, repair, exp, watermark_text);
     let expected = hmac_sha256(signing_secret.as_bytes(), msg.as_bytes());
     constant_time_eq(&provided, &expected)
 }
@@ -1375,6 +1441,53 @@ mod tests {
         assert!(matches!(
             static_only.authenticate(&issued.pro_key).await,
             Err(ProKeyAuthError::Invalid(_))
+        ));
+
+        let sig_v1 = sign_url_hmac(
+            "secret",
+            r#"{"type":"bar"}"#,
+            "png",
+            2.0,
+            true,
+            1_900_000_000,
+        );
+        assert!(verify_signed_url_hmac(
+            "secret",
+            &sig_v1,
+            r#"{"type":"bar"}"#,
+            "png",
+            2.0,
+            true,
+            1_900_000_000
+        ));
+        let sig_v2 = sign_url_hmac_with_wm(
+            "secret",
+            r#"{"type":"bar"}"#,
+            "png",
+            2.0,
+            true,
+            1_900_000_000,
+            Some("Acme"),
+        );
+        assert!(verify_signed_url_hmac_with_wm(
+            "secret",
+            &sig_v2,
+            r#"{"type":"bar"}"#,
+            "png",
+            2.0,
+            true,
+            1_900_000_000,
+            Some("Acme"),
+        ));
+        assert!(!verify_signed_url_hmac_with_wm(
+            "secret",
+            &sig_v2,
+            r#"{"type":"bar"}"#,
+            "png",
+            2.0,
+            true,
+            1_900_000_000,
+            None,
         ));
     }
 

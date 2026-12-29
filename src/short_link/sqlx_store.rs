@@ -6,7 +6,7 @@ use time::OffsetDateTime;
 use time::PrimitiveDateTime;
 
 use crate::config::DatabaseConfig;
-use crate::short_link::{ShortLinkRecord, ShortLinkStore, SqlDialect, StoreFuture};
+use crate::short_link::{ShortLinkRecord, ShortLinkStore, SqlDialect, StoreFuture, UpsertOutcome};
 
 use sqlx::AssertSqlSafe;
 #[cfg(feature = "mysql-store")]
@@ -54,9 +54,12 @@ pub(crate) fn postgres_create_table_sql(table: &str) -> String {
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             expires_at TIMESTAMPTZ NULL,
             watermarked BOOLEAN NOT NULL DEFAULT FALSE,
+            watermark_text VARCHAR(128) NULL,
             owner_key_id VARCHAR(128) NULL,
             expose_meta BOOLEAN NOT NULL DEFAULT TRUE,
-            require_read_sig BOOLEAN NOT NULL DEFAULT FALSE
+            require_read_sig BOOLEAN NOT NULL DEFAULT FALSE,
+            revision BIGINT NOT NULL DEFAULT 1,
+            is_fixed BOOLEAN NOT NULL DEFAULT FALSE
         )"
     )
 }
@@ -68,12 +71,17 @@ pub(crate) fn postgres_alter_column_sqls(table: &str) -> Vec<String> {
         format!(
             "ALTER TABLE {table} ADD COLUMN IF NOT EXISTS watermarked BOOLEAN NOT NULL DEFAULT FALSE"
         ),
+        format!("ALTER TABLE {table} ADD COLUMN IF NOT EXISTS watermark_text VARCHAR(128) NULL"),
         format!("ALTER TABLE {table} ADD COLUMN IF NOT EXISTS owner_key_id VARCHAR(128) NULL"),
         format!(
             "ALTER TABLE {table} ADD COLUMN IF NOT EXISTS expose_meta BOOLEAN NOT NULL DEFAULT TRUE"
         ),
         format!(
             "ALTER TABLE {table} ADD COLUMN IF NOT EXISTS require_read_sig BOOLEAN NOT NULL DEFAULT FALSE"
+        ),
+        format!("ALTER TABLE {table} ADD COLUMN IF NOT EXISTS revision BIGINT NOT NULL DEFAULT 1"),
+        format!(
+            "ALTER TABLE {table} ADD COLUMN IF NOT EXISTS is_fixed BOOLEAN NOT NULL DEFAULT FALSE"
         ),
         format!("CREATE INDEX IF NOT EXISTS idx_{table}_expires_at ON {table} (expires_at)"),
     ]
@@ -91,9 +99,12 @@ pub(crate) fn mysql_create_table_sql(table: &str) -> String {
             `created_at` DATETIME NOT NULL,
             `expires_at` DATETIME NULL,
             `watermarked` BOOLEAN NOT NULL DEFAULT FALSE,
+            `watermark_text` VARCHAR(128) NULL,
             `owner_key_id` VARCHAR(128) NULL,
             `expose_meta` BOOLEAN NOT NULL DEFAULT TRUE,
             `require_read_sig` BOOLEAN NOT NULL DEFAULT FALSE,
+            `revision` BIGINT UNSIGNED NOT NULL DEFAULT 1,
+            `is_fixed` BOOLEAN NOT NULL DEFAULT FALSE,
             UNIQUE KEY `uk_short_id` (`short_id`),
             KEY `idx_expires_at` (`expires_at`)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
@@ -114,6 +125,10 @@ pub(crate) fn mysql_alter_column_specs(table: &str) -> Vec<(&'static str, String
             ),
         ),
         (
+            "watermark_text",
+            format!("ALTER TABLE `{table}` ADD COLUMN `watermark_text` VARCHAR(128) NULL"),
+        ),
+        (
             "owner_key_id",
             format!("ALTER TABLE `{table}` ADD COLUMN `owner_key_id` VARCHAR(128) NULL"),
         ),
@@ -127,6 +142,16 @@ pub(crate) fn mysql_alter_column_specs(table: &str) -> Vec<(&'static str, String
                 "ALTER TABLE `{table}` ADD COLUMN `require_read_sig` BOOLEAN NOT NULL DEFAULT FALSE"
             ),
         ),
+        (
+            "revision",
+            format!(
+                "ALTER TABLE `{table}` ADD COLUMN `revision` BIGINT UNSIGNED NOT NULL DEFAULT 1"
+            ),
+        ),
+        (
+            "is_fixed",
+            format!("ALTER TABLE `{table}` ADD COLUMN `is_fixed` BOOLEAN NOT NULL DEFAULT FALSE"),
+        ),
     ]
 }
 
@@ -138,7 +163,7 @@ pub(crate) fn mysql_create_expires_index_sql(table: &str) -> String {
 #[allow(dead_code)]
 pub(crate) fn postgres_select_sql(table: &str) -> String {
     format!(
-        "SELECT format, scale, options, created_at, expires_at, watermarked, owner_key_id, expose_meta, require_read_sig
+        "SELECT format, scale, options, created_at, expires_at, watermarked, watermark_text, owner_key_id, expose_meta, require_read_sig, revision, is_fixed
          FROM {table}
          WHERE short_id = $1 AND (expires_at IS NULL OR expires_at > $2)
          LIMIT 1"
@@ -148,7 +173,7 @@ pub(crate) fn postgres_select_sql(table: &str) -> String {
 #[allow(dead_code)]
 pub(crate) fn mysql_select_sql(table: &str) -> String {
     format!(
-        "SELECT `format`, `scale`, `options`, `created_at`, `expires_at`, `watermarked`, `owner_key_id`, `expose_meta`, `require_read_sig`
+        "SELECT `format`, `scale`, `options`, `created_at`, `expires_at`, `watermarked`, `watermark_text`, `owner_key_id`, `expose_meta`, `require_read_sig`, `revision`, `is_fixed`
          FROM `{table}`
          WHERE `short_id` = ? AND (`expires_at` IS NULL OR `expires_at` > ?)
          LIMIT 1"
@@ -331,8 +356,8 @@ impl ShortLinkStore for SqlxStore {
                 #[cfg(feature = "postgres-store")]
                 SqlPool::Postgres(pool) => {
                     let sql = format!(
-                        "INSERT INTO {} (short_id, format, scale, options, created_at, expires_at, watermarked, owner_key_id, expose_meta, require_read_sig)
-                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                        "INSERT INTO {} (short_id, format, scale, options, created_at, expires_at, watermarked, watermark_text, owner_key_id, expose_meta, require_read_sig, revision, is_fixed)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
                          ON CONFLICT (short_id) DO NOTHING",
                         self.table_name
                     );
@@ -344,9 +369,12 @@ impl ShortLinkStore for SqlxStore {
                         .bind(created_dt)
                         .bind(expires_dt)
                         .bind(record.watermarked)
+                        .bind(record.watermark_text.as_deref())
                         .bind(record.owner_key_id.as_deref())
                         .bind(record.expose_meta)
                         .bind(record.require_read_sig)
+                        .bind(i64::try_from(record.revision.max(1)).unwrap_or(i64::MAX))
+                        .bind(record.is_fixed)
                         .execute(pool)
                         .await
                         .map_err(|e| format!("PostgreSQL short-link insert failed: {e}"))?;
@@ -355,8 +383,8 @@ impl ShortLinkStore for SqlxStore {
                 #[cfg(feature = "mysql-store")]
                 SqlPool::MySql(pool) => {
                     let sql = format!(
-                        "INSERT INTO `{}` (`short_id`, `format`, `scale`, `options`, `created_at`, `expires_at`, `watermarked`, `owner_key_id`, `expose_meta`, `require_read_sig`)
-                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "INSERT INTO `{}` (`short_id`, `format`, `scale`, `options`, `created_at`, `expires_at`, `watermarked`, `watermark_text`, `owner_key_id`, `expose_meta`, `require_read_sig`, `revision`, `is_fixed`)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         self.table_name
                     );
                     let created_naive =
@@ -371,9 +399,12 @@ impl ShortLinkStore for SqlxStore {
                         .bind(created_naive)
                         .bind(expires_naive)
                         .bind(record.watermarked)
+                        .bind(record.watermark_text.as_deref())
                         .bind(record.owner_key_id.as_deref())
                         .bind(record.expose_meta)
                         .bind(record.require_read_sig)
+                        .bind(record.revision.max(1))
+                        .bind(record.is_fixed)
                         .execute(pool)
                         .await
                     {
@@ -382,6 +413,180 @@ impl ShortLinkStore for SqlxStore {
                             Ok(false)
                         }
                         Err(e) => Err(format!("MySQL short-link insert failed: {e}")),
+                    }
+                }
+            }
+        })
+    }
+
+    fn upsert<'a>(
+        &'a self,
+        id: &'a str,
+        record: &'a ShortLinkRecord,
+        owner_key_id: &'a str,
+        _ttl: Option<Duration>,
+    ) -> StoreFuture<'a, Result<UpsertOutcome, String>> {
+        Box::pin(async move {
+            let now_secs = Timestamp::now().as_second();
+            let now_dt =
+                OffsetDateTime::from_unix_timestamp(now_secs).unwrap_or(OffsetDateTime::UNIX_EPOCH);
+            let created_ts =
+                Timestamp::from_second(record.created_at).unwrap_or_else(|_| Timestamp::now());
+            let created_dt = OffsetDateTime::from_unix_timestamp(created_ts.as_second())
+                .unwrap_or(OffsetDateTime::UNIX_EPOCH);
+            let expires_dt = record
+                .expires_at
+                .and_then(|ts| OffsetDateTime::from_unix_timestamp(ts).ok());
+
+            match &self.pool {
+                #[cfg(feature = "postgres-store")]
+                SqlPool::Postgres(pool) => {
+                    let t = &self.table_name;
+                    let sql = format!(
+                        "INSERT INTO {t} (short_id, format, scale, options, created_at, expires_at, watermarked, watermark_text, owner_key_id, expose_meta, require_read_sig, revision, is_fixed)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1, TRUE)
+                         ON CONFLICT (short_id) DO UPDATE SET
+                             format = EXCLUDED.format,
+                             scale = EXCLUDED.scale,
+                             options = EXCLUDED.options,
+                             created_at = EXCLUDED.created_at,
+                             expires_at = EXCLUDED.expires_at,
+                             watermarked = EXCLUDED.watermarked,
+                             watermark_text = EXCLUDED.watermark_text,
+                             owner_key_id = EXCLUDED.owner_key_id,
+                             expose_meta = EXCLUDED.expose_meta,
+                             require_read_sig = EXCLUDED.require_read_sig,
+                             revision = CASE WHEN {t}.expires_at IS NOT NULL AND {t}.expires_at <= $12 THEN 1 ELSE {t}.revision + 1 END,
+                             is_fixed = TRUE
+                         WHERE ({t}.expires_at IS NOT NULL AND {t}.expires_at <= $12)
+                            OR ({t}.owner_key_id IS NOT NULL AND {t}.owner_key_id = $9)
+                         RETURNING revision"
+                    );
+                    let row: Option<(i64,)> = sqlx::query_as(AssertSqlSafe(sql))
+                        .bind(id)
+                        .bind(&record.format)
+                        .bind(record.scale)
+                        .bind(Json(&record.options))
+                        .bind(created_dt)
+                        .bind(expires_dt)
+                        .bind(record.watermarked)
+                        .bind(record.watermark_text.as_deref())
+                        .bind(owner_key_id)
+                        .bind(record.expose_meta)
+                        .bind(record.require_read_sig)
+                        .bind(now_dt)
+                        .fetch_optional(pool)
+                        .await
+                        .map_err(|e| format!("PostgreSQL short-link upsert failed: {e}"))?;
+                    match row {
+                        None => Ok(UpsertOutcome::Forbidden),
+                        Some((1,)) => Ok(UpsertOutcome::Created { revision: 1 }),
+                        Some((rev,)) => Ok(UpsertOutcome::Updated {
+                            revision: rev.max(2) as u64,
+                        }),
+                    }
+                }
+                #[cfg(feature = "mysql-store")]
+                SqlPool::MySql(pool) => {
+                    let t = &self.table_name;
+                    let created_naive =
+                        PrimitiveDateTime::new(created_dt.date(), created_dt.time());
+                    let expires_naive =
+                        expires_dt.map(|dt| PrimitiveDateTime::new(dt.date(), dt.time()));
+                    let mut tx = pool
+                        .begin()
+                        .await
+                        .map_err(|e| format!("MySQL short-link upsert tx begin failed: {e}"))?;
+                    let select_sql = format!(
+                        "SELECT `owner_key_id`, `expires_at`, `revision` FROM `{t}` WHERE `short_id` = ? FOR UPDATE"
+                    );
+                    #[allow(clippy::type_complexity)]
+                    let existing: Option<(
+                        Option<String>,
+                        Option<PrimitiveDateTime>,
+                        u64,
+                    )> = sqlx::query_as(AssertSqlSafe(select_sql))
+                        .bind(id)
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .map_err(|e| format!("MySQL short-link upsert lock failed: {e}"))?;
+
+                    match existing {
+                        None => {
+                            let insert_sql = format!(
+                                "INSERT INTO `{t}` (`short_id`, `format`, `scale`, `options`, `created_at`, `expires_at`, `watermarked`, `watermark_text`, `owner_key_id`, `expose_meta`, `require_read_sig`, `revision`, `is_fixed`)
+                                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, TRUE)"
+                            );
+                            sqlx::query(AssertSqlSafe(insert_sql))
+                                .bind(id)
+                                .bind(&record.format)
+                                .bind(record.scale)
+                                .bind(Json(&record.options))
+                                .bind(created_naive)
+                                .bind(expires_naive)
+                                .bind(record.watermarked)
+                                .bind(record.watermark_text.as_deref())
+                                .bind(owner_key_id)
+                                .bind(record.expose_meta)
+                                .bind(record.require_read_sig)
+                                .execute(&mut *tx)
+                                .await
+                                .map_err(|e| {
+                                    format!("MySQL short-link upsert insert failed: {e}")
+                                })?;
+                            tx.commit().await.map_err(|e| {
+                                format!("MySQL short-link upsert commit failed: {e}")
+                            })?;
+                            Ok(UpsertOutcome::Created { revision: 1 })
+                        }
+                        Some((existing_owner, existing_exp, existing_rev)) => {
+                            let is_expired = existing_exp
+                                .is_some_and(|dt| dt.assume_utc().unix_timestamp() <= now_secs);
+                            if !is_expired {
+                                let owner_ok = existing_owner.as_deref().is_some_and(|owner| {
+                                    crate::pro_key::constant_time_eq(
+                                        owner.as_bytes(),
+                                        owner_key_id.as_bytes(),
+                                    )
+                                });
+                                if !owner_ok {
+                                    return Ok(UpsertOutcome::Forbidden);
+                                }
+                            }
+                            let (next_rev, outcome) = if is_expired {
+                                (1u64, UpsertOutcome::Created { revision: 1 })
+                            } else {
+                                let rev = existing_rev.saturating_add(1).max(2);
+                                (rev, UpsertOutcome::Updated { revision: rev })
+                            };
+                            let update_sql = format!(
+                                "UPDATE `{t}`
+                                 SET `format` = ?, `scale` = ?, `options` = ?, `created_at` = ?, `expires_at` = ?, `watermarked` = ?, `watermark_text` = ?, `owner_key_id` = ?, `expose_meta` = ?, `require_read_sig` = ?, `revision` = ?, `is_fixed` = TRUE
+                                 WHERE `short_id` = ?"
+                            );
+                            sqlx::query(AssertSqlSafe(update_sql))
+                                .bind(&record.format)
+                                .bind(record.scale)
+                                .bind(Json(&record.options))
+                                .bind(created_naive)
+                                .bind(expires_naive)
+                                .bind(record.watermarked)
+                                .bind(record.watermark_text.as_deref())
+                                .bind(owner_key_id)
+                                .bind(record.expose_meta)
+                                .bind(record.require_read_sig)
+                                .bind(next_rev)
+                                .bind(id)
+                                .execute(&mut *tx)
+                                .await
+                                .map_err(|e| {
+                                    format!("MySQL short-link upsert update failed: {e}")
+                                })?;
+                            tx.commit().await.map_err(|e| {
+                                format!("MySQL short-link upsert commit failed: {e}")
+                            })?;
+                            Ok(outcome)
+                        }
                     }
                 }
             }
@@ -405,7 +610,10 @@ impl ShortLinkStore for SqlxStore {
                         Option<OffsetDateTime>,
                         bool,
                         Option<String>,
+                        Option<String>,
                         bool,
+                        bool,
+                        i64,
                         bool,
                     )> = sqlx::query_as(AssertSqlSafe(sql))
                         .bind(id)
@@ -421,19 +629,25 @@ impl ShortLinkStore for SqlxStore {
                             created_at,
                             expires_at,
                             watermarked,
+                            watermark_text,
                             owner_key_id,
                             expose_meta,
                             require_read_sig,
+                            revision,
+                            is_fixed,
                         )| ShortLinkRecord {
+                            revision: revision.max(1) as u64,
                             format,
                             scale,
                             options: options.0,
                             created_at: created_at.unix_timestamp(),
                             expires_at: expires_at.map(|dt| dt.unix_timestamp()),
                             watermarked,
+                            watermark_text,
                             owner_key_id,
                             expose_meta,
                             require_read_sig,
+                            is_fixed,
                         },
                     ))
                 }
@@ -450,7 +664,10 @@ impl ShortLinkStore for SqlxStore {
                         Option<PrimitiveDateTime>,
                         bool,
                         Option<String>,
+                        Option<String>,
                         bool,
+                        bool,
+                        u64,
                         bool,
                     )> = sqlx::query_as(AssertSqlSafe(sql))
                         .bind(id)
@@ -466,19 +683,25 @@ impl ShortLinkStore for SqlxStore {
                             created_at,
                             expires_at,
                             watermarked,
+                            watermark_text,
                             owner_key_id,
                             expose_meta,
                             require_read_sig,
+                            revision,
+                            is_fixed,
                         )| ShortLinkRecord {
+                            revision: revision.max(1),
                             format,
                             scale,
                             options: options.0,
                             created_at: created_at.assume_utc().unix_timestamp(),
                             expires_at: expires_at.map(|dt| dt.assume_utc().unix_timestamp()),
                             watermarked,
+                            watermark_text,
                             owner_key_id,
                             expose_meta,
                             require_read_sig,
+                            is_fixed,
                         },
                     ))
                 }
@@ -543,12 +766,15 @@ mod tests {
         assert!(pg.contains("created_at TIMESTAMPTZ NOT NULL"));
         assert!(pg.contains("expires_at TIMESTAMPTZ NULL"));
         assert!(pg.contains("watermarked BOOLEAN NOT NULL DEFAULT FALSE"));
+        assert!(pg.contains("watermark_text VARCHAR(128) NULL"));
         assert!(pg.contains("owner_key_id VARCHAR(128) NULL"));
         assert!(pg.contains("expose_meta BOOLEAN NOT NULL DEFAULT TRUE"));
         assert!(pg.contains("require_read_sig BOOLEAN NOT NULL DEFAULT FALSE"));
+        assert!(pg.contains("revision BIGINT NOT NULL DEFAULT 1"));
+        assert!(pg.contains("is_fixed BOOLEAN NOT NULL DEFAULT FALSE"));
 
         let pg_alters = postgres_alter_column_sqls("chart_short_links");
-        assert_eq!(pg_alters.len(), 6);
+        assert_eq!(pg_alters.len(), 9);
         assert!(
             pg_alters
                 .iter()
@@ -558,6 +784,11 @@ mod tests {
             pg_alters
                 .iter()
                 .any(|s| s.contains("ADD COLUMN IF NOT EXISTS watermarked"))
+        );
+        assert!(
+            pg_alters
+                .iter()
+                .any(|s| s.contains("ADD COLUMN IF NOT EXISTS watermark_text"))
         );
         assert!(
             pg_alters
@@ -577,12 +808,24 @@ mod tests {
         assert!(
             pg_alters
                 .iter()
+                .any(|s| s.contains("ADD COLUMN IF NOT EXISTS revision"))
+        );
+        assert!(
+            pg_alters
+                .iter()
+                .any(|s| s.contains("ADD COLUMN IF NOT EXISTS is_fixed"))
+        );
+        assert!(
+            pg_alters
+                .iter()
                 .any(|s| s.contains("CREATE INDEX IF NOT EXISTS idx_chart_short_links_expires_at"))
         );
 
         let pg_sel = postgres_select_sql("chart_short_links");
         assert!(pg_sel.contains("expires_at IS NULL OR expires_at > $2"));
         assert!(pg_sel.contains("require_read_sig"));
+        assert!(pg_sel.contains("watermark_text"));
+        assert!(pg_sel.contains("revision, is_fixed"));
         assert_eq!(
             postgres_purge_expired_sql("chart_short_links"),
             "DELETE FROM chart_short_links WHERE expires_at IS NOT NULL AND expires_at <= $1"
@@ -597,12 +840,15 @@ mod tests {
         assert!(my.contains("`created_at` DATETIME NOT NULL"));
         assert!(my.contains("`expires_at` DATETIME NULL"));
         assert!(my.contains("`watermarked` BOOLEAN NOT NULL DEFAULT FALSE"));
+        assert!(my.contains("`watermark_text` VARCHAR(128) NULL"));
         assert!(my.contains("`owner_key_id` VARCHAR(128) NULL"));
         assert!(my.contains("`expose_meta` BOOLEAN NOT NULL DEFAULT TRUE"));
         assert!(my.contains("`require_read_sig` BOOLEAN NOT NULL DEFAULT FALSE"));
+        assert!(my.contains("`revision` BIGINT UNSIGNED NOT NULL DEFAULT 1"));
+        assert!(my.contains("`is_fixed` BOOLEAN NOT NULL DEFAULT FALSE"));
 
         let my_alters = mysql_alter_column_specs("chart_short_links");
-        assert_eq!(my_alters.len(), 5);
+        assert_eq!(my_alters.len(), 8);
         assert_eq!(my_alters[0].0, "expires_at");
         assert!(
             my_alters[0]
@@ -617,6 +863,8 @@ mod tests {
         let my_sel = mysql_select_sql("chart_short_links");
         assert!(my_sel.contains("`expires_at` IS NULL OR `expires_at` > ?"));
         assert!(my_sel.contains("`require_read_sig`"));
+        assert!(my_sel.contains("`watermark_text`"));
+        assert!(my_sel.contains("`revision`, `is_fixed`"));
         assert_eq!(
             mysql_purge_expired_sql("chart_short_links"),
             "DELETE FROM `chart_short_links` WHERE `expires_at` IS NOT NULL AND `expires_at` <= ?"

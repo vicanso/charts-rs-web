@@ -1073,6 +1073,23 @@ kbd.kbd {
   flex: 1;
 }
 
+.workflow-options-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.workflow-option-field {
+  min-width: 0;
+}
+
+.workflow-option-label {
+  margin-bottom: 4px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
 .workflow-hint {
   margin: 6px 0 0;
   font-size: 12px;
@@ -1100,7 +1117,9 @@ kbd.kbd {
   padding: 6px 12px;
   border-radius: 6px;
   cursor: pointer;
-  transition: background-color 0.15s ease, color 0.15s ease;
+  transition:
+    background-color 0.15s ease,
+    color 0.15s ease;
 }
 
 .workflow-tab:hover {

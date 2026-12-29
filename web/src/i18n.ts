@@ -69,13 +69,15 @@ const zh = {
   dotModeTooltip: "在纯文本 DOT 源码与完整 JSON 配置之间切换",
   sourceModeTooltip: "在原始图语言源码与完整 JSON 配置之间切换",
   importSource: "转译导入",
-  importSourceTooltip: "从 SQL DDL、OpenAPI、Protobuf、GraphQL 等源格式转译为图表",
+  importSourceTooltip:
+    "从 SQL DDL、OpenAPI、Protobuf、GraphQL 等源格式转译为图表",
   importSourceTitle: "从工程源格式转译为图表",
   importSourceLead:
     "将结构化文本或 JSON 确定性转译为 Mermaid 或 Graphviz DOT 源码，可直接加载到工作台预览与编辑。",
   sourceFormatLabel: "源格式",
   loadSample: "填入示例",
-  sourceInputPlaceholder: "在此粘贴 SQL DDL、OpenAPI JSON、JSON Schema、GraphQL SDL、Protobuf、Markdown 大纲或依赖锁文件内容…",
+  sourceInputPlaceholder:
+    "在此粘贴 SQL DDL、OpenAPI JSON、JSON Schema、GraphQL SDL、Protobuf、Markdown 大纲或依赖锁文件内容…",
   convertAndPreview: "转译并预览",
   convertSuccess: "已转译为",
   convertFailed: "源格式转译失败",
@@ -141,11 +143,18 @@ const zh = {
     "基于当前编辑器配置与输出格式即时生成接入片段，直接导入 Dify、Coze、n8n 或群机器人。",
   workflowProKeyLabel: "Pro Key（可选，仅保存在浏览器 localStorage）",
   workflowProKeyPlaceholder:
-    "输入 ck_pro_... 可去除水印、解锁 90d 短链并签发 Signed URL",
+    "输入 ck_pro_... 可去除水印、创建/刷新固定短链、自定义角标并签发 Signed URL",
   workflowProKeyHint:
-    "生成短链与 Signed URL 时自动携带 Authorization: Bearer <key>；留空使用免费档（带 vicanso 角标、24h 短链上限）。",
+    "请求将自动携带 Authorization: Bearer <key>；留空使用免费档（带 vicanso 角标、24h 短链上限）。",
   workflowProKeyMissing: "签发 Signed URL 需要填写有效 Pro Key",
+  workflowProKeyRequiredForFixed: "创建或刷新固定短链需要填写有效 Pro Key",
+  workflowFixedIdInvalid: "固定短链 ID 需为 4~64 位字母、数字、下划线或短横线",
+  workflowFixedIdLabel: "固定短链 ID（可选，Pro Key 原地刷新）",
+  workflowFixedIdPlaceholder: "如 daily-kpi（留空则生成随机短链）",
+  workflowWatermarkLabel: "自定义角标文案（可选，最长 64 字符）",
+  workflowWatermarkPlaceholder: "如 Acme BI（留空则 Pro 无水印）",
   workflowMintShortLink: "生成短链并填入",
+  workflowUpsertShortLink: "创建/刷新固定短链",
   workflowMintSignedUrl: "签发 Signed URL",
   workflowMintOk: "已生成真实地址并同步到下方模板",
   workflowTabCurl: "cURL",
@@ -155,7 +164,7 @@ const zh = {
   workflowOpenApiUrl: "OpenAPI 3.1 Schema 地址",
   workflowOpenApiCopied: "OpenAPI URL 已复制",
   workflowOpenApiGuide:
-    "在 Dify「自定义工具」或 Coze「通过 OpenAPI URL 创建插件」中填写上方地址；支持 renderChart、createShortLink、createSignedUrl、renderMarkdownReport 与 renderTemplate。",
+    "在 Dify「自定义工具」或 Coze「通过 OpenAPI URL 创建插件」中填写上方地址；支持 renderChart、createShortLink、upsertShortLink、createSignedUrl、renderMarkdownReport 与 renderTemplate。",
   workflowCurlCopied: "cURL 命令已复制",
   workflowN8nCopied: "n8n JSON 已复制",
   workflowFeishuCard: "飞书 / Lark 互动卡片 JSON",
@@ -191,7 +200,8 @@ const en: Record<MessageKey, string> = {
 
   gallery: "Gallery",
   galleryHeading: "Chart & diagram DSL gallery",
-  galleryLead: "Select any card to load it into the workbench for editing and export",
+  galleryLead:
+    "Select any card to load it into the workbench for editing and export",
   backToWorkbench: "Back to workbench",
   categoryAll: "All",
   searchPlaceholder: "Search charts, types, uses…",
@@ -225,10 +235,12 @@ const en: Record<MessageKey, string> = {
   editorModeDot: "DOT",
   editorModeJson: "JSON",
   mermaidModeTooltip: "Switch between raw Mermaid syntax and full JSON options",
-  dotModeTooltip: "Switch between raw Graphviz DOT syntax and full JSON options",
+  dotModeTooltip:
+    "Switch between raw Graphviz DOT syntax and full JSON options",
   sourceModeTooltip: "Switch between raw diagram source and full JSON options",
   importSource: "Import source",
-  importSourceTooltip: "Transpile SQL DDL, OpenAPI, Protobuf, GraphQL, etc. into a diagram",
+  importSourceTooltip:
+    "Transpile SQL DDL, OpenAPI, Protobuf, GraphQL, etc. into a diagram",
   importSourceTitle: "Convert structured source to diagram",
   importSourceLead:
     "Deterministically transpile structured engineering inputs into Mermaid or Graphviz DOT source and preview it directly.",
@@ -304,11 +316,20 @@ const en: Record<MessageKey, string> = {
     "Generate copy-ready snippets from the active chart and format settings for scripts, Dify/Coze, n8n, or IM bots.",
   workflowProKeyLabel: "Pro Key (optional, saved in browser localStorage)",
   workflowProKeyPlaceholder:
-    "Enter ck_pro_... to omit watermark, unlock 90d TTLs, and mint Signed URLs",
+    "Enter ck_pro_... to omit watermark, upsert fixed links, brand badges, and mint Signed URLs",
   workflowProKeyHint:
-    "Attached via Authorization: Bearer <key> when creating short links or Signed URLs from the workbench.",
+    "Attached via Authorization: Bearer <key> when creating/updating short links or Signed URLs from the workbench.",
   workflowProKeyMissing: "Enter a Pro Key before minting a Signed URL",
+  workflowProKeyRequiredForFixed:
+    "Enter a Pro Key to create or update a fixed short link",
+  workflowFixedIdInvalid:
+    "Fixed short-link ID must be 4-64 chars of A-Z, a-z, 0-9, '_', or '-'",
+  workflowFixedIdLabel: "Fixed short-link ID (optional, Pro upsert)",
+  workflowFixedIdPlaceholder: "e.g. daily-kpi (leave blank for random ID)",
+  workflowWatermarkLabel: "Custom badge text (optional, max 64 chars)",
+  workflowWatermarkPlaceholder: "e.g. Acme BI (blank = unwatermarked for Pro)",
   workflowMintShortLink: "Mint short link",
+  workflowUpsertShortLink: "Upsert fixed link",
   workflowMintSignedUrl: "Mint Signed URL",
   workflowMintOk: "Minted live URL and updated templates below",
   workflowTabCurl: "cURL",
@@ -318,7 +339,7 @@ const en: Record<MessageKey, string> = {
   workflowOpenApiUrl: "OpenAPI 3.1 Schema URL",
   workflowOpenApiCopied: "OpenAPI URL copied",
   workflowOpenApiGuide:
-    "Paste this URL into Dify Custom Tools or Coze OpenAPI Plugin import, then configure Bearer Auth (`Authorization: Bearer <Pro Key>`) for unwatermarked renders, Signed URLs, and 90d short links.",
+    "Paste this URL into Dify Custom Tools or Coze OpenAPI Plugin import, then configure Bearer Auth (`Authorization: Bearer <Pro Key>`) for unwatermarked/white-label renders, fixed short-link upserts, Signed URLs, and 90d short links.",
   workflowCurlCopied: "cURL command copied",
   workflowN8nCopied: "n8n JSON copied",
   workflowFeishuCard: "Feishu / Lark Interactive Card JSON",

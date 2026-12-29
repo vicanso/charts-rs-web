@@ -31,10 +31,14 @@ use crate::normalize::{NormalizeEnv, collect_font_warnings_with_fonts, normalize
 use crate::pro_key::{
     AuthTier, ProKeyAuthError, ProKeyService, RateLimitDecision, RateLimiter, WebhookAction,
     constant_time_eq, parse_sponsor_webhook, short_link_read_secret, sign_short_link_read_hmac,
-    sign_url_hmac, verify_short_link_read_hmac, verify_signed_url_hmac, verify_webhook_signature,
+    sign_url_hmac_with_wm, verify_short_link_read_hmac, verify_signed_url_hmac_with_wm,
+    verify_webhook_signature,
 };
 use crate::report::{self, ReportRenderRequest};
-use crate::short_link::{CreateShortLinkOptions, ShortLinkService};
+use crate::short_link::{
+    CreateShortLinkOptions, MAX_CUSTOM_ID_LEN, MIN_CUSTOM_ID_LEN, ShortLinkService,
+    is_valid_custom_id,
+};
 use crate::template::{self, TemplateSpec};
 use charts_rs::RenderLimits;
 
@@ -128,7 +132,10 @@ fn build_router(state: ControllerState) -> Router {
         .route("/api/charts/validate", post(validate_chart_http))
         .route("/api/charts/short-links", post(create_short_link))
         .route("/api/charts/signed-url", post(create_signed_url))
-        .route("/api/charts/short-links/{id}", get(get_short_link_meta))
+        .route(
+            "/api/charts/short-links/{id}",
+            get(get_short_link_meta).put(upsert_short_link),
+        )
         .route("/s/{id}", get(preview_short_link))
         .route("/api/sources/convert", post(convert_source_http))
         .route("/api/templates/render", post(render_template_http))
@@ -219,8 +226,11 @@ pub(crate) fn render_limits_for_tier(tier: &AuthTier, pro_cfg: &ProKeyConfig) ->
     limits
 }
 
-#[derive(Clone, Copy)]
-struct SignedUrlExpiry(pub i64);
+#[derive(Clone)]
+struct SignedUrlMeta {
+    exp: i64,
+    watermark_text: Option<String>,
+}
 
 #[derive(Deserialize, Default)]
 struct SignedUrlQueryProbe {
@@ -228,6 +238,8 @@ struct SignedUrlQueryProbe {
     format: Option<String>,
     scale: Option<String>,
     repair: Option<String>,
+    wm: Option<String>,
+    watermark_text: Option<String>,
     pk: Option<String>,
     exp: Option<String>,
     sig: Option<String>,
@@ -243,6 +255,8 @@ fn signed_url_error(message: &str, code: &str, status: u16) -> HttpError {
     }
 }
 
+pub const MAX_BRAND_TEXT_CHARS: usize = 64;
+
 pub(crate) fn effective_watermark_text(
     watermark: &WatermarkConfig,
     tier: &AuthTier,
@@ -254,11 +268,139 @@ pub(crate) fn effective_watermark_text(
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
+/// Validate custom white-label brand text (`watermark_text` or `footer_text`).
+/// Requires a Pro Key whenever `watermark.enabled` is true (including empty string attempts).
+pub(crate) fn validate_custom_brand_text(
+    watermark: &WatermarkConfig,
+    tier: &AuthTier,
+    raw: Option<&str>,
+    field_name: &str,
+) -> HttpResult<Option<String>> {
+    let Some(raw_str) = raw else {
+        return Ok(None);
+    };
+    if watermark.enabled && !tier.is_pro() {
+        return Err(HttpError {
+            message: format!("valid Pro Key required to customize `{field_name}`"),
+            category: "auth".to_string(),
+            code: "pro_key_required".to_string(),
+            status: 401,
+            extra: None,
+        });
+    }
+    let trimmed = raw_str.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err(HttpError {
+            message: format!("`{field_name}` must be single-line without control characters"),
+            category: "charts".to_string(),
+            code: "invalid_brand_text".to_string(),
+            status: 400,
+            extra: None,
+        });
+    }
+    if trimmed.chars().count() > MAX_BRAND_TEXT_CHARS {
+        return Err(HttpError {
+            message: format!("`{field_name}` must not exceed {MAX_BRAND_TEXT_CHARS} characters"),
+            category: "charts".to_string(),
+            code: "invalid_brand_text".to_string(),
+            status: 400,
+            extra: None,
+        });
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+pub(crate) fn resolve_effective_watermark_text(
+    watermark: &WatermarkConfig,
+    tier: &AuthTier,
+    custom_raw: Option<&str>,
+) -> HttpResult<Option<String>> {
+    if custom_raw.is_some() {
+        validate_custom_brand_text(watermark, tier, custom_raw, "watermark_text")
+    } else {
+        Ok(effective_watermark_text(watermark, tier))
+    }
+}
+
+pub(crate) fn extract_and_strip_watermark_text(
+    value: &mut serde_json::Value,
+) -> HttpResult<Option<String>> {
+    let Some(obj) = value.as_object_mut() else {
+        return Ok(None);
+    };
+    let Some(raw) = obj.remove("watermark_text") else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let Some(text) = raw.as_str() else {
+        return Err(HttpError {
+            message: "`watermark_text` must be a string".to_string(),
+            category: "charts".to_string(),
+            code: "invalid_brand_text".to_string(),
+            status: 400,
+            extra: None,
+        });
+    };
+    Ok(Some(text.to_string()))
+}
+
+fn peek_body_watermark_text(raw: &[u8]) -> HttpResult<Option<String>> {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(raw) else {
+        return Ok(None);
+    };
+    let Some(item) = val.as_object().and_then(|obj| obj.get("watermark_text")) else {
+        return Ok(None);
+    };
+    if item.is_null() {
+        return Ok(None);
+    }
+    let Some(text) = item.as_str() else {
+        return Err(HttpError {
+            message: "`watermark_text` must be a string".to_string(),
+            category: "charts".to_string(),
+            code: "invalid_brand_text".to_string(),
+            status: 400,
+            extra: None,
+        });
+    };
+    Ok(Some(text.to_string()))
+}
+
+pub(crate) fn validate_fixed_short_link_id(tier: &AuthTier, raw_id: &str) -> HttpResult<String> {
+    if !tier.is_pro() {
+        return Err(HttpError {
+            message: "valid Pro Key required to create or update fixed short links".to_string(),
+            category: "auth".to_string(),
+            code: "pro_key_required".to_string(),
+            status: 401,
+            extra: None,
+        });
+    }
+    let id = raw_id.trim();
+    if !is_valid_custom_id(id) {
+        return Err(HttpError {
+            message: format!(
+                "short_link_id must be {MIN_CUSTOM_ID_LEN}..={MAX_CUSTOM_ID_LEN} characters of ASCII letters, digits, '_', or '-'"
+            ),
+            category: "short_link".to_string(),
+            code: "invalid_short_link_id".to_string(),
+            status: 400,
+            extra: None,
+        });
+    }
+    Ok(id.to_string())
+}
+
 async fn authenticate_signed_url_request(
     state: &ControllerState,
     method: &Method,
     uri: &Uri,
-) -> Result<Option<(AuthTier, i64)>, HttpError> {
+) -> Result<Option<(AuthTier, SignedUrlMeta)>, HttpError> {
     if method != Method::GET || uri.path() != "/api/charts" {
         return Ok(None);
     }
@@ -285,6 +427,24 @@ async fn authenticate_signed_url_request(
 
     if probe.pk.is_none() && probe.exp.is_none() && probe.sig.is_none() {
         return Ok(None);
+    }
+
+    if let (Some(wm), Some(wt)) = (probe.wm.as_deref(), probe.watermark_text.as_deref())
+        && wm != wt
+    {
+        return Err(signed_url_error(
+            "conflicting watermark parameters in signed URL",
+            "invalid_signature",
+            401,
+        ));
+    }
+    let signed_wm = probe.wm.as_deref().or(probe.watermark_text.as_deref());
+    if signed_wm.is_some_and(|s| s.is_empty() || s != s.trim()) {
+        return Err(signed_url_error(
+            "invalid watermark parameter in signed URL",
+            "invalid_signature",
+            401,
+        ));
     }
 
     let pk = probe
@@ -354,7 +514,7 @@ async fn authenticate_signed_url_request(
         Err(err @ ProKeyAuthError::Backend(_)) => return Err(HttpError::from(err)),
     };
 
-    if !verify_signed_url_hmac(
+    if !verify_signed_url_hmac_with_wm(
         &signing_secret,
         sig,
         opts,
@@ -362,6 +522,7 @@ async fn authenticate_signed_url_request(
         scale,
         repair,
         exp,
+        signed_wm,
     ) {
         return Err(signed_url_error(
             "invalid signed URL signature",
@@ -383,7 +544,10 @@ async fn authenticate_signed_url_request(
         AuthTier::Pro {
             key_id: pk.to_string(),
         },
-        exp,
+        SignedUrlMeta {
+            exp,
+            watermark_text: signed_wm.map(ToString::to_string),
+        },
     )))
 }
 
@@ -435,8 +599,8 @@ async fn pro_auth_and_rate_limit(
     }
 
     req.extensions_mut().insert(tier);
-    if let Some(exp) = signed_exp {
-        req.extensions_mut().insert(SignedUrlExpiry(exp));
+    if let Some(meta) = signed_exp {
+        req.extensions_mut().insert(meta);
     }
     next.run(req).await
 }
@@ -447,12 +611,15 @@ struct PrevieParams {
     format: Option<String>,
     scale: Option<f32>,
     repair: Option<bool>,
+    wm: Option<String>,
+    watermark_text: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
 struct RenderQuery {
     scale: Option<f32>,
     repair: Option<bool>,
+    watermark_text: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -480,7 +647,7 @@ fn append_normalization_headers(
 async fn preview(
     State(state): State<ControllerState>,
     tier: Option<Extension<AuthTier>>,
-    signed_exp: Option<Extension<SignedUrlExpiry>>,
+    signed_meta: Option<Extension<SignedUrlMeta>>,
     headers: HeaderMap,
     Query(params): Query<PrevieParams>,
 ) -> HttpResult<Response> {
@@ -505,7 +672,18 @@ async fn preview(
     validate_render_input_with_limits(&raw_bytes, params.scale, &limits)?;
     let cfg = state.normalize_env.config();
     let repair = params.repair.unwrap_or(cfg.default_repair);
-    let watermark_text = effective_watermark_text(&state.watermark, &tier);
+    let watermark_text = match &signed_meta {
+        Some(Extension(meta)) => meta.watermark_text.clone(),
+        None => {
+            let body_wm = peek_body_watermark_text(&raw_bytes)?;
+            let raw_wm = params
+                .watermark_text
+                .as_deref()
+                .or(params.wm.as_deref())
+                .or(body_wm.as_deref());
+            resolve_effective_watermark_text(&state.watermark, &tier, raw_wm)?
+        }
+    };
     let etag = state.normalize_env.scope(|| {
         cache::etag_from_digest(&cache::raw_request_key(
             format,
@@ -516,8 +694,8 @@ async fn preview(
             &raw_bytes,
         ))
     });
-    let cache_control = match signed_exp {
-        Some(Extension(SignedUrlExpiry(exp))) => {
+    let cache_control = match signed_meta {
+        Some(Extension(SignedUrlMeta { exp, .. })) => {
             let remaining = (exp - Timestamp::now().as_second()).clamp(1, 86_400);
             HeaderValue::from_str(&format!(
                 "public, max-age={remaining}, s-maxage={remaining}"
@@ -1063,9 +1241,11 @@ async fn render_from_bdoy(
         .cloned()
         .unwrap_or(AuthTier::Free);
     let limits = render_limits_for_tier(&tier, state.pro_keys.config());
-    let watermark_text = effective_watermark_text(&state.watermark, &tier);
     let buf =
         read_http_body_with_limit(req, limits.max_json_bytes, "charts", "JSON payload").await?;
+    let body_wm = peek_body_watermark_text(&buf)?;
+    let raw_wm = query.watermark_text.as_deref().or(body_wm.as_deref());
+    let watermark_text = resolve_effective_watermark_text(&state.watermark, &tier, raw_wm)?;
     render_with_env(
         buf,
         format,
@@ -1474,12 +1654,22 @@ fn render_chart_with_options(
     let json = std::string::String::from_utf8_lossy(params);
     let mut value: serde_json::Value = serde_json::from_str(&json)?;
     let body_scale = extract_and_strip_scale(&mut value)?;
+    let _ = extract_and_strip_watermark_text(&mut value)?;
     let scale = query_scale.unwrap_or_else(|| body_scale.unwrap_or(DEFAULT_HTTP_SCALE));
     let chart_type = value
         .get("type")
         .and_then(|item| item.as_str())
         .unwrap_or_default()
         .to_string();
+    if normalize_chart_type(&chart_type) == "markdown_report" {
+        return Err(HttpError {
+            message: "`markdown_report` is only supported via /api/reports/render or /api/charts/short-links".to_string(),
+            category: "charts".to_string(),
+            code: "invalid_chart_type".to_string(),
+            status: 400,
+            extra: None,
+        });
+    }
     let spec = RenderSpec {
         format,
         quality_override: None,
@@ -1562,6 +1752,7 @@ async fn validate_chart_http(
     let json = std::string::String::from_utf8_lossy(&buf);
     let mut value: serde_json::Value = serde_json::from_str(&json)?;
     extract_and_strip_scale(&mut value)?;
+    let _ = extract_and_strip_watermark_text(&mut value)?;
     let chart_type = value
         .get("type")
         .and_then(|item| item.as_str())
@@ -1601,6 +1792,7 @@ struct ConvertSourceQuery {
     title_text: Option<String>,
     compact: Option<bool>,
     repair: Option<bool>,
+    watermark_text: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1623,6 +1815,8 @@ struct ConvertSourceRequest {
     compact: Option<bool>,
     #[serde(default)]
     repair: Option<bool>,
+    #[serde(default)]
+    watermark_text: Option<String>,
 }
 
 fn resolve_theme_option(
@@ -1671,6 +1865,7 @@ async fn convert_source_http(
         title_text,
         compact,
         repair_opt,
+        raw_wm,
     ) = if let Some(q_fmt) = query.format {
         (
             q_fmt,
@@ -1683,6 +1878,7 @@ async fn convert_source_http(
             query.title_text,
             query.compact,
             query.repair,
+            query.watermark_text,
         )
     } else {
         let payload: ConvertSourceRequest = serde_json::from_slice(&buf)?;
@@ -1697,8 +1893,12 @@ async fn convert_source_http(
             query.title_text.or(payload.title_text),
             query.compact.or(payload.compact),
             query.repair.or(payload.repair),
+            query.watermark_text.or(payload.watermark_text),
         )
     };
+
+    let custom_wm =
+        validate_custom_brand_text(&state.watermark, &tier, raw_wm.as_deref(), "watermark_text")?;
 
     let source_fmt = charts_rs::SourceFormat::parse(&format_str).ok_or_else(|| HttpError {
         message: format!("unsupported source format `{format_str}`"),
@@ -1755,7 +1955,8 @@ async fn convert_source_http(
         }
         let value = serde_json::Value::Object(opts);
         let norm_env = state.normalize_env;
-        let watermark_text = effective_watermark_text(&state.watermark, &tier);
+        let watermark_text =
+            custom_wm.or_else(|| effective_watermark_text(&state.watermark, &tier));
         let rendered = tokio::task::spawn_blocking(move || {
             let spec = RenderSpec {
                 format: out_format,
@@ -1802,6 +2003,8 @@ struct CreateShortLinkQuery {
     repair: Option<bool>,
     expose_meta: Option<bool>,
     signed_read: Option<bool>,
+    watermark_text: Option<String>,
+    short_link_id: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -1810,6 +2013,7 @@ struct CreateSignedUrlQuery {
     scale: Option<f32>,
     ttl: Option<u64>,
     repair: Option<bool>,
+    watermark_text: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1819,6 +2023,8 @@ struct CreateSignedUrlResponse {
     format: String,
     scale: f32,
     expires_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    watermark_text: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -1842,8 +2048,14 @@ pub(crate) struct CreateShortLinkResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) auto_font: Option<String>,
     pub(crate) watermarked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) watermark_text: Option<String>,
     pub(crate) expose_meta: bool,
     pub(crate) signed_read: bool,
+    pub(crate) revision: u64,
+    pub(crate) is_fixed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) updated: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -1856,8 +2068,12 @@ struct ShortLinkMetaResponse {
     created_at: i64,
     expires_at: Option<i64>,
     watermarked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    watermark_text: Option<String>,
     expose_meta: bool,
     signed_read: bool,
+    revision: u64,
+    is_fixed: bool,
 }
 
 fn short_link_not_found() -> HttpError {
@@ -1944,6 +2160,7 @@ pub(crate) struct PersistShortLinkCoreParams<'a> {
     pub(crate) normalize_env: &'a NormalizeEnv,
     pub(crate) origin: Option<&'a str>,
     pub(crate) tier: AuthTier,
+    pub(crate) short_link_id: Option<&'a str>,
     pub(crate) value: serde_json::Value,
     pub(crate) format: FormatType,
     pub(crate) scale: f32,
@@ -1952,12 +2169,14 @@ pub(crate) struct PersistShortLinkCoreParams<'a> {
     pub(crate) ttl: Option<u64>,
     pub(crate) expose_meta: Option<bool>,
     pub(crate) signed_read: bool,
+    pub(crate) custom_watermark_text: Option<String>,
 }
 
 struct PersistShortLinkParams<'a> {
     state: &'a ControllerState,
     headers: &'a HeaderMap,
     tier: AuthTier,
+    short_link_id: Option<&'a str>,
     value: serde_json::Value,
     format: FormatType,
     scale: f32,
@@ -1966,6 +2185,7 @@ struct PersistShortLinkParams<'a> {
     ttl: Option<u64>,
     expose_meta: Option<bool>,
     signed_read: bool,
+    custom_watermark_text: Option<String>,
 }
 
 async fn persist_short_link_from_value(
@@ -1979,6 +2199,7 @@ async fn persist_short_link_from_value(
         normalize_env: &params.state.normalize_env,
         origin: origin.as_deref(),
         tier: params.tier,
+        short_link_id: params.short_link_id,
         value: params.value,
         format: params.format,
         scale: params.scale,
@@ -1987,6 +2208,7 @@ async fn persist_short_link_from_value(
         ttl: params.ttl,
         expose_meta: params.expose_meta,
         signed_read: params.signed_read,
+        custom_watermark_text: params.custom_watermark_text,
     })
     .await
 }
@@ -2001,6 +2223,7 @@ pub(crate) async fn persist_short_link_core(
         normalize_env,
         origin,
         tier,
+        short_link_id,
         mut value,
         format,
         scale,
@@ -2009,15 +2232,46 @@ pub(crate) async fn persist_short_link_core(
         ttl,
         expose_meta,
         signed_read,
+        custom_watermark_text,
     } = params;
 
+    let validated_custom_id = match short_link_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => Some(validate_fixed_short_link_id(&tier, id)?),
+        None => None,
+    };
     short_links.resolve_ttl_for_tier(&tier, ttl)?;
-    let watermarked = !tier.is_pro() && watermark.enabled;
+    let watermarked = (!tier.is_pro() && watermark.enabled) || custom_watermark_text.is_some();
     let chart_type = value
         .get("type")
         .and_then(|item| item.as_str())
         .unwrap_or_default()
         .to_string();
+    if normalize_chart_type(&chart_type) == "markdown_report"
+        && let Some(raw_ft_val) = value
+            .as_object()
+            .and_then(|obj| obj.get("footer_text"))
+            .cloned()
+        && !raw_ft_val.is_null()
+    {
+        let raw_ft = raw_ft_val.as_str().ok_or_else(|| HttpError {
+            message: "`footer_text` must be a string".to_string(),
+            category: "charts".to_string(),
+            code: "invalid_brand_text".to_string(),
+            status: 400,
+            extra: None,
+        })?;
+        let clean_ft = validate_custom_brand_text(watermark, &tier, Some(raw_ft), "footer_text")?;
+        if let Some(obj) = value.as_object_mut() {
+            match clean_ft {
+                Some(ft) => {
+                    obj.insert("footer_text".to_string(), serde_json::Value::String(ft));
+                }
+                None => {
+                    obj.remove("footer_text");
+                }
+            }
+        }
+    }
     let norm_env = normalize_env.clone();
     let (persisted_value, applied_fixes, auto_font) =
         tokio::task::spawn_blocking(move || -> HttpResult<_> {
@@ -2048,6 +2302,7 @@ pub(crate) async fn persist_short_link_core(
                     )?;
                     return Ok((report_val, rendered.applied_fixes, rendered.auto_font));
                 }
+                let _ = extract_and_strip_watermark_text(&mut value)?;
                 let is_source = is_source_chart_type(canonical);
                 let (target_type, target_value) =
                     resolve_render_target(canonical, &value, &limits)?;
@@ -2095,20 +2350,32 @@ pub(crate) async fn persist_short_link_core(
         .await
         .map_err(|err| HttpError::new_with_category(&err.to_string(), "render_task"))??;
 
-    let created = short_links
-        .create_with_options(
-            format.as_str(),
-            scale,
-            persisted_value,
-            CreateShortLinkOptions {
-                ttl,
-                tier,
-                watermarked,
-                expose_meta,
-                require_read_sig: signed_read,
-            },
-        )
-        .await?;
+    let store_opts = CreateShortLinkOptions {
+        ttl,
+        tier,
+        watermarked,
+        watermark_text: custom_watermark_text,
+        expose_meta,
+        require_read_sig: signed_read,
+    };
+    let created = match validated_custom_id {
+        Some(custom_id) => {
+            short_links
+                .upsert_with_options(
+                    &custom_id,
+                    format.as_str(),
+                    scale,
+                    persisted_value,
+                    store_opts,
+                )
+                .await?
+        }
+        None => {
+            short_links
+                .create_with_options(format.as_str(), scale, persisted_value, store_opts)
+                .await?
+        }
+    };
     let path = if created.require_read_sig {
         let read_exp = created
             .expires_at
@@ -2132,8 +2399,12 @@ pub(crate) async fn persist_short_link_core(
         applied_fixes,
         auto_font,
         watermarked: created.watermarked,
+        watermark_text: created.watermark_text,
         expose_meta: created.expose_meta,
         signed_read: created.require_read_sig,
+        revision: created.revision,
+        is_fixed: created.is_fixed,
+        updated: created.updated,
     })
 }
 
@@ -2149,6 +2420,14 @@ async fn create_short_link(
         .get::<AuthTier>()
         .cloned()
         .unwrap_or(AuthTier::Free);
+    if let Some(custom_id) = query
+        .short_link_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        validate_fixed_short_link_id(&tier, custom_id)?;
+    }
     state.short_links.resolve_ttl_for_tier(&tier, query.ttl)?;
     let limits = render_limits_for_tier(&tier, state.pro_keys.config());
     let buf =
@@ -2156,6 +2435,13 @@ async fn create_short_link(
     let json = std::string::String::from_utf8_lossy(&buf);
     let mut value: serde_json::Value = serde_json::from_str(&json)?;
     let body_scale = extract_and_strip_scale(&mut value)?;
+    let body_wm = extract_and_strip_watermark_text(&mut value)?;
+    let custom_wm = validate_custom_brand_text(
+        &state.watermark,
+        &tier,
+        query.watermark_text.as_deref().or(body_wm.as_deref()),
+        "watermark_text",
+    )?;
     let scale = match query.scale {
         Some(q) => validate_scale(q)?,
         None => body_scale.unwrap_or(DEFAULT_HTTP_SCALE),
@@ -2165,6 +2451,7 @@ async fn create_short_link(
         state: &state,
         headers: &headers,
         tier,
+        short_link_id: query.short_link_id.as_deref(),
         value,
         format,
         scale,
@@ -2173,6 +2460,60 @@ async fn create_short_link(
         ttl: query.ttl,
         expose_meta: query.expose_meta,
         signed_read: query.signed_read.unwrap_or(false),
+        custom_watermark_text: custom_wm,
+    })
+    .await?;
+
+    Ok(Json(created))
+}
+
+async fn upsert_short_link(
+    State(state): State<ControllerState>,
+    Path(raw_id): Path<String>,
+    Query(query): Query<CreateShortLinkQuery>,
+    headers: HeaderMap,
+    req: Request<Body>,
+) -> HttpResult<Json<CreateShortLinkResponse>> {
+    let tier = req
+        .extensions()
+        .get::<AuthTier>()
+        .cloned()
+        .unwrap_or(AuthTier::Free);
+    let id = validate_fixed_short_link_id(&tier, &raw_id)?;
+    let format = FormatType::from_str_strict(query.format.as_deref().unwrap_or("svg"))?;
+    state.short_links.resolve_ttl_for_tier(&tier, query.ttl)?;
+    let limits = render_limits_for_tier(&tier, state.pro_keys.config());
+    let buf =
+        read_http_body_with_limit(req, limits.max_json_bytes, "charts", "JSON payload").await?;
+    let json = std::string::String::from_utf8_lossy(&buf);
+    let mut value: serde_json::Value = serde_json::from_str(&json)?;
+    let body_scale = extract_and_strip_scale(&mut value)?;
+    let body_wm = extract_and_strip_watermark_text(&mut value)?;
+    let custom_wm = validate_custom_brand_text(
+        &state.watermark,
+        &tier,
+        query.watermark_text.as_deref().or(body_wm.as_deref()),
+        "watermark_text",
+    )?;
+    let scale = match query.scale {
+        Some(q) => validate_scale(q)?,
+        None => body_scale.unwrap_or(DEFAULT_HTTP_SCALE),
+    };
+
+    let created = persist_short_link_from_value(PersistShortLinkParams {
+        state: &state,
+        headers: &headers,
+        tier,
+        short_link_id: Some(&id),
+        value,
+        format,
+        scale,
+        limits,
+        repair_override: query.repair,
+        ttl: query.ttl,
+        expose_meta: query.expose_meta,
+        signed_read: query.signed_read.unwrap_or(false),
+        custom_watermark_text: custom_wm,
     })
     .await?;
 
@@ -2226,11 +2567,17 @@ struct RenderTemplateRequest {
     #[serde(default)]
     output: Option<String>,
     #[serde(default)]
+    short_link_id: Option<String>,
+    #[serde(default)]
     ttl: Option<u64>,
     #[serde(default)]
     signed_read: Option<bool>,
     #[serde(default)]
     expose_meta: Option<bool>,
+    #[serde(default)]
+    watermark_text: Option<String>,
+    #[serde(default)]
+    footer_text: Option<String>,
 }
 
 async fn render_template_http(
@@ -2290,24 +2637,60 @@ async fn render_template_http(
         }
     };
 
-    let output_mode = payload
+    let explicit_output = payload
         .output
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("binary")
-        .to_ascii_lowercase();
-    if output_mode != "binary" && output_mode != "short_link" {
+        .map(str::to_ascii_lowercase);
+    if let Some(ref mode) = explicit_output
+        && mode != "binary"
+        && mode != "short_link"
+    {
         return Err(HttpError {
-            message: format!(
-                "unsupported output `{output_mode}`; expected `binary` or `short_link`"
-            ),
+            message: format!("unsupported output `{mode}`; expected `binary` or `short_link`"),
             category: "template".to_string(),
             code: "invalid_output".to_string(),
             status: 400,
             extra: None,
         });
     }
+    let clean_short_link_id = payload
+        .short_link_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    if let Some(ref id) = clean_short_link_id {
+        if explicit_output.as_deref() == Some("binary") {
+            return Err(HttpError {
+                message: "cannot combine output=binary with short_link_id".to_string(),
+                category: "template".to_string(),
+                code: "invalid_output".to_string(),
+                status: 400,
+                extra: None,
+            });
+        }
+        validate_fixed_short_link_id(&tier, id)?;
+    }
+    let output_mode = if clean_short_link_id.is_some() {
+        "short_link".to_string()
+    } else {
+        explicit_output.unwrap_or_else(|| "binary".to_string())
+    };
+
+    let custom_wm = validate_custom_brand_text(
+        &state.watermark,
+        &tier,
+        payload.watermark_text.as_deref(),
+        "watermark_text",
+    )?;
+    let custom_footer = validate_custom_brand_text(
+        &state.watermark,
+        &tier,
+        payload.footer_text.as_deref(),
+        "footer_text",
+    )?;
 
     let default_fmt = match spec {
         TemplateSpec::Markdown(_) => "pdf",
@@ -2337,12 +2720,31 @@ async fn render_template_http(
                 quality: payload.quality.unwrap_or(0).min(100),
                 repair_override: payload.repair,
                 output_mode: &output_mode,
+                short_link_id: clean_short_link_id,
                 ttl: payload.ttl,
                 expose_meta: payload.expose_meta,
                 signed_read: payload.signed_read.unwrap_or(false),
+                custom_watermark_text: custom_wm,
+                custom_footer_text: custom_footer,
             })
             .await;
         }
+    };
+
+    if custom_footer.is_some() {
+        return Err(HttpError {
+            message: "`footer_text` is only supported for Markdown report templates; use `watermark_text` for charts".to_string(),
+            category: "charts".to_string(),
+            code: "invalid_brand_text".to_string(),
+            status: 400,
+            extra: None,
+        });
+    }
+    let tpl_wm = extract_and_strip_watermark_text(&mut bound)?;
+    let custom_wm = if custom_wm.is_some() {
+        custom_wm
+    } else {
+        validate_custom_brand_text(&state.watermark, &tier, tpl_wm.as_deref(), "watermark_text")?
     };
 
     let body_scale = extract_and_strip_scale(&mut bound)?;
@@ -2363,6 +2765,7 @@ async fn render_template_http(
             state: &state,
             headers: &headers,
             tier,
+            short_link_id: clean_short_link_id.as_deref(),
             value: bound,
             format,
             scale,
@@ -2371,6 +2774,7 @@ async fn render_template_http(
             ttl: payload.ttl,
             expose_meta: payload.expose_meta,
             signed_read: payload.signed_read.unwrap_or(false),
+            custom_watermark_text: custom_wm,
         })
         .await?;
         return Ok(Json(created).into_response());
@@ -2383,7 +2787,7 @@ async fn render_template_http(
         .to_string();
     let quality_override = payload.quality.map(|q| q.min(100));
     let repair_override = payload.repair;
-    let watermark_text = effective_watermark_text(&state.watermark, &tier);
+    let watermark_text = custom_wm.or_else(|| effective_watermark_text(&state.watermark, &tier));
     let norm_env = state.normalize_env;
     let rendered = tokio::task::spawn_blocking(move || {
         let spec = RenderSpec {
@@ -2426,9 +2830,12 @@ struct RenderReportQuery {
     quality: Option<u8>,
     repair: Option<bool>,
     output: Option<String>,
+    short_link_id: Option<String>,
     ttl: Option<u64>,
     signed_read: Option<bool>,
     expose_meta: Option<bool>,
+    watermark_text: Option<String>,
+    footer_text: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2451,11 +2858,17 @@ struct RenderReportRequest {
     #[serde(default)]
     output: Option<String>,
     #[serde(default)]
+    short_link_id: Option<String>,
+    #[serde(default)]
     ttl: Option<u64>,
     #[serde(default)]
     signed_read: Option<bool>,
     #[serde(default)]
     expose_meta: Option<bool>,
+    #[serde(default)]
+    watermark_text: Option<String>,
+    #[serde(default)]
+    footer_text: Option<String>,
 }
 
 struct MarkdownReportExecParams<'a> {
@@ -2472,9 +2885,12 @@ struct MarkdownReportExecParams<'a> {
     quality: u8,
     repair_override: Option<bool>,
     output_mode: &'a str,
+    short_link_id: Option<String>,
     ttl: Option<u64>,
     expose_meta: Option<bool>,
     signed_read: bool,
+    custom_watermark_text: Option<String>,
+    custom_footer_text: Option<String>,
 }
 
 async fn execute_markdown_report_http(
@@ -2494,9 +2910,12 @@ async fn execute_markdown_report_http(
         quality,
         repair_override,
         output_mode,
+        short_link_id,
         ttl,
         expose_meta,
         signed_read,
+        custom_watermark_text,
+        custom_footer_text,
     } = params;
 
     if output_mode == "short_link" {
@@ -2521,6 +2940,9 @@ async fn execute_markdown_report_http(
         {
             obj.insert("font_family".to_string(), serde_json::Value::String(ff));
         }
+        if let Some(ft) = custom_footer_text {
+            obj.insert("footer_text".to_string(), serde_json::Value::String(ft));
+        }
         if let Some(r) = repair_override {
             obj.insert("repair".to_string(), serde_json::json!(r));
         }
@@ -2530,6 +2952,7 @@ async fn execute_markdown_report_http(
             state,
             headers,
             tier,
+            short_link_id: short_link_id.as_deref(),
             value: serde_json::Value::Object(obj),
             format,
             scale,
@@ -2538,12 +2961,14 @@ async fn execute_markdown_report_http(
             ttl,
             expose_meta,
             signed_read,
+            custom_watermark_text,
         })
         .await?;
         return Ok(Json(created).into_response());
     }
 
-    let watermark_text = effective_watermark_text(&state.watermark, &tier);
+    let watermark_text =
+        custom_watermark_text.or_else(|| effective_watermark_text(&state.watermark, &tier));
     let norm_env = state.normalize_env.clone();
     let repair = repair_override.unwrap_or_else(|| norm_env.config().default_repair);
     let rendered = tokio::task::spawn_blocking(move || {
@@ -2558,6 +2983,7 @@ async fn execute_markdown_report_http(
                 scale,
                 repair,
                 watermark_text: watermark_text.as_deref(),
+                footer_text: custom_footer_text.as_deref(),
             },
             &limits,
             &norm_env,
@@ -2620,9 +3046,12 @@ async fn render_report_http(
         quality,
         repair_override,
         output_raw,
+        short_link_id_raw,
         ttl,
         signed_read,
         expose_meta,
+        raw_wm,
+        raw_footer,
     ) = if is_raw_markdown {
         let md = std::string::String::from_utf8(buf.to_vec()).map_err(|err| HttpError {
             message: format!("invalid UTF-8 markdown payload: {err}"),
@@ -2641,9 +3070,12 @@ async fn render_report_http(
             query.quality.unwrap_or(0),
             query.repair,
             query.output,
+            query.short_link_id,
             query.ttl,
             query.signed_read.unwrap_or(false),
             query.expose_meta,
+            query.watermark_text,
+            query.footer_text,
         )
     } else {
         let payload: RenderReportRequest = serde_json::from_slice(&buf)?;
@@ -2657,29 +3089,63 @@ async fn render_report_http(
             payload.quality.or(query.quality).unwrap_or(0),
             payload.repair.or(query.repair),
             payload.output.or(query.output),
+            payload.short_link_id.or(query.short_link_id),
             payload.ttl.or(query.ttl),
             payload.signed_read.or(query.signed_read).unwrap_or(false),
             payload.expose_meta.or(query.expose_meta),
+            payload.watermark_text.or(query.watermark_text),
+            payload.footer_text.or(query.footer_text),
         )
     };
 
-    let output_mode = output_raw
+    let explicit_output = output_raw
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("binary")
-        .to_ascii_lowercase();
-    if output_mode != "binary" && output_mode != "short_link" {
+        .map(str::to_ascii_lowercase);
+    if let Some(ref mode) = explicit_output
+        && mode != "binary"
+        && mode != "short_link"
+    {
         return Err(HttpError {
-            message: format!(
-                "unsupported output `{output_mode}`; expected `binary` or `short_link`"
-            ),
+            message: format!("unsupported output `{mode}`; expected `binary` or `short_link`"),
             category: "report".to_string(),
             code: "invalid_output".to_string(),
             status: 400,
             extra: None,
         });
     }
+    let clean_short_link_id = short_link_id_raw
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    if let Some(ref id) = clean_short_link_id {
+        if explicit_output.as_deref() == Some("binary") {
+            return Err(HttpError {
+                message: "cannot combine output=binary with short_link_id".to_string(),
+                category: "report".to_string(),
+                code: "invalid_output".to_string(),
+                status: 400,
+                extra: None,
+            });
+        }
+        validate_fixed_short_link_id(&tier, id)?;
+    }
+    let output_mode = if clean_short_link_id.is_some() {
+        "short_link".to_string()
+    } else {
+        explicit_output.unwrap_or_else(|| "binary".to_string())
+    };
+
+    let custom_wm =
+        validate_custom_brand_text(&state.watermark, &tier, raw_wm.as_deref(), "watermark_text")?;
+    let custom_footer = validate_custom_brand_text(
+        &state.watermark,
+        &tier,
+        raw_footer.as_deref(),
+        "footer_text",
+    )?;
 
     let format = FormatType::from_str_strict(format_raw.as_deref().unwrap_or("pdf"))?;
     let scale = match scale_opt {
@@ -2701,9 +3167,12 @@ async fn render_report_http(
         quality,
         repair_override,
         output_mode: &output_mode,
+        short_link_id: clean_short_link_id,
         ttl,
         expose_meta,
         signed_read,
+        custom_watermark_text: custom_wm,
+        custom_footer_text: custom_footer,
     })
     .await
 }
@@ -2755,6 +3224,13 @@ async fn create_signed_url(
     let json = std::string::String::from_utf8_lossy(&buf);
     let mut value: serde_json::Value = serde_json::from_str(&json)?;
     let body_scale = extract_and_strip_scale(&mut value)?;
+    let body_wm = extract_and_strip_watermark_text(&mut value)?;
+    let custom_wm = validate_custom_brand_text(
+        &state.watermark,
+        &tier,
+        query.watermark_text.as_deref().or(body_wm.as_deref()),
+        "watermark_text",
+    )?;
     let scale = match query.scale {
         Some(q) => validate_scale(q)?,
         None => body_scale.unwrap_or(DEFAULT_HTTP_SCALE),
@@ -2834,20 +3310,26 @@ async fn create_signed_url(
         None => requested_exp,
     };
 
-    let sig = sign_url_hmac(
+    let sig = sign_url_hmac_with_wm(
         &signing_secret,
         &canonical_opts,
         format.as_str(),
         scale,
         repair,
         expires_at,
+        custom_wm.as_deref(),
     );
+    let wm_query = custom_wm
+        .as_deref()
+        .map(|wm| format!("&wm={}", urlencoding::encode(wm)))
+        .unwrap_or_default();
     let path = format!(
-        "/api/charts?opts={}&format={}&scale={}&repair={}&pk={}&exp={}&sig={}",
+        "/api/charts?opts={}&format={}&scale={}&repair={}{}&pk={}&exp={}&sig={}",
         urlencoding::encode(&canonical_opts),
         urlencoding::encode(format.as_str()),
         scale,
         repair,
+        wm_query,
         urlencoding::encode(&key_id),
         expires_at,
         sig,
@@ -2860,6 +3342,7 @@ async fn create_signed_url(
         format: format.as_str().to_string(),
         scale,
         expires_at,
+        watermark_text: custom_wm,
     }))
 }
 
@@ -2902,8 +3385,11 @@ async fn get_short_link_meta(
         created_at: record.created_at,
         expires_at: record.expires_at,
         watermarked: record.watermarked,
+        watermark_text: record.watermark_text,
         expose_meta: record.expose_meta,
         signed_read: record.require_read_sig,
+        revision: record.revision,
+        is_fixed: record.is_fixed,
     }))
 }
 
@@ -2993,26 +3479,42 @@ async fn preview_short_link(
         (None, Some(b)) => Some(b),
         (None, None) => None,
     };
-    let cache_control = match effective_exp {
-        None => HeaderValue::from_static("public, max-age=86400, s-maxage=604800, immutable"),
-        Some(exp) => {
-            let remaining_ttl = (exp - Timestamp::now().as_second()).clamp(1, 86_400);
-            HeaderValue::from_str(&format!("public, max-age={remaining_ttl}"))
-                .unwrap_or_else(|_| HeaderValue::from_static("public, max-age=60"))
+    let cache_control = if record.is_fixed {
+        let max_age = effective_exp
+            .map(|exp| (exp - Timestamp::now().as_second()).clamp(1, 60))
+            .unwrap_or(60);
+        HeaderValue::from_str(&format!("public, max-age={max_age}, must-revalidate"))
+            .unwrap_or_else(|_| HeaderValue::from_static("public, max-age=60, must-revalidate"))
+    } else {
+        match effective_exp {
+            None => HeaderValue::from_static("public, max-age=86400, s-maxage=604800, immutable"),
+            Some(exp) => {
+                let remaining_ttl = (exp - Timestamp::now().as_second()).clamp(1, 86_400);
+                HeaderValue::from_str(&format!("public, max-age={remaining_ttl}"))
+                    .unwrap_or_else(|_| HeaderValue::from_static("public, max-age=60"))
+            }
         }
     };
 
     maps::init_builtin_maps();
-    let watermark_text = if record.watermarked && state.watermark.enabled {
+    let watermark_text = if let Some(custom) = record
+        .watermark_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(custom.to_string())
+    } else if record.watermarked && state.watermark.enabled {
         let trimmed = state.watermark.text.trim();
         (!trimmed.is_empty()).then(|| trimmed.to_string())
     } else {
         None
     };
     let cache_key = state.normalize_env.scope(|| {
-        cache::short_link_key(
+        cache::short_link_key_with_revision(
             id,
             record.created_at,
+            record.revision,
             format,
             scale,
             watermark_text.as_deref(),
@@ -3711,6 +4213,17 @@ mod tests {
                 self.inner.insert(id, record, None)
             }
 
+            fn upsert<'a>(
+                &'a self,
+                id: &'a str,
+                record: &'a ShortLinkRecord,
+                owner_key_id: &'a str,
+                _ttl: Option<Duration>,
+            ) -> StoreFuture<'a, Result<crate::short_link::UpsertOutcome, String>> {
+                assert!(record.expires_at.is_some());
+                self.inner.upsert(id, record, owner_key_id, None)
+            }
+
             fn get<'a>(
                 &'a self,
                 id: &'a str,
@@ -3843,6 +4356,16 @@ mod tests {
             ) -> StoreFuture<'a, Result<bool, String>> {
                 self.inserts.fetch_add(1, Ordering::SeqCst);
                 self.inner.insert(id, record, ttl)
+            }
+
+            fn upsert<'a>(
+                &'a self,
+                id: &'a str,
+                record: &'a ShortLinkRecord,
+                owner_key_id: &'a str,
+                ttl: Option<Duration>,
+            ) -> StoreFuture<'a, Result<crate::short_link::UpsertOutcome, String>> {
+                self.inner.upsert(id, record, owner_key_id, ttl)
             }
         }
 
@@ -8240,5 +8763,811 @@ flowchart LR
                 .iter()
                 .any(|m| m == "env_only_island")
         );
+    }
+
+    #[tokio::test]
+    async fn fixed_short_link_upsert_ownership_and_cache_revalidation() {
+        use crate::config::{ProKeyConfig, ShortLinkConfig, WatermarkConfig};
+        use crate::pro_key::ProKeyService;
+        use crate::short_link::MemoryStore;
+        use tower::ServiceExt;
+
+        let store = Arc::new(MemoryStore::new(64));
+        let short_links = Arc::new(ShortLinkService::new(
+            store,
+            ShortLinkConfig {
+                store: "memory".to_string(),
+                default_ttl: 3600,
+                max_ttl: 7200,
+                free_max_ttl: 3600,
+                pro_default_ttl: 86_400,
+                pro_max_ttl: 7_776_000,
+                max_entries: 64,
+                base_url: "https://charts.example.com".to_string(),
+            },
+        ));
+        let pro_keys = Arc::new(ProKeyService::new_memory(ProKeyConfig {
+            master_secret: "fixed-link-master".to_string(),
+            free_rpm: 0,
+            pro_rpm: 0,
+            ..Default::default()
+        }));
+        let key_a = pro_keys
+            .issue(Some("owner_a"), "Owner A", 30)
+            .await
+            .unwrap();
+        let key_b = pro_keys
+            .issue(Some("owner_b"), "Owner B", 30)
+            .await
+            .unwrap();
+        let app = new_router_with_services_and_watermark(
+            short_links,
+            pro_keys,
+            WatermarkConfig {
+                enabled: true,
+                text: "vicanso".to_string(),
+            },
+        );
+
+        let chart_v1 = r#"{"type":"bar","width":240,"height":140,"x_axis_data":["A","B"],"series_list":[{"name":"S","data":[10,20]}]}"#;
+        let chart_v2 = r#"{"type":"bar","width":240,"height":140,"x_axis_data":["A","B"],"series_list":[{"name":"S","data":[95,12]}]}"#;
+
+        // 1. Anonymous PUT rejected with 401 pro_key_required
+        let anon_put = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/charts/short-links/daily-kpi?format=png")
+                    .body(Body::from(chart_v1))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(anon_put.status(), StatusCode::UNAUTHORIZED);
+        let anon_json: serde_json::Value =
+            serde_json::from_slice(&anon_put.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(anon_json["code"], "pro_key_required");
+
+        // 2. Invalid IDs rejected with 400 invalid_short_link_id
+        for bad_id in ["ab", "bad.png"] {
+            let bad_res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("PUT")
+                        .uri(format!("/api/charts/short-links/{bad_id}?format=png"))
+                        .header("X-Pro-Key", key_a.pro_key.as_str())
+                        .body(Body::from(chart_v1))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bad_res.status(), StatusCode::BAD_REQUEST, "{bad_id}");
+            let bad_json: serde_json::Value =
+                serde_json::from_slice(&bad_res.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(bad_json["code"], "invalid_short_link_id");
+        }
+
+        // 3. Pro Key A creates fixed link (revision 1, updated: false)
+        let put1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/charts/short-links/daily-kpi?format=png")
+                    .header("Authorization", format!("Bearer {}", key_a.pro_key))
+                    .body(Body::from(chart_v1))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put1.status(), StatusCode::OK);
+        let put1_json: serde_json::Value =
+            serde_json::from_slice(&put1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(put1_json["id"], "daily-kpi");
+        assert_eq!(put1_json["revision"], 1);
+        assert_eq!(put1_json["is_fixed"], true);
+        assert_eq!(put1_json["updated"], false);
+        assert_eq!(put1_json["watermarked"], false);
+        assert_eq!(put1_json["expose_meta"], false);
+
+        // 4. GET /s/daily-kpi.png serves must-revalidate cache header & ETag 304
+        let get1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/s/daily-kpi.png")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get1.status(), StatusCode::OK);
+        assert_eq!(
+            get1.headers().get(header::CACHE_CONTROL).unwrap(),
+            "public, max-age=60, must-revalidate"
+        );
+        let etag1 = get1.headers().get(header::ETAG).unwrap().clone();
+        let bytes1 = get1.into_body().collect().await.unwrap().to_bytes();
+        assert!(bytes1.starts_with(b"\x89PNG"));
+
+        let get1_304 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/s/daily-kpi.png")
+                    .header(header::IF_NONE_MATCH, etag1.clone())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get1_304.status(), StatusCode::NOT_MODIFIED);
+
+        // 5. Same-second PUT by Pro Key A increments revision and busts ETag
+        let put2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/charts/short-links/daily-kpi?format=png")
+                    .header("X-Pro-Key", key_a.pro_key.as_str())
+                    .body(Body::from(chart_v2))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put2.status(), StatusCode::OK);
+        let put2_json: serde_json::Value =
+            serde_json::from_slice(&put2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(put2_json["revision"], 2);
+        assert_eq!(put2_json["is_fixed"], true);
+        assert_eq!(put2_json["updated"], true);
+
+        let get2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/s/daily-kpi.png")
+                    .header(header::IF_NONE_MATCH, etag1.clone())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get2.status(), StatusCode::OK);
+        let etag2 = get2.headers().get(header::ETAG).unwrap().clone();
+        let bytes2 = get2.into_body().collect().await.unwrap().to_bytes();
+        assert_ne!(etag2, etag1);
+        assert_ne!(bytes2, bytes1);
+
+        // 6. Pro Key B cannot overwrite Pro Key A's active fixed short link
+        let put_other = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/charts/short-links/daily-kpi?format=png")
+                    .header("X-Pro-Key", key_b.pro_key.as_str())
+                    .body(Body::from(chart_v1))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_other.status(), StatusCode::FORBIDDEN);
+        let other_json: serde_json::Value =
+            serde_json::from_slice(&put_other.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(other_json["code"], "short_link_forbidden");
+
+        // 7. Anonymous POST short link cannot be overwritten via PUT, whereas Pro Key A's POST link can
+        let anon_post = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/short-links?format=svg")
+                    .body(Body::from(chart_v1))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let anon_post_json: serde_json::Value =
+            serde_json::from_slice(&anon_post.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let anon_id = anon_post_json["id"].as_str().unwrap();
+        assert_eq!(anon_post_json["is_fixed"], false);
+        let put_anon = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/charts/short-links/{anon_id}?format=svg"))
+                    .header("X-Pro-Key", key_a.pro_key.as_str())
+                    .body(Body::from(chart_v2))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_anon.status(), StatusCode::FORBIDDEN);
+
+        let pro_post = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/short-links?format=svg")
+                    .header("X-Pro-Key", key_a.pro_key.as_str())
+                    .body(Body::from(chart_v1))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let pro_post_json: serde_json::Value =
+            serde_json::from_slice(&pro_post.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let pro_post_id = pro_post_json["id"].as_str().unwrap();
+        let put_pro_post = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/charts/short-links/{pro_post_id}?format=png"))
+                    .header("X-Pro-Key", key_a.pro_key.as_str())
+                    .body(Body::from(chart_v2))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_pro_post.status(), StatusCode::OK);
+        let put_pro_json: serde_json::Value =
+            serde_json::from_slice(&put_pro_post.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(put_pro_json["revision"], 2);
+        assert_eq!(put_pro_json["is_fixed"], true);
+        assert_eq!(put_pro_json["updated"], true);
+
+        // 8. Expired fixed short link can be reclaimed by Pro Key B
+        let short_lived = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/charts/short-links/exp-fixed?ttl=1")
+                    .header("X-Pro-Key", key_a.pro_key.as_str())
+                    .body(Body::from(chart_v1))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(short_lived.status(), StatusCode::OK);
+        tokio::time::sleep(std::time::Duration::from_millis(1150)).await;
+        let reclaim = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/charts/short-links/exp-fixed")
+                    .header("X-Pro-Key", key_b.pro_key.as_str())
+                    .body(Body::from(chart_v2))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reclaim.status(), StatusCode::OK);
+        let reclaim_json: serde_json::Value =
+            serde_json::from_slice(&reclaim.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(reclaim_json["revision"], 1);
+        assert_eq!(reclaim_json["updated"], false);
+    }
+
+    #[tokio::test]
+    async fn white_label_branding_gating_signed_urls_and_no_watermark_unlock() {
+        use crate::config::{ProKeyConfig, ShortLinkConfig, WatermarkConfig};
+        use crate::pro_key::ProKeyService;
+        use crate::short_link::MemoryStore;
+        use tower::ServiceExt;
+
+        let make_app = |wm_enabled: bool| async move {
+            let store = Arc::new(MemoryStore::new(64));
+            let short_links = Arc::new(ShortLinkService::new(
+                store,
+                ShortLinkConfig {
+                    store: "memory".to_string(),
+                    default_ttl: 3600,
+                    max_ttl: 7200,
+                    free_max_ttl: 3600,
+                    pro_default_ttl: 86_400,
+                    pro_max_ttl: 7_776_000,
+                    max_entries: 64,
+                    base_url: "https://charts.example.com".to_string(),
+                },
+            ));
+            let pro_keys = Arc::new(ProKeyService::new_memory(ProKeyConfig {
+                master_secret: "brand-master-secret".to_string(),
+                free_rpm: 0,
+                pro_rpm: 0,
+                ..Default::default()
+            }));
+            let issued = pro_keys
+                .issue(Some("brand_pro"), "Brand Pro", 30)
+                .await
+                .unwrap();
+            let app = new_router_with_services_and_watermark(
+                short_links,
+                pro_keys,
+                WatermarkConfig {
+                    enabled: wm_enabled,
+                    text: "vicanso".to_string(),
+                },
+            );
+            (app, issued.pro_key)
+        };
+
+        let (app_on, pro_key) = make_app(true).await;
+        let chart_body = r#"{"type":"bar","width":280,"height":180,"x_axis_data":["Mon","Tue"],"series_list":[{"name":"S","data":[12,30]}]}"#;
+
+        // 1. WATERMARK_ENABLED=true blocks Free custom branding (including empty string & direct markdown_report footer bypass)
+        for (method, uri, body) in [
+            ("POST", "/api/charts/svg?watermark_text=Acme", chart_body),
+            ("POST", "/api/charts/svg?watermark_text=", chart_body),
+            (
+                "POST",
+                "/api/charts/svg",
+                r#"{"type":"bar","watermark_text":"Acme","x_axis_data":["A"],"series_list":[{"name":"S","data":[1]}]}"#,
+            ),
+            (
+                "POST",
+                "/api/reports/render",
+                r##"{"markdown":"# Title\n\nBody","format":"svg","footer_text":"FreeFooter"}"##,
+            ),
+            (
+                "POST",
+                "/api/charts/short-links",
+                r##"{"type":"markdown_report","markdown":"# Title\n\nBody","footer_text":"FreeBypass"}"##,
+            ),
+        ] {
+            let res = app_on
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{method} {uri}");
+            let err_json: serde_json::Value =
+                serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(err_json["code"], "pro_key_required");
+        }
+
+        // 2. Pro Key brand validation rejects >64 chars and control chars
+        let too_long = "a".repeat(65);
+        for bad_wm in [too_long.as_str(), "bad\nline"] {
+            let bad_res = app_on
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/charts/svg")
+                        .header("X-Pro-Key", pro_key.as_str())
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "type": "bar",
+                                "watermark_text": bad_wm,
+                                "x_axis_data": ["A"],
+                                "series_list": [{"name": "S", "data": [1]}]
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bad_res.status(), StatusCode::BAD_REQUEST);
+            let bad_json: serde_json::Value =
+                serde_json::from_slice(&bad_res.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(bad_json["code"], "invalid_brand_text");
+        }
+
+        // 3. Pro Key custom watermark_text across direct SVG, fixed short link, report, and template
+        let direct_wm = app_on
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/svg?watermark_text=Acme%20%E6%95%B0%E6%8D%AE")
+                    .header("X-Pro-Key", pro_key.as_str())
+                    .body(Body::from(chart_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(direct_wm.status(), StatusCode::OK);
+        let direct_svg = String::from_utf8(
+            direct_wm
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(direct_svg.contains("class=\"charts-wm\""));
+        assert!(!direct_svg.contains(">vicanso<"));
+
+        let fixed_wm = app_on
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/charts/short-links/branded-kpi?format=svg&watermark_text=BrandShort")
+                    .header("X-Pro-Key", pro_key.as_str())
+                    .body(Body::from(chart_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fixed_wm.status(), StatusCode::OK);
+        let fixed_json: serde_json::Value =
+            serde_json::from_slice(&fixed_wm.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(fixed_json["watermarked"], true);
+        assert_eq!(fixed_json["watermark_text"], "BrandShort");
+        let fetched_fixed = app_on
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/s/branded-kpi.svg")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let fetched_svg = String::from_utf8(
+            fetched_fixed
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(fetched_svg.contains("class=\"charts-wm\""));
+
+        let report_res = app_on
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/reports/render")
+                    .header("X-Pro-Key", pro_key.as_str())
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "markdown": "# Ops\n\nSummary body.",
+                            "format": "svg",
+                            "watermark_text": "BrandReport",
+                            "footer_text": "内部日报 · Acme"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(report_res.status(), StatusCode::OK);
+        let report_svg = String::from_utf8(
+            report_res
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(report_svg.contains("class=\"charts-wm\""));
+        assert!(report_svg.contains("内部日报 · Acme"));
+
+        let report_sl = app_on
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/reports/render")
+                    .header("X-Pro-Key", pro_key.as_str())
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "markdown": "# Ops\n\nSummary body.",
+                            "format": "pdf",
+                            "short_link_id": "branded-report",
+                            "watermark_text": "BrandPDF",
+                            "footer_text": "Acme PDF Footer"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(report_sl.status(), StatusCode::OK);
+        let report_sl_json: serde_json::Value =
+            serde_json::from_slice(&report_sl.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(report_sl_json["id"], "branded-report");
+        assert_eq!(report_sl_json["is_fixed"], true);
+
+        let report_sl_pdf = app_on
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/s/branded-report.pdf")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            report_sl_pdf
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .starts_with(b"%PDF-")
+        );
+        let report_sl_svg = app_on
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/s/branded-report.svg")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let report_sl_svg_str = String::from_utf8(
+            report_sl_svg
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(report_sl_svg_str.contains("Acme PDF Footer"));
+        assert!(report_sl_svg_str.contains("class=\"charts-wm\""));
+
+        let tpl_chart_ok = app_on
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/templates/render")
+                    .header("X-Pro-Key", pro_key.as_str())
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "preset": "sql_insight",
+                            "format": "svg",
+                            "watermark_text": "TplBrand",
+                            "data": {
+                                "query_name": "ARR",
+                                "summary": "SELECT 1",
+                                "metric_label": "USD",
+                                "categories": ["CN"],
+                                "values": [100]
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tpl_chart_ok.status(), StatusCode::OK);
+        let tpl_svg = String::from_utf8(
+            tpl_chart_ok
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(tpl_svg.contains("class=\"charts-wm\""));
+
+        let tpl_bad_footer = app_on
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/templates/render")
+                    .header("X-Pro-Key", pro_key.as_str())
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "preset": "sql_insight",
+                            "format": "svg",
+                            "footer_text": "OnlyForMarkdown",
+                            "data": {
+                                "query_name": "ARR",
+                                "summary": "SELECT 1",
+                                "metric_label": "USD",
+                                "categories": ["CN"],
+                                "values": [100]
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tpl_bad_footer.status(), StatusCode::BAD_REQUEST);
+
+        // 4. Signed URL v2 binds watermark_text in HMAC and rejects tampering/stripping/injection
+        let mint_wm = app_on
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/signed-url?format=svg&watermark_text=BrandX")
+                    .header("X-Pro-Key", pro_key.as_str())
+                    .body(Body::from(chart_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mint_wm.status(), StatusCode::OK);
+        let mint_wm_json: serde_json::Value =
+            serde_json::from_slice(&mint_wm.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(mint_wm_json["watermark_text"], "BrandX");
+        let wm_path = mint_wm_json["path"].as_str().unwrap();
+        assert!(wm_path.contains("&wm=BrandX"));
+
+        let fetch_wm = app_on
+            .clone()
+            .oneshot(Request::builder().uri(wm_path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(fetch_wm.status(), StatusCode::OK);
+        let fetch_wm_svg = String::from_utf8(
+            fetch_wm
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(fetch_wm_svg.contains("class=\"charts-wm\""));
+
+        let tampered_wm = wm_path.replace("&wm=BrandX", "&wm=BrandY");
+        let stripped_wm = wm_path.replace("&wm=BrandX", "");
+        for bad_path in [tampered_wm, stripped_wm] {
+            let bad_fetch = app_on
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(&bad_path)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bad_fetch.status(), StatusCode::UNAUTHORIZED);
+            let bad_json: serde_json::Value =
+                serde_json::from_slice(&bad_fetch.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(bad_json["code"], "invalid_signature");
+        }
+
+        let mint_plain = app_on
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/signed-url?format=svg")
+                    .header("X-Pro-Key", pro_key.as_str())
+                    .body(Body::from(chart_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let mint_plain_json: serde_json::Value =
+            serde_json::from_slice(&mint_plain.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let injected_wm = format!("{}&wm=BrandX", mint_plain_json["path"].as_str().unwrap());
+        let injected_res = app_on
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&injected_wm)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(injected_res.status(), StatusCode::UNAUTHORIZED);
+
+        // 5. Self-hosted --no-watermark (WATERMARK_ENABLED=false) unlocks custom branding without Pro Key
+        let (app_off, _) = make_app(false).await;
+        let free_chart = app_off
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/charts/svg?watermark_text=Internal%20BI")
+                    .body(Body::from(chart_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(free_chart.status(), StatusCode::OK);
+        let free_chart_svg = String::from_utf8(
+            free_chart
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(free_chart_svg.contains("class=\"charts-wm\""));
+
+        let free_report = app_off
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/reports/render")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "markdown": "# Self Hosted\n\nBody.",
+                            "format": "svg",
+                            "watermark_text": "Internal BI",
+                            "footer_text": "Internal Ops"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(free_report.status(), StatusCode::OK);
+        let free_report_svg = String::from_utf8(
+            free_report
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(free_report_svg.contains("class=\"charts-wm\""));
+        assert!(free_report_svg.contains("Internal Ops"));
     }
 }

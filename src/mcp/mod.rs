@@ -31,9 +31,11 @@ use crate::config::{
 };
 use crate::controller::{
     CreateShortLinkResponse, DEFAULT_MCP_SCALE, FormatType, PersistShortLinkCoreParams,
-    encode_svg_owned, extract_and_strip_scale, extract_client_ip, extract_pro_key_from_request,
-    normalize_chart_type, persist_short_link_core, rate_limited_response, render_limits_for_tier,
-    resolve_request_origin, validate_render_input_with_limits, validate_scale,
+    encode_svg_owned, extract_and_strip_scale, extract_and_strip_watermark_text, extract_client_ip,
+    extract_pro_key_from_request, normalize_chart_type, persist_short_link_core,
+    rate_limited_response, render_limits_for_tier, resolve_request_origin,
+    validate_custom_brand_text, validate_fixed_short_link_id, validate_render_input_with_limits,
+    validate_scale,
 };
 use crate::error::HttpError;
 use crate::examples::{self, ExampleItem};
@@ -56,7 +58,7 @@ fn server_instructions() -> String {
 {CHART_SELECTION_PRINCIPLE} Prefer dedicated core JSON charts over Mermaid chart adapters whenever structured validation, dual axes, formatters, themes, or `MultiChart` alignment are needed. \
 Workflow: (1) Call `list_chart_types` (or read `charts://selection-guide` and other `charts://` resources) to inspect all {} supported chart types (including `multi` and 8 diagram DSLs: `mermaid`, `dot`, `dbml`, `wavedrom`, `svgbob`, `plantuml`, `c4`, `d2`), 10 deterministic source-format transpilers (`sources`), disambiguation rules, live themes, loaded fonts, registered GeoJSON maps, and limits. \
 (2) Call `get_chart_schema` (default `essential`) for the chosen `chart_type` to get its JSON Schema with live `theme`/`font_family`/`geo_json` enums, `selection_guide`, `disambiguation_rules`, `diagram_capabilities`, and curated examples; pass `diagram_type` with `chart_type: \"mermaid\"` to filter the {} canonical Mermaid examples (including Mermaid C4). \
-(3) Call `render_chart` for JSON charts, `validate_diagram` / `render_diagram` for diagram source text, `render_report` for multi-chart Markdown reports (multi-page A4 vector PDF or tall PNG/SVG card), `render_template` for named presets (`weekly_kpi`, `daily_inspection`, `sql_insight`, `billing_statement`, `weekly_report`) or inline templates, or `convert_source` to transpile SQL DDL / OpenAPI / JSON Schema / GraphQL / Protobuf / Markdown / Cargo / Go / npm lockfiles into Mermaid or DOT. Pass `output: \"short_link\"` on `render_chart`, `render_diagram`, `render_report`, or `render_template` to persist a reachable `/s/{{id}}` URL + `markdown_image` instead of inline blobs (`ttl` capped at 24h for Free tier; 30d default / 90d cap and unwatermarked rendering with Pro Key via `Authorization: Bearer`, `X-Pro-Key`, or `/mcp?key=`). Self-correction loop: run `validate_chart` / `validate_diagram` -> apply returned `suggestion` / `expected` / `line` fixes -> retry `render_chart` / `render_diagram`. Raster formats (`png` default, `jpeg`, `webp`) default to `scale: 2` (range `1`–`4`) and lossless RGBA PNG (`quality: 0`); vector `pdf` returns an embedded `application/pdf` blob resource (default `scale: 1`); `allow_links` defaults to `false` across all diagram languages. \
+(3) Call `render_chart` for JSON charts, `validate_diagram` / `render_diagram` for diagram source text, `render_report` for multi-chart Markdown reports (multi-page A4 vector PDF or tall PNG/SVG card), `render_template` for named presets (`weekly_kpi`, `daily_inspection`, `sql_insight`, `billing_statement`, `weekly_report`) or inline templates, or `convert_source` to transpile SQL DDL / OpenAPI / JSON Schema / GraphQL / Protobuf / Markdown / Cargo / Go / npm lockfiles into Mermaid or DOT. Pass `output: \"short_link\"` on `render_chart`, `render_diagram`, `render_report`, or `render_template` to persist a reachable `/s/{{id}}` URL + `markdown_image` instead of inline blobs (`ttl` capped at 24h for Free tier; 30d default / 90d cap and unwatermarked rendering with Pro Key via `Authorization: Bearer`, `X-Pro-Key`, or `/mcp?key=`), or pass `short_link_id` (`4..=64` chars `[A-Za-z0-9_-]`) with a Pro Key to idempotently create or update a fixed `/s/{{id}}` link in place (`revision` increments and busts ETag). Pro Keys (and self-hosted `--no-watermark` instances) can also pass `watermark_text` (or `footer_text` on reports/Markdown templates) for stateless white-label attribution. Self-correction loop: run `validate_chart` / `validate_diagram` -> apply returned `suggestion` / `expected` / `line` fixes -> retry `render_chart` / `render_diagram`. Raster formats (`png` default, `jpeg`, `webp`) default to `scale: 2` (range `1`–`4`) and lossless RGBA PNG (`quality: 0`); vector `pdf` returns an embedded `application/pdf` blob resource (default `scale: 1`); `allow_links` defaults to `false` across all diagram languages. \
 Important: If the chart contains Chinese/Japanese/Korean (CJK) text, omit `font_family` for automatic CJK fallback (`Noto Sans SC` / `CHARTS_DEFAULTCJKFONT`) or explicitly specify a loaded CJK font. \
 For whole-service/HTTP API documentation rather than single-chart rendering, read MCP resources `charts://llms.txt` (concise guide) or `charts://llms-full.txt` (complete reference); prefer `list_chart_types`, `charts://selection-guide`, and `get_chart_schema` for normal rendering to keep context compact.",
         charts_rs::version(),
@@ -349,6 +351,12 @@ struct RenderChartParams {
     /// Whether `/s/{id}` short links require an HMAC `?exp=...&sig=...` read token when `output: "short_link"`.
     #[serde(default)]
     signed_read: Option<bool>,
+    /// Optional fixed short-link ID (`4..=64` ASCII `[A-Za-z0-9_-]`, Pro Key required) to idempotently create or update `/s/{id}` in place.
+    #[serde(default)]
+    short_link_id: Option<String>,
+    /// Optional custom white-label corner badge text (max 64 single-line chars; requires Pro Key when server watermark is enabled).
+    #[serde(default)]
+    watermark_text: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -448,6 +456,12 @@ struct RenderDiagramParams {
     /// Whether `/s/{id}` short links require an HMAC `?exp=...&sig=...` read token when `output: "short_link"`.
     #[serde(default)]
     signed_read: Option<bool>,
+    /// Optional fixed short-link ID (`4..=64` ASCII `[A-Za-z0-9_-]`, Pro Key required) to idempotently create or update `/s/{id}` in place.
+    #[serde(default)]
+    short_link_id: Option<String>,
+    /// Optional custom white-label corner badge text (max 64 single-line chars; requires Pro Key when server watermark is enabled).
+    #[serde(default)]
+    watermark_text: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -484,6 +498,15 @@ struct RenderReportParams {
     /// Whether `/s/{id}` short links require an HMAC read token when `output: "short_link"`.
     #[serde(default)]
     signed_read: Option<bool>,
+    /// Optional fixed short-link ID (`4..=64` ASCII `[A-Za-z0-9_-]`, Pro Key required) to idempotently create or update `/s/{id}` in place.
+    #[serde(default)]
+    short_link_id: Option<String>,
+    /// Optional custom white-label corner badge text (max 64 single-line chars; requires Pro Key when server watermark is enabled).
+    #[serde(default)]
+    watermark_text: Option<String>,
+    /// Optional custom white-label report footer text (max 64 single-line chars; requires Pro Key when server watermark is enabled).
+    #[serde(default)]
+    footer_text: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -517,6 +540,15 @@ struct RenderTemplateParams {
     /// Whether `/s/{id}` short links require an HMAC read token when `output: "short_link"`.
     #[serde(default)]
     signed_read: Option<bool>,
+    /// Optional fixed short-link ID (`4..=64` ASCII `[A-Za-z0-9_-]`, Pro Key required) to idempotently create or update `/s/{id}` in place.
+    #[serde(default)]
+    short_link_id: Option<String>,
+    /// Optional custom white-label corner badge text (max 64 single-line chars; requires Pro Key when server watermark is enabled).
+    #[serde(default)]
+    watermark_text: Option<String>,
+    /// Optional custom white-label report footer text for Markdown templates (max 64 single-line chars; requires Pro Key when server watermark is enabled).
+    #[serde(default)]
+    footer_text: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1800,7 +1832,19 @@ fn short_link_tool_result(
         "watermarked": created.watermarked,
         "expose_meta": created.expose_meta,
         "signed_read": created.signed_read,
+        "revision": created.revision,
+        "is_fixed": created.is_fixed,
     });
+    if let Some(updated) = created.updated
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("updated".to_string(), Value::Bool(updated));
+    }
+    if let Some(wm) = created.watermark_text
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("watermark_text".to_string(), Value::String(wm));
+    }
     if let Some(font) = created.auto_font
         && let Some(obj) = payload.as_object_mut()
     {
@@ -2078,6 +2122,7 @@ impl std::fmt::Debug for ChartServer {
 }
 
 struct McpShortLinkRequest {
+    short_link_id: Option<String>,
     value: Value,
     format: FormatType,
     scale: f32,
@@ -2085,6 +2130,7 @@ struct McpShortLinkRequest {
     repair_override: Option<bool>,
     ttl: Option<u64>,
     signed_read: Option<bool>,
+    custom_watermark_text: Option<String>,
 }
 
 impl ChartServer {
@@ -2128,6 +2174,44 @@ impl ChartServer {
         }
     }
 
+    fn effective_watermark_with_custom(
+        &self,
+        tier: &AuthTier,
+        custom_wm: Option<String>,
+    ) -> WatermarkConfig {
+        match custom_wm {
+            Some(text) => WatermarkConfig {
+                enabled: true,
+                text,
+            },
+            None => self.effective_watermark(tier),
+        }
+    }
+
+    fn resolve_output_and_short_link_id(
+        &self,
+        tier: &AuthTier,
+        output: Option<McpOutputMode>,
+        short_link_id: Option<String>,
+    ) -> Result<(McpOutputMode, Option<String>), CallToolResult> {
+        let clean_id = short_link_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if let Some(id) = clean_id {
+            if matches!(output, Some(McpOutputMode::Inline)) {
+                return Err(CallToolResult::error(vec![ContentBlock::text(
+                    "cannot combine output: \"inline\" with short_link_id",
+                )]));
+            }
+            let valid_id = validate_fixed_short_link_id(tier, &id)
+                .map_err(|err| CallToolResult::error(vec![ContentBlock::text(err.message)]))?;
+            return Ok((McpOutputMode::ShortLink, Some(valid_id)));
+        }
+        Ok((output.unwrap_or_default(), None))
+    }
+
     async fn persist_mcp_short_link(
         &self,
         req_ctx: &McpRequestContext,
@@ -2140,6 +2224,7 @@ impl ChartServer {
             normalize_env: &self.normalize_env,
             origin: req_ctx.origin.as_deref(),
             tier: req_ctx.tier.clone(),
+            short_link_id: req.short_link_id.as_deref(),
             value: req.value,
             format: req.format,
             scale: req.scale,
@@ -2148,6 +2233,7 @@ impl ChartServer {
             ttl: req.ttl,
             expose_meta: None,
             signed_read: req.signed_read.unwrap_or(false),
+            custom_watermark_text: req.custom_watermark_text,
         })
         .await
         .map_err(|err| CallToolResult::error(vec![ContentBlock::text(err.message)]))
@@ -2170,9 +2256,34 @@ impl ChartServer {
             output,
             ttl,
             signed_read,
+            short_link_id,
+            watermark_text,
+            footer_text,
         } = params;
         let format: FormatType = format.unwrap_or(ImageFormat::Pdf).into();
-        let output = output.unwrap_or_default();
+        let (output, clean_short_link_id) =
+            match self.resolve_output_and_short_link_id(&req_ctx.tier, output, short_link_id) {
+                Ok(res) => res,
+                Err(err_res) => return Ok(err_res),
+            };
+        let custom_wm = match validate_custom_brand_text(
+            &self.watermark,
+            &req_ctx.tier,
+            watermark_text.as_deref(),
+            "watermark_text",
+        ) {
+            Ok(wm) => wm,
+            Err(err) => return Ok(CallToolResult::error(vec![ContentBlock::text(err.message)])),
+        };
+        let custom_footer = match validate_custom_brand_text(
+            &self.watermark,
+            &req_ctx.tier,
+            footer_text.as_deref(),
+            "footer_text",
+        ) {
+            Ok(ft) => ft,
+            Err(err) => return Ok(CallToolResult::error(vec![ContentBlock::text(err.message)])),
+        };
         let limits = render_limits_for_tier(&req_ctx.tier, self.pro_keys.config());
         if markdown.len() > limits.max_json_bytes {
             return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
@@ -2215,6 +2326,9 @@ impl ChartServer {
             {
                 obj.insert("font_family".to_string(), Value::String(ff));
             }
+            if let Some(ft) = custom_footer {
+                obj.insert("footer_text".to_string(), Value::String(ft));
+            }
             if let Some(r) = repair_override {
                 obj.insert("repair".to_string(), json!(r));
             }
@@ -2224,6 +2338,7 @@ impl ChartServer {
                 .persist_mcp_short_link(
                     req_ctx,
                     McpShortLinkRequest {
+                        short_link_id: clean_short_link_id,
                         value: Value::Object(obj),
                         format,
                         scale,
@@ -2231,6 +2346,7 @@ impl ChartServer {
                         repair_override,
                         ttl,
                         signed_read,
+                        custom_watermark_text: custom_wm,
                     },
                 )
                 .await
@@ -2240,7 +2356,9 @@ impl ChartServer {
             };
         }
 
-        let wm_text = if !req_ctx.tier.is_pro() && self.watermark.enabled {
+        let wm_text = if custom_wm.is_some() {
+            custom_wm
+        } else if !req_ctx.tier.is_pro() && self.watermark.enabled {
             let trimmed = self.watermark.text.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_string())
         } else {
@@ -2260,6 +2378,7 @@ impl ChartServer {
                     scale,
                     repair,
                     watermark_text: wm_text.as_deref(),
+                    footer_text: custom_footer.as_deref(),
                 },
                 &limits,
                 &norm_env,
@@ -2452,9 +2571,30 @@ impl ChartServer {
             Ok(s) => s,
             Err(err) => return Ok(CallToolResult::error(vec![ContentBlock::text(err.message)])),
         };
+        let opt_wm = match extract_and_strip_watermark_text(&mut value) {
+            Ok(w) => w,
+            Err(err) => return Ok(CallToolResult::error(vec![ContentBlock::text(err.message)])),
+        };
+        let (output, clean_short_link_id) = match self.resolve_output_and_short_link_id(
+            &req_ctx.tier,
+            params.output,
+            params.short_link_id,
+        ) {
+            Ok(res) => res,
+            Err(err_res) => return Ok(err_res),
+        };
+        let custom_wm = match validate_custom_brand_text(
+            &self.watermark,
+            &req_ctx.tier,
+            params.watermark_text.as_deref().or(opt_wm.as_deref()),
+            "watermark_text",
+        ) {
+            Ok(wm) => wm,
+            Err(err) => return Ok(CallToolResult::error(vec![ContentBlock::text(err.message)])),
+        };
         let effective_scale = params.scale.or(body_scale);
 
-        if matches!(params.output.unwrap_or_default(), McpOutputMode::ShortLink) {
+        if matches!(output, McpOutputMode::ShortLink) {
             let scale = match resolve_mcp_scale(format, params.scale, body_scale) {
                 Ok(s) => s,
                 Err(err_res) => return Ok(err_res),
@@ -2466,6 +2606,7 @@ impl ChartServer {
                 .persist_mcp_short_link(
                     &req_ctx,
                     McpShortLinkRequest {
+                        short_link_id: clean_short_link_id,
                         value,
                         format,
                         scale,
@@ -2473,6 +2614,7 @@ impl ChartServer {
                         repair_override: params.repair,
                         ttl: params.ttl,
                         signed_read: params.signed_read,
+                        custom_watermark_text: custom_wm,
                     },
                 )
                 .await
@@ -2509,7 +2651,7 @@ impl ChartServer {
                 extra_warnings: Vec::new(),
                 report,
                 loaded_fonts: loaded,
-                watermark: self.effective_watermark(&req_ctx.tier),
+                watermark: self.effective_watermark_with_custom(&req_ctx.tier, custom_wm),
                 norm_env: self.normalize_env.clone(),
             },
         )
@@ -2576,6 +2718,23 @@ impl ChartServer {
         let req_ctx = extract_mcp_request_context(&ext);
         let lang: charts_rs::DiagramLanguage = params.language.into();
         let format: FormatType = params.format.into();
+        let (output, clean_short_link_id) = match self.resolve_output_and_short_link_id(
+            &req_ctx.tier,
+            params.output,
+            params.short_link_id,
+        ) {
+            Ok(res) => res,
+            Err(err_res) => return Ok(err_res),
+        };
+        let custom_wm = match validate_custom_brand_text(
+            &self.watermark,
+            &req_ctx.tier,
+            params.watermark_text.as_deref(),
+            "watermark_text",
+        ) {
+            Ok(wm) => wm,
+            Err(err) => return Ok(CallToolResult::error(vec![ContentBlock::text(err.message)])),
+        };
         let limits = render_limits_for_tier(&req_ctx.tier, self.pro_keys.config());
 
         let mut options = Map::new();
@@ -2665,7 +2824,7 @@ impl ChartServer {
             .collect();
 
         options.insert("source".to_string(), Value::String(repaired_source));
-        if matches!(params.output.unwrap_or_default(), McpOutputMode::ShortLink) {
+        if matches!(output, McpOutputMode::ShortLink) {
             let scale = match resolve_mcp_scale(format, params.scale, None) {
                 Ok(s) => s,
                 Err(err_res) => return Ok(err_res),
@@ -2676,6 +2835,7 @@ impl ChartServer {
                 .persist_mcp_short_link(
                     &req_ctx,
                     McpShortLinkRequest {
+                        short_link_id: clean_short_link_id,
                         value: Value::Object(options),
                         format,
                         scale,
@@ -2683,6 +2843,7 @@ impl ChartServer {
                         repair_override: params.repair,
                         ttl: params.ttl,
                         signed_read: params.signed_read,
+                        custom_watermark_text: custom_wm,
                     },
                 )
                 .await
@@ -2707,7 +2868,7 @@ impl ChartServer {
                 extra_warnings,
                 report,
                 loaded_fonts: loaded,
-                watermark: self.effective_watermark(&req_ctx.tier),
+                watermark: self.effective_watermark_with_custom(&req_ctx.tier, custom_wm),
                 norm_env: self.normalize_env.clone(),
             },
         )
@@ -2778,7 +2939,6 @@ impl ChartServer {
             }
         };
 
-        let output = params.output.unwrap_or_default();
         match spec {
             TemplateSpec::Markdown(md_tpl) => {
                 let bound_md = match template::bind_markdown_template(&md_tpl, &params.data) {
@@ -2798,14 +2958,53 @@ impl ChartServer {
                         scale: params.scale,
                         quality: params.quality,
                         repair: params.repair,
-                        output: Some(output),
+                        output: params.output,
                         ttl: params.ttl,
                         signed_read: params.signed_read,
+                        short_link_id: params.short_link_id,
+                        watermark_text: params.watermark_text,
+                        footer_text: params.footer_text,
                     },
                 )
                 .await
             }
             TemplateSpec::ChartJson(tpl) => {
+                let (output, clean_short_link_id) = match self.resolve_output_and_short_link_id(
+                    &req_ctx.tier,
+                    params.output,
+                    params.short_link_id,
+                ) {
+                    Ok(res) => res,
+                    Err(err_res) => return Ok(err_res),
+                };
+                let custom_wm = match validate_custom_brand_text(
+                    &self.watermark,
+                    &req_ctx.tier,
+                    params.watermark_text.as_deref(),
+                    "watermark_text",
+                ) {
+                    Ok(wm) => wm,
+                    Err(err) => {
+                        return Ok(CallToolResult::error(vec![ContentBlock::text(err.message)]));
+                    }
+                };
+                let custom_footer = match validate_custom_brand_text(
+                    &self.watermark,
+                    &req_ctx.tier,
+                    params.footer_text.as_deref(),
+                    "footer_text",
+                ) {
+                    Ok(ft) => ft,
+                    Err(err) => {
+                        return Ok(CallToolResult::error(vec![ContentBlock::text(err.message)]));
+                    }
+                };
+                if custom_footer.is_some() {
+                    return Ok(CallToolResult::error(vec![ContentBlock::text(
+                        "`footer_text` is only supported for Markdown report templates; use `watermark_text` for charts",
+                    )]));
+                }
+
                 let mut bound = match template::bind_chart_template(&tpl, &params.data) {
                     Ok(val) => val,
                     Err(err) => {
@@ -2817,6 +3016,29 @@ impl ChartServer {
                     Ok(s) => s,
                     Err(err) => {
                         return Ok(CallToolResult::error(vec![ContentBlock::text(err.message)]));
+                    }
+                };
+                let tpl_wm = match extract_and_strip_watermark_text(&mut bound) {
+                    Ok(w) => w,
+                    Err(err) => {
+                        return Ok(CallToolResult::error(vec![ContentBlock::text(err.message)]));
+                    }
+                };
+                let custom_wm = if custom_wm.is_some() {
+                    custom_wm
+                } else {
+                    match validate_custom_brand_text(
+                        &self.watermark,
+                        &req_ctx.tier,
+                        tpl_wm.as_deref(),
+                        "watermark_text",
+                    ) {
+                        Ok(wm) => wm,
+                        Err(err) => {
+                            return Ok(CallToolResult::error(vec![ContentBlock::text(
+                                err.message,
+                            )]));
+                        }
                     }
                 };
                 let scale = match resolve_mcp_scale(format, params.scale, body_scale) {
@@ -2857,6 +3079,7 @@ impl ChartServer {
                         .persist_mcp_short_link(
                             &req_ctx,
                             McpShortLinkRequest {
+                                short_link_id: clean_short_link_id,
                                 value: bound,
                                 format,
                                 scale,
@@ -2864,6 +3087,7 @@ impl ChartServer {
                                 repair_override: params.repair,
                                 ttl: params.ttl,
                                 signed_read: params.signed_read,
+                                custom_watermark_text: custom_wm,
                             },
                         )
                         .await
@@ -2905,7 +3129,7 @@ impl ChartServer {
                         extra_warnings: Vec::new(),
                         report,
                         loaded_fonts: loaded,
-                        watermark: self.effective_watermark(&req_ctx.tier),
+                        watermark: self.effective_watermark_with_custom(&req_ctx.tier, custom_wm),
                         norm_env: self.normalize_env.clone(),
                     },
                 )
@@ -3355,6 +3579,8 @@ mod tests {
                     output: None,
                     ttl: None,
                     signed_read: None,
+                    short_link_id: None,
+                    watermark_text: None,
                 }),
             )
             .await
@@ -3413,6 +3639,8 @@ mod tests {
                     output: None,
                     ttl: None,
                     signed_read: None,
+                    short_link_id: None,
+                    watermark_text: None,
                 }),
             )
             .await
@@ -3712,6 +3940,8 @@ mod tests {
                     output: None,
                     ttl: None,
                     signed_read: None,
+                    short_link_id: None,
+                    watermark_text: None,
                 }),
             )
             .await
@@ -3734,6 +3964,8 @@ mod tests {
                     output: None,
                     ttl: None,
                     signed_read: None,
+                    short_link_id: None,
+                    watermark_text: None,
                 }),
             )
             .await
@@ -3761,6 +3993,8 @@ mod tests {
                     output: None,
                     ttl: None,
                     signed_read: None,
+                    short_link_id: None,
+                    watermark_text: None,
                 }),
             )
             .await
@@ -3785,6 +4019,8 @@ mod tests {
                     output: None,
                     ttl: None,
                     signed_read: None,
+                    short_link_id: None,
+                    watermark_text: None,
                 }),
             )
             .await
@@ -3809,6 +4045,8 @@ mod tests {
                     output: None,
                     ttl: None,
                     signed_read: None,
+                    short_link_id: None,
+                    watermark_text: None,
                 }),
             )
             .await
@@ -3841,6 +4079,8 @@ mod tests {
                     output: None,
                     ttl: None,
                     signed_read: None,
+                    short_link_id: None,
+                    watermark_text: None,
                 }),
             )
             .await
@@ -3863,6 +4103,8 @@ mod tests {
                     output: None,
                     ttl: None,
                     signed_read: None,
+                    short_link_id: None,
+                    watermark_text: None,
                 }),
             )
             .await
@@ -3898,6 +4140,8 @@ mod tests {
                     output: None,
                     ttl: None,
                     signed_read: None,
+                    short_link_id: None,
+                    watermark_text: None,
                 }),
             )
             .await
@@ -3937,6 +4181,8 @@ mod tests {
                         output: None,
                         ttl: None,
                         signed_read: None,
+                        short_link_id: None,
+                        watermark_text: None,
                     }),
                 )
                 .await
@@ -4009,6 +4255,8 @@ mod tests {
                     output: None,
                     ttl: None,
                     signed_read: None,
+                    short_link_id: None,
+                    watermark_text: None,
                 }),
             )
             .await
@@ -4045,6 +4293,8 @@ mod tests {
                     output: None,
                     ttl: None,
                     signed_read: None,
+                    short_link_id: None,
+                    watermark_text: None,
                 }),
             )
             .await
@@ -4244,6 +4494,8 @@ mod tests {
                     output: None,
                     ttl: None,
                     signed_read: None,
+                    short_link_id: None,
+                    watermark_text: None,
                 }),
             )
             .await
@@ -4306,6 +4558,8 @@ mod tests {
                         output: None,
                         ttl: None,
                         signed_read: None,
+                        short_link_id: None,
+                        watermark_text: None,
                     }),
                 )
                 .await
@@ -4368,6 +4622,8 @@ mod tests {
                     output: None,
                     ttl: None,
                     signed_read: None,
+                    short_link_id: None,
+                    watermark_text: None,
                 }),
             )
             .await
@@ -4386,6 +4642,8 @@ mod tests {
                     output: None,
                     ttl: None,
                     signed_read: None,
+                    short_link_id: None,
+                    watermark_text: None,
                 }),
             )
             .await
@@ -4416,6 +4674,8 @@ mod tests {
                     output: None,
                     ttl: None,
                     signed_read: None,
+                    short_link_id: None,
+                    watermark_text: None,
                 }),
             )
             .await
@@ -4506,6 +4766,8 @@ mod tests {
                     output: None,
                     ttl: None,
                     signed_read: None,
+                    short_link_id: None,
+                    watermark_text: None,
                 }),
             )
             .await
@@ -4533,6 +4795,8 @@ mod tests {
                     output: None,
                     ttl: None,
                     signed_read: None,
+                    short_link_id: None,
+                    watermark_text: None,
                 }),
             )
             .await
@@ -4555,6 +4819,8 @@ mod tests {
                     output: None,
                     ttl: None,
                     signed_read: None,
+                    short_link_id: None,
+                    watermark_text: None,
                 }),
             )
             .await
@@ -4578,6 +4844,8 @@ mod tests {
                     output: None,
                     ttl: None,
                     signed_read: None,
+                    short_link_id: None,
+                    watermark_text: None,
                 }),
             )
             .await
@@ -4614,6 +4882,8 @@ mod tests {
                     output: None,
                     ttl: None,
                     signed_read: None,
+                    short_link_id: None,
+                    watermark_text: None,
                 }),
             )
             .await
@@ -4653,6 +4923,8 @@ mod tests {
                     output: None,
                     ttl: None,
                     signed_read: None,
+                    short_link_id: None,
+                    watermark_text: None,
                 }),
             )
             .await
@@ -4694,6 +4966,8 @@ mod tests {
                     output: None,
                     ttl: None,
                     signed_read: None,
+                    short_link_id: None,
+                    watermark_text: None,
                 }),
             )
             .await
@@ -4734,6 +5008,8 @@ mod tests {
                     output: None,
                     ttl: None,
                     signed_read: None,
+                    short_link_id: None,
+                    watermark_text: None,
                 }),
             )
             .await
@@ -4755,6 +5031,8 @@ mod tests {
                     output: None,
                     ttl: None,
                     signed_read: None,
+                    short_link_id: None,
+                    watermark_text: None,
                 }),
             )
             .await
@@ -4785,6 +5063,8 @@ mod tests {
                     output: None,
                     ttl: None,
                     signed_read: None,
+                    short_link_id: None,
+                    watermark_text: None,
                 }),
             )
             .await
@@ -4826,6 +5106,8 @@ mod tests {
                     output: None,
                     ttl: None,
                     signed_read: None,
+                    short_link_id: None,
+                    watermark_text: None,
                 }),
             )
             .await
@@ -4843,6 +5125,8 @@ mod tests {
                     output: None,
                     ttl: None,
                     signed_read: None,
+                    short_link_id: None,
+                    watermark_text: None,
                 }),
             )
             .await
@@ -4893,6 +5177,8 @@ mod tests {
                     output: Some(McpOutputMode::ShortLink),
                     ttl: None,
                     signed_read: None,
+                    short_link_id: None,
+                    watermark_text: None,
                 }),
             )
             .await
@@ -4941,6 +5227,8 @@ mod tests {
                     output: Some(McpOutputMode::ShortLink),
                     ttl: None,
                     signed_read: None,
+                    short_link_id: None,
+                    watermark_text: None,
                 }),
             )
             .await
@@ -4967,6 +5255,9 @@ mod tests {
                     output: None,
                     ttl: None,
                     signed_read: None,
+                    short_link_id: None,
+                    watermark_text: None,
+                    footer_text: None,
                 }),
             )
             .await
@@ -5006,6 +5297,9 @@ mod tests {
                     output: Some(McpOutputMode::ShortLink),
                     ttl: None,
                     signed_read: None,
+                    short_link_id: None,
+                    watermark_text: None,
+                    footer_text: None,
                 }),
             )
             .await
@@ -5041,6 +5335,9 @@ mod tests {
                     output: None,
                     ttl: None,
                     signed_read: None,
+                    short_link_id: None,
+                    watermark_text: None,
+                    footer_text: None,
                 }),
             )
             .await
@@ -5070,6 +5367,9 @@ mod tests {
                     output: Some(McpOutputMode::ShortLink),
                     ttl: None,
                     signed_read: None,
+                    short_link_id: None,
+                    watermark_text: None,
+                    footer_text: None,
                 }),
             )
             .await
@@ -5424,6 +5724,8 @@ mod tests {
                     output: None,
                     ttl: None,
                     signed_read: None,
+                    short_link_id: None,
+                    watermark_text: None,
                 }),
             )
             .await
@@ -5450,6 +5752,8 @@ mod tests {
                     output: None,
                     ttl: None,
                     signed_read: None,
+                    short_link_id: None,
+                    watermark_text: None,
                 }),
             )
             .await
@@ -5478,6 +5782,8 @@ mod tests {
                     output: None,
                     ttl: None,
                     signed_read: None,
+                    short_link_id: None,
+                    watermark_text: None,
                 }),
             )
             .await
@@ -5577,6 +5883,8 @@ mod tests {
                     output: None,
                     ttl: None,
                     signed_read: None,
+                    short_link_id: None,
+                    watermark_text: None,
                 }),
             )
             .await
@@ -5594,6 +5902,325 @@ mod tests {
             !charts_rs::list_geo_json()
                 .iter()
                 .any(|m| m == "mcp_env_map")
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_fixed_short_link_upsert_and_white_label_branding() {
+        use crate::config::ProKeyConfig;
+        use axum::http::{StatusCode, header};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let store: Arc<dyn ShortLinkStore> = Arc::new(MemoryStore::new(64));
+        let short_links = Arc::new(ShortLinkService::new(
+            store,
+            ShortLinkConfig {
+                base_url: String::new(),
+                ..Default::default()
+            },
+        ));
+        let pro_keys = Arc::new(ProKeyService::new_memory(ProKeyConfig {
+            master_secret: "mcp-fixed-secret".to_string(),
+            free_rpm: 0,
+            pro_rpm: 0,
+            ..Default::default()
+        }));
+        let key_a = pro_keys.issue(Some("mcp_a"), "MCP A", 30).await.unwrap();
+        let key_b = pro_keys.issue(Some("mcp_b"), "MCP B", 30).await.unwrap();
+        let wm_on = WatermarkConfig {
+            enabled: true,
+            text: "vicanso".to_string(),
+        };
+
+        let app = Router::new()
+            .merge(crate::controller::new_router_with_services_and_watermark(
+                short_links.clone(),
+                pro_keys.clone(),
+                wm_on.clone(),
+            ))
+            .nest(
+                "/mcp",
+                new_mcp_router_with_services_and_watermark(
+                    short_links.clone(),
+                    pro_keys.clone(),
+                    wm_on,
+                ),
+            );
+
+        let mcp_call = |bearer: Option<&str>, body: Value| {
+            let mut builder = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::HOST, "mcp.example.com")
+                .header("x-forwarded-proto", "https")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ACCEPT, "application/json, text/event-stream");
+            if let Some(tok) = bearer {
+                builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+            }
+            builder.body(Body::from(body.to_string())).unwrap()
+        };
+
+        let call_tool = |id: i64, name: &str, args: Value| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": name,
+                    "arguments": args,
+                }
+            })
+        };
+
+        // 1. Free caller rejected on short_link_id and custom watermark_text
+        for (idx, args) in [
+            json!({
+                "chart_type": "bar",
+                "short_link_id": "mcp-kpi",
+                "options": { "x_axis_data": ["A"], "series_list": [{ "name": "S", "data": [1] }] }
+            }),
+            json!({
+                "chart_type": "bar",
+                "format": "svg",
+                "watermark_text": "Acme",
+                "options": { "x_axis_data": ["A"], "series_list": [{ "name": "S", "data": [1] }] }
+            }),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let res = app
+                .clone()
+                .oneshot(mcp_call(
+                    None,
+                    call_tool(idx as i64 + 1, "render_chart", args),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let rpc: Value =
+                serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(rpc["result"]["isError"], true);
+            assert!(
+                rpc["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Pro Key")
+            );
+        }
+
+        // 2. Pro Key A creates fixed short link via render_chart and updates in place via render_diagram
+        let create_res = app
+            .clone()
+            .oneshot(mcp_call(
+                Some(&key_a.pro_key),
+                call_tool(
+                    10,
+                    "render_chart",
+                    json!({
+                        "chart_type": "bar",
+                        "format": "svg",
+                        "short_link_id": "mcp-kpi",
+                        "watermark_text": "MCP Brand",
+                        "options": { "x_axis_data": ["Mon"], "series_list": [{ "name": "S", "data": [5] }] }
+                    }),
+                ),
+            ))
+            .await
+            .unwrap();
+        let create_rpc: Value =
+            serde_json::from_slice(&create_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_ne!(create_rpc["result"]["isError"], true);
+        let create_meta: Value =
+            serde_json::from_str(create_rpc["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(create_meta["id"], "mcp-kpi");
+        assert_eq!(create_meta["revision"], 1);
+        assert_eq!(create_meta["is_fixed"], true);
+        assert_eq!(create_meta["updated"], false);
+        assert_eq!(create_meta["watermark_text"], "MCP Brand");
+
+        let update_res = app
+            .clone()
+            .oneshot(mcp_call(
+                Some(&key_a.pro_key),
+                call_tool(
+                    11,
+                    "render_diagram",
+                    json!({
+                        "language": "mermaid",
+                        "source": "flowchart LR\n  A --> B",
+                        "format": "svg",
+                        "short_link_id": "mcp-kpi",
+                        "watermark_text": "MCP Brand v2"
+                    }),
+                ),
+            ))
+            .await
+            .unwrap();
+        let update_rpc: Value =
+            serde_json::from_slice(&update_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_ne!(update_rpc["result"]["isError"], true);
+        let update_meta: Value =
+            serde_json::from_str(update_rpc["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(update_meta["id"], "mcp-kpi");
+        assert_eq!(update_meta["revision"], 2);
+        assert_eq!(update_meta["is_fixed"], true);
+        assert_eq!(update_meta["updated"], true);
+        assert_eq!(update_meta["watermark_text"], "MCP Brand v2");
+
+        // 3. Pro Key B cannot overwrite Pro Key A's fixed link
+        let steal_res = app
+            .clone()
+            .oneshot(mcp_call(
+                Some(&key_b.pro_key),
+                call_tool(
+                    12,
+                    "render_chart",
+                    json!({
+                        "chart_type": "bar",
+                        "short_link_id": "mcp-kpi",
+                        "options": { "x_axis_data": ["A"], "series_list": [{ "name": "S", "data": [9] }] }
+                    }),
+                ),
+            ))
+            .await
+            .unwrap();
+        let steal_rpc: Value =
+            serde_json::from_slice(&steal_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(steal_rpc["result"]["isError"], true);
+
+        // 4. Pro Key render_report (inline SVG with watermark_text + footer_text) and render_template (fixed link)
+        let rep_res = app
+            .clone()
+            .oneshot(mcp_call(
+                Some(&key_a.pro_key),
+                call_tool(
+                    13,
+                    "render_report",
+                    json!({
+                        "markdown": "# MCP Report\n\nAll green.",
+                        "format": "svg",
+                        "watermark_text": "RepWM",
+                        "footer_text": "RepFooter"
+                    }),
+                ),
+            ))
+            .await
+            .unwrap();
+        let rep_rpc: Value =
+            serde_json::from_slice(&rep_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let rep_svg = rep_rpc["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(rep_svg.contains("class=\"charts-wm\""));
+        assert!(rep_svg.contains("RepFooter"));
+
+        let tpl_res = app
+            .clone()
+            .oneshot(mcp_call(
+                Some(&key_a.pro_key),
+                call_tool(
+                    14,
+                    "render_template",
+                    json!({
+                        "preset": "weekly_report",
+                        "format": "svg",
+                        "short_link_id": "mcp-weekly",
+                        "watermark_text": "TplWM",
+                        "footer_text": "TplFooter",
+                        "data": {
+                            "title": "Q3 Weekly",
+                            "period": "2026-W30",
+                            "periods": ["W1", "W2"],
+                            "series": [{ "name": "Users", "data": [10, 20] }],
+                            "rows": [{ "name": "API", "value": "99.9%" }]
+                        }
+                    }),
+                ),
+            ))
+            .await
+            .unwrap();
+        let tpl_rpc: Value =
+            serde_json::from_slice(&tpl_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_ne!(tpl_rpc["result"]["isError"], true);
+        let tpl_meta: Value =
+            serde_json::from_str(tpl_rpc["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(tpl_meta["id"], "mcp-weekly");
+        assert_eq!(tpl_meta["revision"], 1);
+        assert_eq!(tpl_meta["is_fixed"], true);
+
+        let fetched_tpl = app
+            .oneshot(
+                Request::builder()
+                    .uri("/s/mcp-weekly.svg")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let fetched_tpl_svg = String::from_utf8(
+            fetched_tpl
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(fetched_tpl_svg.contains("TplFooter"));
+        assert!(fetched_tpl_svg.contains("class=\"charts-wm\""));
+
+        // 5. Self-hosted --no-watermark unlocks watermark_text without Pro Key on MCP
+        let server_no_wm = ChartServer::new_with_services(
+            short_links,
+            pro_keys,
+            NormalizeEnv::Runtime,
+            WatermarkConfig {
+                enabled: false,
+                text: "vicanso".to_string(),
+            },
+        );
+        let mut bar_opts = Map::new();
+        bar_opts.insert("x_axis_data".to_string(), json!(["A"]));
+        bar_opts.insert(
+            "series_list".to_string(),
+            json!([{ "name": "S", "data": [1] }]),
+        );
+        let free_selfhost = server_no_wm
+            .render_chart(
+                rmcp::model::Extensions::default(),
+                Parameters(RenderChartParams {
+                    chart_type: ChartType::Bar,
+                    options: bar_opts,
+                    format: ImageFormat::Svg,
+                    scale: None,
+                    repair: None,
+                    output: None,
+                    ttl: None,
+                    signed_read: None,
+                    short_link_id: None,
+                    watermark_text: Some("SelfHost".to_string()),
+                }),
+            )
+            .await
+            .unwrap();
+        assert_ne!(free_selfhost.is_error, Some(true));
+        assert!(
+            free_selfhost.content[0]
+                .as_text()
+                .unwrap()
+                .text
+                .contains("class=\"charts-wm\"")
         );
     }
 }

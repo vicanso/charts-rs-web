@@ -44,9 +44,12 @@ CREATE TABLE IF NOT EXISTS chart_short_links (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     expires_at TIMESTAMPTZ NULL,
     watermarked BOOLEAN NOT NULL DEFAULT FALSE,
+    watermark_text VARCHAR(128) NULL,
     owner_key_id VARCHAR(128) NULL,
     expose_meta BOOLEAN NOT NULL DEFAULT TRUE,
-    require_read_sig BOOLEAN NOT NULL DEFAULT FALSE
+    require_read_sig BOOLEAN NOT NULL DEFAULT FALSE,
+    revision BIGINT NOT NULL DEFAULT 1,
+    is_fixed BOOLEAN NOT NULL DEFAULT FALSE
 );
 
 CREATE TABLE IF NOT EXISTS chart_pro_keys (
@@ -69,9 +72,12 @@ CREATE TABLE IF NOT EXISTS `chart_short_links` (
     `created_at` DATETIME NOT NULL,
     `expires_at` DATETIME NULL,
     `watermarked` BOOLEAN NOT NULL DEFAULT FALSE,
+    `watermark_text` VARCHAR(128) NULL,
     `owner_key_id` VARCHAR(128) NULL,
     `expose_meta` BOOLEAN NOT NULL DEFAULT TRUE,
     `require_read_sig` BOOLEAN NOT NULL DEFAULT FALSE,
+    `revision` BIGINT UNSIGNED NOT NULL DEFAULT 1,
+    `is_fixed` BOOLEAN NOT NULL DEFAULT FALSE,
     UNIQUE KEY `uk_short_id` (`short_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 

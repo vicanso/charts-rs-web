@@ -965,12 +965,15 @@ pub fn resolve_report_font_family(
     requested: Option<&str>,
     markdown: &str,
     title: Option<&str>,
+    footer_text: Option<&str>,
     norm_env: &NormalizeEnv,
 ) -> (String, Option<String>) {
     if let Some(explicit) = requested.map(str::trim).filter(|s| !s.is_empty()) {
         return (explicit.to_string(), None);
     }
-    let has_cjk = str_contains_cjk(markdown) || title.is_some_and(str_contains_cjk);
+    let has_cjk = str_contains_cjk(markdown)
+        || title.is_some_and(str_contains_cjk)
+        || footer_text.is_some_and(str_contains_cjk);
     if has_cjk {
         let cfg = norm_env.config();
         let loaded = norm_env.loaded_fonts();
@@ -1469,6 +1472,7 @@ pub fn render_a4_page_svgs(
     theme_name: Option<&str>,
     font_family: &str,
     watermark_text: Option<&str>,
+    footer_text: Option<&str>,
 ) -> Result<Vec<String>, HttpError> {
     let raw_theme = theme_name.unwrap_or("light").trim();
     let is_light = charts_rs::get_theme(if raw_theme.is_empty() {
@@ -1610,11 +1614,14 @@ pub fn render_a4_page_svgs(
             footer_y - 12.0,
             palette.border,
         ));
+        let footer_label = match footer_text.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(ft) => format!("{} / {total_pages}  ·  {}", page_idx + 1, xml_escape(ft)),
+            None => format!("{} / {total_pages}", page_idx + 1),
+        };
         svg.push_str(&format!(
-            "<text x=\"{PDF_MARGIN_X:.2}\" y=\"{footer_y:.2}\" font-family=\"{}\" font-size=\"9\" fill=\"{}\">{} / {total_pages}</text>",
+            "<text x=\"{PDF_MARGIN_X:.2}\" y=\"{footer_y:.2}\" font-family=\"{}\" font-size=\"9\" fill=\"{}\">{footer_label}</text>",
             xml_escape(font_family),
             palette.muted,
-            page_idx + 1,
         ));
         svg.push_str("</svg>");
 
@@ -1628,6 +1635,7 @@ pub fn render_a4_page_svgs(
 }
 
 /// Compose all blocks into one continuous tall SVG card (for `svg` / `png` / `webp` / `jpeg` / `avif`).
+#[allow(clippy::too_many_arguments)]
 pub fn render_tall_card_svg(
     blocks: &[ReportBlock],
     graphics: &[Option<RenderedGraphic>],
@@ -1635,6 +1643,7 @@ pub fn render_tall_card_svg(
     theme_name: Option<&str>,
     font_family: &str,
     watermark_text: Option<&str>,
+    footer_text: Option<&str>,
 ) -> String {
     let raw_theme = theme_name.unwrap_or("light").trim();
     let is_light = charts_rs::get_theme(if raw_theme.is_empty() {
@@ -1667,6 +1676,15 @@ pub fn render_tall_card_svg(
             }
         }
     }
+
+    let clean_footer = footer_text.map(str::trim).filter(|s| !s.is_empty());
+    let footer_top_y = if clean_footer.is_some() {
+        let y = cur_y + 8.0;
+        cur_y += 28.0;
+        Some(y)
+    } else {
+        None
+    };
 
     let total_height = (cur_y + CARD_BOTTOM_MARGIN).max(200.0);
     let mut svg = String::with_capacity(16384);
@@ -1719,6 +1737,21 @@ pub fn render_tall_card_svg(
                 },
             );
         }
+    }
+
+    if let (Some(ft), Some(fy)) = (clean_footer, footer_top_y) {
+        svg.push_str(&format!(
+            "<line x1=\"{CARD_MARGIN_X:.2}\" y1=\"{fy:.2}\" x2=\"{:.2}\" y2=\"{fy:.2}\" stroke=\"{}\" stroke-width=\"0.8\"/>",
+            TALL_CARD_WIDTH - CARD_MARGIN_X,
+            palette.border,
+        ));
+        svg.push_str(&format!(
+            "<text x=\"{CARD_MARGIN_X:.2}\" y=\"{:.2}\" font-family=\"{}\" font-size=\"10.5\" fill=\"{}\">{}</text>",
+            fy + 16.0,
+            xml_escape(font_family),
+            palette.muted,
+            xml_escape(ft),
+        ));
     }
 
     svg.push_str("</svg>");

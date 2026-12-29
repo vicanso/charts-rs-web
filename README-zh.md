@@ -23,7 +23,7 @@
 - **Web 工作台与图库**：内置 React + Monaco 编辑器，提供 129 个示例（73 个图表变体 + 29 个 Mermaid + 17 个架构与 DSL 图表 + 10 个工程源格式），支持全 8 种 DSL 与 10 种工程源格式的源码 / `JSON` 双编辑模式、一键源格式转译导入、**工作流接入**弹窗（`localStorage` 持久化 Pro Key、cURL、Dify/Coze OpenAPI、n8n、飞书/企微卡片一键复制）、明暗主题同步及短链分享（`/s/{id}` 与 `/?s={id}`）。
 - **默认入参规范化、多图 Markdown 报表与模板引擎**：含中文时自动匹配 CJK 默认字体（`CHARTS_DEFAULTCJKFONT` / `Noto Sans SC`）并默认执行确定性入参修复（保留严格只读校验接口 `POST /api/charts/validate`）；内置无状态多图 Markdown 报表引擎（`POST /api/reports/render` 输出多页 A4 矢量 PDF 或长图）与类型安全预设模板系统（`GET /api/presets`、`POST /api/templates/render`）。
 - **无状态 MCP Server（`/mcp`）、OpenAPI（`/openapi.json`）与 LLM 文档（`/llms.txt`）**：Streamable HTTP MCP 支持可选 Pro Key 鉴权与限流，提供 9 个工具（`list_chart_types`、`get_chart_schema`、`validate_chart`、`render_chart`、`validate_diagram`、`render_diagram`、`render_report`、`render_template`、`convert_source`，均支持 `output: "short_link"`）与 11 个 `charts://` 资源/模板，并提供面向 Dify / Coze / FastGPT / GPT Actions 的 OpenAPI 3.1.0 描述文件。
-- **开源免费 + 个人独立 Pro 分层**：未携带密钥的免费请求默认附带低对比 `vicanso` 矢量水印角标与 24h 短链 TTL 上限；配置并传入 **Pro Key**（`Authorization: Bearer`、`X-Pro-Key`、`?key=`）可去除水印、签发无状态 HMAC **Signed URL**（`POST /api/charts/signed-url`）、将 **Memory / Redis / PostgreSQL / MySQL** 短链延长至 90d 并解锁更高限流与 4 MiB 负载上限。
+- **开源免费 + 个人独立 Pro 分层**：未携带密钥的免费请求默认附带低对比 `vicanso` 矢量水印角标与 24h 短链 TTL 上限；配置并传入 **Pro Key**（`Authorization: Bearer`、`X-Pro-Key`、`?key=`）可去除水印或自定义白标署名（`watermark_text` / 报表 `footer_text`；自建 `--no-watermark` 实例免密钥开放）、通过 `PUT /api/charts/short-links/{id}`（或 `short_link_id`）创建/原地刷新固定短链、签发无状态 HMAC **Signed URL**（`POST /api/charts/signed-url`）、将 **Memory / Redis / PostgreSQL / MySQL** 短链延长至 90d 并解锁更高限流与 4 MiB 负载上限。
 
 ## 快速开始
 
